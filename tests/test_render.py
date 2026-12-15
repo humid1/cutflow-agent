@@ -14,6 +14,26 @@ spec.loader.exec_module(module)
 
 
 class MediaTest(unittest.TestCase):
+    def test_clip_before_audio_still_contains_silent_audio_track(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source, output, decoded = folder / 'delayed.mp4', folder / 'cut.mp4', folder / 'silent.wav'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=s=320x180:r=30:d=4',
+                            '-itsoffset', '2', '-f', 'lavfi', '-i', 'sine=frequency=1000:duration=1',
+                            '-c:v', 'libx264', '-c:a', 'aac', str(source)], check=True)
+            module.render(source, output, {'inMs': 0, 'outMs': 1000}, 'preview')
+            info = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', str(output)],
+                                             check=True, capture_output=True, text=True).stdout)
+            audio = [stream for stream in info['streams'] if stream['codec_type'] == 'audio']
+            self.assertEqual(len(audio), 1)
+            self.assertAlmostEqual(float(audio[0]['duration']), 1, delta=0.1)
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(output), '-vn', '-ac', '1',
+                            '-ar', '16000', '-c:a', 'pcm_s16le', str(decoded)], check=True)
+            with wave.open(str(decoded), 'rb') as audio_file:
+                samples = array('h', audio_file.readframes(audio_file.getnframes()))
+            self.assertGreater(len(samples), 15000)
+            self.assertLess(max(abs(x) for x in samples), 100)
+
     def test_delayed_audio_keeps_its_position_after_cut(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
