@@ -350,6 +350,22 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.revisions = api.app.state.jobs = None
 
+    def test_local_project_list_pagination_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'revisions.sqlite')
+            try:
+                for topic in ('一', '二', '三'):
+                    api.app.state.revisions.create(self.data['sentences'], [], 45000, '', topic=topic)
+                page = self.client.get('/api/local/projects?limit=2&offset=0')
+                self.assertEqual(page.status_code, 200)
+                self.assertEqual([p['topic'] for p in page.json()['projects']], ['三', '二'])
+                self.assertTrue(page.json()['hasMore'])
+                self.assertEqual(len(self.client.get('/api/local/projects?limit=2&offset=2').json()['projects']), 1)
+                self.assertEqual(self.client.get('/api/local/projects?limit=101').status_code, 422)
+                self.assertEqual(self.client.get('/api/local/projects?offset=-1').status_code, 422)
+            finally:
+                api.app.state.revisions = None
+
 
 if __name__ == '__main__':
     unittest.main()

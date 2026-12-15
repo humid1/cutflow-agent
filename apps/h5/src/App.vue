@@ -4,6 +4,7 @@ import { ref, computed, watch, onBeforeUnmount, onMounted } from 'vue'
 type Sentence = { id: string; startMs: number; endMs: number; text: string }
 type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
+type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null }
 const topic = ref('')
 const keyword = ref('')
 const duration = ref(45)
@@ -45,6 +46,10 @@ const saving = ref(false)
 const saveMessage = ref('')
 const restoreId = ref('')
 const restoreMessage = ref('')
+const projects = ref<ProjectSummary[]>([])
+const projectsLoading = ref(false)
+const projectsMore = ref(false)
+const projectsMessage = ref('')
 const previewState = ref('')
 const previewJob = ref('')
 const previewBusy = ref(false)
@@ -73,6 +78,7 @@ function rememberProject(id: string) {
 }
 
 onMounted(() => {
+  void loadProjects()
   try {
     const id = localStorage.getItem(recentProjectKey)
     if (id && /^[a-f0-9]{32}$/.test(id)) { restoreId.value = id; void restoreProject() }
@@ -81,22 +87,59 @@ onMounted(() => {
   } catch { /* Manual project recovery remains available. */ }
 })
 
+async function loadProjects(append = false) {
+  if (projectsLoading.value) return
+  projectsLoading.value = true
+  projectsMessage.value = ''
+  try {
+    const offset = append ? projects.value.length : 0
+    const response = await fetch(`/api/local/projects?limit=20&offset=${offset}`)
+    if (!response.ok) throw new Error('无法读取项目列表，请检查本地数据库配置。')
+    const result = await response.json()
+    projects.value = append ? [...projects.value, ...result.projects] : result.projects
+    projectsMore.value = result.hasMore
+  } catch {
+    projectsMessage.value = '无法读取项目列表，请检查本地服务和数据库配置。'
+  } finally { projectsLoading.value = false }
+}
+
+function openProject(id: string) {
+  if (saving.value || uploadBusy.value || analysisBusy.value || !id.trim()) return
+  const hasContent = !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value || uploadedId.value || localProject.value)
+  if (hasContent && !window.confirm('读取项目会替换当前页面内容，未保存的修改将丢失。继续吗？')) return
+  restoreId.value = id.trim()
+  void restoreProject()
+}
+
+function updatedLabel(updatedAt: number | null) {
+  return updatedAt ? new Date(updatedAt * 1000).toLocaleString() : '更新时间未知'
+}
+
 async function restoreProject() {
-  if (!restoreId.value.trim() || saving.value) return
+  if (!restoreId.value.trim() || saving.value || uploadBusy.value || analysisBusy.value) return
   saving.value = true
   restoreMessage.value = ''
   const snapshot = inputVersion
+  const editSnapshot = editVersion
+  const requestedId = restoreId.value.trim()
   try {
-    const response = await fetch(`/api/local/projects/${encodeURIComponent(restoreId.value.trim())}`)
+    const response = await fetch(`/api/local/projects/${encodeURIComponent(requestedId)}`)
     if (!response.ok) throw new Error(response.status === 404 ? '找不到该本地项目。' : '无法读取本地项目，请检查数据库配置。')
     const project = await response.json()
-    if (snapshot !== inputVersion) {
-      restoreMessage.value = '输入已更改，请再次读取项目。'
+    if (snapshot !== inputVersion || editSnapshot !== editVersion || requestedId !== restoreId.value.trim() || uploadBusy.value || analysisBusy.value) {
+      restoreMessage.value = '页面内容已更改，请再次读取项目。'
       return
     }
     if (project.cues.length !== project.sentences.length || project.cues.some((c: Sentence, i: number) =>
       c.id !== project.sentences[i].id || c.startMs !== project.sentences[i].startMs || c.endMs !== project.sentences[i].endMs || c.text !== project.sentences[i].text)) {
       throw new Error('该项目的字幕结构暂不支持在此页面恢复。')
+    }
+    analysisGeneration++
+    window.clearTimeout(analysisTimer)
+    recoveredAnalysis.value = null
+    if (analysisJob.value) {
+      recoveringJob = true
+      analysisState.value = '已切换项目，分析任务未取消；如需查看请重新读取任务。'
     }
     topic.value = project.topic
     duration.value = project.targetSec
@@ -219,6 +262,7 @@ async function createProject() {
     if (snapshot !== inputVersion) return
     localProject.value = project
     rememberProject(project.id)
+    void loadProjects()
     pendingCreate = null
     pendingSave = null
     saveMessage.value = '本地项目已创建，当前为第 0 版。'
@@ -254,6 +298,7 @@ async function saveRevision() {
       throw new Error(response.status === 409 ? '版本已变化，请重新创建本地项目。' : (result.detail?.message || '保存失败，请检查片段。'))
     }
     project.revision = result.revision
+    void loadProjects()
     if (editSnapshot === editVersion) savedEditVersion = editVersion
     previewGeneration++
     window.clearTimeout(previewTimer)
@@ -641,7 +686,7 @@ async function submit() {
   <main class="shell">
     <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span></header>
     <section class="intro"><p class="eyebrow">从一句话开始</p><h1>找到值得留下的片段</h1><p>告诉剪序你想讲什么，再用原文核对每一个候选。</p></section>
-    <section class="card restore"><label for="restore-id">恢复本地项目</label><div class="row"><input id="restore-id" v-model="restoreId" placeholder="输入本地项目编号"><button type="button" class="secondary" :disabled="saving" @click="restoreProject">读取项目</button></div><p v-if="restoreMessage" role="status" class="hint">{{ restoreMessage }}</p></section>
+    <section class="card restore"><details><summary>本地项目（{{ projects.length }}{{ projectsMore ? '+' : '' }}）</summary><p class="hint">项目保存在当前本地服务的数据库中。</p><p v-if="projectsMessage" class="warning" role="status">{{ projectsMessage }}</p><p v-else-if="!projects.length && !projectsLoading" class="hint">还没有保存的项目。</p><ul v-if="projects.length" class="project-list"><li v-for="project in projects" :key="project.id"><div><strong>{{ project.topic || '未命名项目' }}</strong><p class="hint">第 {{ project.revision }} 版 · {{ updatedLabel(project.updatedAt) }}</p></div><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="openProject(project.id)">打开</button></li></ul><button type="button" class="secondary" :disabled="projectsLoading" @click="loadProjects()">刷新列表</button> <button v-if="projectsMore" type="button" class="secondary" :disabled="projectsLoading" @click="loadProjects(true)">加载更多</button></details><label for="restore-id">按编号恢复项目</label><div class="row"><input id="restore-id" v-model="restoreId" placeholder="输入本地项目编号"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="openProject(restoreId)">读取项目</button></div><p v-if="restoreMessage" role="status" class="hint">{{ restoreMessage }}</p></section>
     <div class="layout"><section class="card"><div class="section-head"><div><span class="step">01</span><h2>描述你的目标</h2></div><p>支持带时间码的逐句转写</p></div>
       <label for="video-file">选择视频 <small>选填</small></label><input id="video-file" ref="videoFileInput" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy" @change="selectVideo"><video v-if="sourceUrl" ref="video" class="player" :src="sourceUrl" controls playsinline preload="metadata" aria-label="原片播放器" @error="sourceError = '原片无法播放，请检查素材是否存在及浏览器是否支持该格式。'" @loadedmetadata="sourceError = ''"></video><p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p><label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label><button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button><progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" maxlength="200" placeholder="例如：窗边布光" required>

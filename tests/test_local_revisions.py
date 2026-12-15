@@ -63,5 +63,22 @@ class LocalRevisionsTest(unittest.TestCase):
             db.execute('CREATE TABLE projects (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, transcript TEXT NOT NULL, cues TEXT NOT NULL, duration_ms INTEGER NOT NULL, keyword TEXT NOT NULL)')
             db.execute("INSERT INTO projects VALUES ('old', 'intent', 0, '[]', '[]', 45000, '阴天')")
         db.close()
-        restored = module.LocalRevisions(path).get_project('old')
+        legacy = module.LocalRevisions(path)
+        restored = legacy.get_project('old')
         self.assertEqual((restored['topic'], restored['targetSec'], restored['requiredKeyword']), ('', 45, '阴天'))
+        self.assertIsNone(legacy.list_projects()['projects'][0]['updatedAt'])
+
+    def test_project_list_paginates_and_excludes_transcript(self):
+        another = self.store.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '隐私原文'}],
+                                    [], 45000, '', topic='第二个项目')
+        with self.store.connect() as db:
+            db.execute('UPDATE projects SET updated_at=10 WHERE id=?', (self.project['id'],))
+            db.execute('UPDATE projects SET updated_at=20 WHERE id=?', (another['id'],))
+        page = self.store.list_projects(limit=1)
+        self.assertTrue(page['hasMore'])
+        self.assertEqual(page['projects'][0]['id'], another['id'])
+        self.assertNotIn('隐私原文', str(page))
+        self.assertEqual(self.store.list_projects(limit=1, offset=1)['projects'][0]['id'], self.project['id'])
+        self.assertFalse(self.store.list_projects(limit=1, offset=1)['hasMore'])
+        self.store.save(self.project['id'], self.project['intentId'], 0, 's1', 's1', [], 'contain')
+        self.assertEqual(self.store.list_projects(limit=1)['projects'][0]['id'], self.project['id'])

@@ -4,7 +4,7 @@ import os
 import re
 import sys
 
-from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi import FastAPI, HTTPException, Header, Request, Query
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -183,6 +183,11 @@ def create_local_project(request: LocalProjectRequest, idempotency_key: str = He
         raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get('/api/local/projects')
+def list_local_projects(limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0)):
+    return revision_store().list_projects(limit, offset)
 
 
 @app.post('/api/local/projects/{project_id}/revisions')

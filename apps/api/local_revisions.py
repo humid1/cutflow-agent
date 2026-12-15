@@ -50,6 +50,11 @@ class LocalRevisions:
                 db.execute('ALTER TABLE projects ADD COLUMN target_sec INTEGER NOT NULL DEFAULT 45')
             if 'upload_id' not in columns:
                 db.execute('ALTER TABLE projects ADD COLUMN upload_id TEXT')
+            if 'created_at' not in columns:
+                db.execute('ALTER TABLE projects ADD COLUMN created_at INTEGER')
+            if 'updated_at' not in columns:
+                db.execute('ALTER TABLE projects ADD COLUMN updated_at INTEGER')
+            db.execute('CREATE INDEX IF NOT EXISTS projects_updated_idx ON projects(updated_at DESC)')
 
     @contextmanager
     def connect(self):
@@ -83,7 +88,7 @@ class LocalRevisions:
                     if old['request_hash'] != digest:
                         raise Conflict('IDEMPOTENCY_CONFLICT')
                     return {'id': old['project_id'], 'intentId': old['intent_id'], 'revision': 0}
-            db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec, upload_id) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?)',
+            db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec, upload_id, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())',
                        (project_id, intent_id, json.dumps(sentences, ensure_ascii=False),
                         json.dumps(cues, ensure_ascii=False), duration_ms, keyword, topic, target_sec, upload_id))
             if request_key is not None:
@@ -93,7 +98,7 @@ class LocalRevisions:
     def change_intent(self, project_id: str, base_intent: str, keyword: str) -> str:
         intent = uuid.uuid4().hex
         with self.connect() as db:
-            changed = db.execute('UPDATE projects SET intent_id=?, keyword=? WHERE id=? AND intent_id=?',
+            changed = db.execute('UPDATE projects SET intent_id=?, keyword=?, updated_at=unixepoch() WHERE id=? AND intent_id=?',
                                  (intent, keyword, project_id, base_intent)).rowcount
             if changed != 1:
                 raise Conflict('INTENT_CONFLICT')
@@ -131,11 +136,22 @@ class LocalRevisions:
             document = {'revision': revision, 'parentRevision': base_revision, 'intentId': intent, 'edit': edit}
             db.execute('INSERT INTO revisions VALUES (?, ?, ?, ?, ?)',
                        (project_id, revision, intent, base_revision, json.dumps(document, ensure_ascii=False)))
-            db.execute('UPDATE projects SET revision=? WHERE id=?', (revision, project_id))
+            db.execute('UPDATE projects SET revision=?, updated_at=unixepoch() WHERE id=?', (revision, project_id))
             if request_key is not None:
                 db.execute('INSERT INTO revision_requests VALUES (?, ?, ?, ?)',
                            (project_id, request_key, digest, revision))
             return document
+
+    def list_projects(self, limit: int = 20, offset: int = 0) -> dict:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError('Invalid pagination')
+        with self.connect() as db:
+            rows = db.execute('SELECT id, topic, revision, target_sec, updated_at FROM projects '
+                              'ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?',
+                              (limit + 1, offset)).fetchall()
+        return {'projects': [{'id': row['id'], 'topic': row['topic'], 'revision': row['revision'],
+                              'targetSec': row['target_sec'], 'updatedAt': row['updated_at']}
+                             for row in rows[:limit]], 'hasMore': len(rows) > limit}
 
     def get(self, project_id: str, revision: int) -> dict | None:
         with self.connect() as db:
