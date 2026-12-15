@@ -42,6 +42,12 @@ class LocalRevisions:
                     intent_id TEXT NOT NULL, FOREIGN KEY (project_id) REFERENCES projects(id)
                 );
             ''')
+            db.execute('BEGIN IMMEDIATE')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(projects)')}
+            if 'topic' not in columns:
+                db.execute("ALTER TABLE projects ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+            if 'target_sec' not in columns:
+                db.execute('ALTER TABLE projects ADD COLUMN target_sec INTEGER NOT NULL DEFAULT 45')
 
     @contextmanager
     def connect(self):
@@ -55,10 +61,12 @@ class LocalRevisions:
             db.close()
 
     def create(self, sentences: list[dict], cues: list[dict], duration_ms: int, keyword: str,
-               request_key: str | None = None) -> dict:
+               request_key: str | None = None, topic: str = '', target_sec: int = 45) -> dict:
         if request_key is not None and (not request_key.strip() or len(request_key) > 128):
             raise ValueError('Invalid request key')
         payload = {'sentences': sentences, 'cues': cues, 'durationMs': duration_ms, 'keyword': keyword}
+        if topic or target_sec != 45:
+            payload.update({'topic': topic, 'targetSec': target_sec})
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
                                            separators=(',', ':')).encode('utf-8')).hexdigest()
         project_id, intent_id = uuid.uuid4().hex, uuid.uuid4().hex
@@ -70,9 +78,9 @@ class LocalRevisions:
                     if old['request_hash'] != digest:
                         raise Conflict('IDEMPOTENCY_CONFLICT')
                     return {'id': old['project_id'], 'intentId': old['intent_id'], 'revision': 0}
-            db.execute('INSERT INTO projects VALUES (?, ?, 0, ?, ?, ?, ?)',
+            db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)',
                        (project_id, intent_id, json.dumps(sentences, ensure_ascii=False),
-                        json.dumps(cues, ensure_ascii=False), duration_ms, keyword))
+                        json.dumps(cues, ensure_ascii=False), duration_ms, keyword, topic, target_sec))
             if request_key is not None:
                 db.execute('INSERT INTO project_requests VALUES (?, ?, ?, ?)', (request_key, digest, project_id, intent_id))
         return {'id': project_id, 'intentId': intent_id, 'revision': 0}
@@ -140,5 +148,6 @@ class LocalRevisions:
                                 (project_id, row['revision'])).fetchone()
             return {'id': row['id'], 'intentId': row['intent_id'], 'revision': row['revision'],
                     'durationMs': row['duration_ms'], 'requiredKeyword': row['keyword'],
+                    'topic': row['topic'], 'targetSec': row['target_sec'],
                     'sentences': json.loads(row['transcript']), 'cues': json.loads(row['cues']),
                     'latestRevision': json.loads(latest['document']) if latest else None}

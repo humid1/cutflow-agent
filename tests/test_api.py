@@ -83,12 +83,14 @@ class ApiTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'local.sqlite')
             try:
-                data = {'durationMs': 45000, 'sentences': self.data['sentences'], 'cues': []}
+                data = {'durationMs': 45000, 'sentences': self.data['sentences'], 'cues': [], 'topic': '窗边布光', 'targetSec': 60}
                 headers = {'Idempotency-Key': 'project-retry'}
                 first = self.client.post('/api/local/projects', json=data, headers=headers)
                 second = self.client.post('/api/local/projects', json=data, headers=headers)
                 self.assertEqual(first.status_code, 201)
                 self.assertEqual(first.json(), second.json())
+                restored = self.client.get(f"/api/local/projects/{first.json()['id']}").json()
+                self.assertEqual((restored['topic'], restored['targetSec']), ('窗边布光', 60))
                 data['requiredKeyword'] = '阴天'
                 self.assertEqual(self.client.post('/api/local/projects', json=data, headers=headers).status_code, 409)
             finally:

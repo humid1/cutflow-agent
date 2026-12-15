@@ -54,6 +54,8 @@ class EditRequest(BaseModel):
 
 class LocalProjectRequest(BaseModel):
     durationMs: int = Field(gt=0)
+    topic: str = Field(default='', max_length=200)
+    targetSec: int = 45
     requiredKeyword: str = Field(default='', max_length=200)
     sentences: list[TranscriptSentence] = Field(min_length=1, max_length=2000)
     cues: list[Caption] = Field(max_length=5000)
@@ -104,6 +106,8 @@ def validate_edit(request: EditRequest):
 @app.post('/api/local/projects', status_code=201)
 def create_local_project(request: LocalProjectRequest, idempotency_key: str = Header(min_length=1, max_length=128)):
     try:
+        if request.targetSec not in (30, 45, 60):
+            raise ValueError('Unsupported target duration')
         sentences = [Sentence(s.id, s.startMs, s.endMs, s.text) for s in request.sentences]
         validate_sentences(sentences)
         if any(s.end_ms > request.durationMs for s in sentences):
@@ -113,7 +117,7 @@ def create_local_project(request: LocalProjectRequest, idempotency_key: str = He
     try:
         return revision_store().create([s.model_dump() for s in request.sentences],
                                        [cue.model_dump() for cue in request.cues], request.durationMs,
-                                       request.requiredKeyword, idempotency_key)
+                                       request.requiredKeyword, idempotency_key, request.topic, request.targetSec)
     except Conflict as exc:
         raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
     except ValueError as exc:

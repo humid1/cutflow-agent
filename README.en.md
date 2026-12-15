@@ -13,7 +13,7 @@ CutFlow is an early-stage prototype for finding and reviewing short clips from C
 
 Video upload, authentication, persistent projects and revisions, automatic transcription integration, and browser preview and export are still under development. The API has no authentication and must only be used locally with test data. Speech recognition with real model weights and complete audio/video synchronization have not yet been validated.
 
-An optional SQLite revision API can be enabled by setting `CUTFLOW_LOCAL_DB` to a local database path before starting the API. The H5 interface can create a local project, save revisions and restore the latest version by project ID when captions match transcript sentences. The topic is not persisted. This development prototype has no user isolation or retention controls and stores transcripts in plaintext.
+An optional SQLite revision API can be enabled by setting `CUTFLOW_LOCAL_DB` to a local database path before starting the API. The H5 interface can create a local project, save revisions and restore the latest version by project ID when captions match transcript sentences. New projects retain the topic and target duration. This development prototype has no user isolation or retention controls and stores transcripts in plaintext.
 
 An SQLite task-lease prototype and a local analysis worker are included for development. They are not connected to the API and do not implement the planned production PostgreSQL queue. Cancellation prevents result publication but does not stop a running media process.
 

@@ -47,7 +47,8 @@ async function restoreProject() {
       c.id !== project.sentences[i].id || c.startMs !== project.sentences[i].startMs || c.endMs !== project.sentences[i].endMs || c.text !== project.sentences[i].text)) {
       throw new Error('该项目的字幕结构暂不支持在此页面恢复。')
     }
-    topic.value = ''
+    topic.value = project.topic
+    duration.value = project.targetSec
     keyword.value = project.requiredKeyword
     transcript.value = project.sentences.map((s: Sentence) => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
     submittedSentences.value = project.sentences
@@ -60,7 +61,7 @@ async function restoreProject() {
     for (const override of edit?.captionOverrides ?? []) captionEdits.value[override.cueId] = override.text
     localProject.value = { id: project.id, intentId: project.intentId, revision: project.revision }
     saveMessage.value = `已恢复第 ${project.revision} 版。转写和字幕使用本地数据库内容。`
-    restoreMessage.value = '项目已恢复。若要重新查找候选，请填写主题。'
+    restoreMessage.value = project.topic ? '项目已恢复。' : '项目已恢复。该项目没有保存主题，重新查找候选前请填写。'
   } catch (e) {
     restoreMessage.value = e instanceof TypeError ? '无法连接本地服务。' : (e as Error).message
   } finally { saving.value = false }
@@ -101,7 +102,7 @@ async function createProject() {
   const snapshot = inputVersion
   try {
     const sentences = submittedSentences.value
-    const body = JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value,
+    const body = JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value, topic: topic.value, targetSec: duration.value,
       sentences, cues: sentences })
     pendingCreate ??= { key: crypto.randomUUID(), body }
     const response = await fetch('/api/local/projects', { method: 'POST',

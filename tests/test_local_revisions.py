@@ -1,5 +1,6 @@
 import importlib.util
 import tempfile
+import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -55,3 +56,12 @@ class LocalRevisionsTest(unittest.TestCase):
             results = list(pool.map(lambda _: save(), range(2)))
         self.assertEqual(results[0], results[1])
         self.assertIsNone(self.store.get(self.project['id'], 2))
+
+    def test_legacy_project_migrates_without_losing_data(self):
+        path = Path(self.tmp.name) / 'legacy.sqlite'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE projects (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, transcript TEXT NOT NULL, cues TEXT NOT NULL, duration_ms INTEGER NOT NULL, keyword TEXT NOT NULL)')
+            db.execute("INSERT INTO projects VALUES ('old', 'intent', 0, '[]', '[]', 45000, '阴天')")
+        db.close()
+        restored = module.LocalRevisions(path).get_project('old')
+        self.assertEqual((restored['topic'], restored['targetSec'], restored['requiredKeyword']), ('', 45, '阴天'))
