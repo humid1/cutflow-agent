@@ -31,6 +31,19 @@ class EditTest(unittest.TestCase):
                        [{'cueId': 'c2', 'text': '阴天'}], 'contain')
         self.assertEqual(exc.exception.code, 'KEYWORD_MISSING')
 
+    def test_selected_caption_must_be_renderable_but_can_be_corrected(self):
+        cues = [{'id': 'c1', 'startMs': 10000, 'endMs': 30000, 'text': '长' * 101},
+                {'id': 'c2', 'startMs': 30000, 'endMs': 32000, 'text': '正常'}]
+        with self.assertRaises(EditError) as exc:
+            build_edit(self.sentences, cues, 60000, 's1', 's2', '', [], 'contain')
+        self.assertEqual(exc.exception.code, 'INVALID_CAPTION')
+        edit = build_edit(self.sentences, cues, 60000, 's1', 's2', '', [{'cueId': 'c1', 'text': '已修改'}], 'contain')
+        self.assertEqual(edit['captions'][0]['text'], '已修改')
+        build_edit(self.sentences, cues, 60000, 's2', 's2', '', [], 'contain')
+        cues[0]['text'] = '有\n换行'
+        with self.assertRaises(EditError):
+            build_edit(self.sentences, cues, 60000, 's1', 's2', '', [], 'contain')
+
     def test_rejects_removed_overrides_and_reverse_range(self):
         with self.assertRaises(EditError) as exc:
             build_edit(self.sentences, self.cues, 60000, 's2', 's2', '',

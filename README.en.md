@@ -64,6 +64,14 @@ npm run build
 
 Automated tests cover synthetic media, uploads, jobs and rendering. The transcription integration test uses a stub. A real model was also run once on synthetic Chinese speech and made recognition errors; see the [local verification record](docs/asr-local-verification.md) (Chinese). This does not establish real-world accuracy. Synthetic previews and exports have been checked in a desktop browser; mobile devices, complex media timestamps, full caption presentation and real footage still need the [acceptance plan](docs/07-delivery.md).
 
+With a supported test video and local model, optionally run the real-model end-to-end smoke test:
+
+```powershell
+.venv/Scripts/python tests/e2e/real_model_smoke.py --video 'test-video.mp4' --model 'model-directory' --topic 'phrase in recognized transcript'
+```
+
+It uploads, analyzes, selects, previews and exports using temporary storage, which is removed afterward. The topic must literally match the recognized transcript or there may be no candidate. This check does not replace human quality assessment.
+
 ## Current limitations
 
 The API has no sign-in, account isolation or access control. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication but does not immediately stop a running FFmpeg or model call. Candidate selection uses literal transcript rules rather than semantic understanding; long captions need manual review.

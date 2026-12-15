@@ -60,6 +60,8 @@ def build_edit(sentences: list[Sentence], cues: list[dict], duration_ms: int,
                   'endMs': min(end, cue['endMs']) - start,
                   'text': replacement.get(cue['id'], cue['text'])}
                  for cue in cues if cue['endMs'] > start and cue['startMs'] < end]
+    if any(len(cue['text']) > 100 or '\r' in cue['text'] or '\n' in cue['text'] for cue in projected):
+        raise EditError('INVALID_CAPTION', '所选字幕不能换行或超过 100 个字符，请修改字幕或按实际语音时间拆分转写。')
     return {'source': {'firstSentenceId': first_id, 'lastSentenceId': last_id, 'inMs': start, 'outMs': end},
             'captionOverrides': [{'cueId': key, 'text': value} for key, value in replacement.items()],
             'layout': layout, 'captions': projected}
