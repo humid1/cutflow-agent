@@ -74,7 +74,7 @@ class LocalWorkerTest(unittest.TestCase):
     def test_watch_loop_waits_for_work_and_stops_after_current_job(self):
         stop = threading.Event()
         calls = []
-        def run(jobs):
+        def run(jobs, **kwargs):
             calls.append(1)
             if len(calls) == 2:
                 stop.set()
@@ -87,3 +87,35 @@ class LocalWorkerTest(unittest.TestCase):
     def test_watch_loop_rejects_invalid_interval(self):
         with self.assertRaises(ValueError):
             worker.run_loop(self.jobs, threading.Event(), 0)
+
+    def test_preview_published_only_after_success_and_not_after_cancel(self):
+        artifacts = Path(self.tmp.name) / 'artifacts'
+        payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1}
+        job = self.jobs.create('preview', payload)
+        def render(source, output, document, quality):
+            output.write_bytes(b'preview')
+        with patch.object(worker, 'render_verified', side_effect=render):
+            self.assertTrue(worker.run_one(self.jobs, artifact_dir=artifacts))
+        result = self.jobs.get(job)
+        self.assertEqual(result['state'], 'SUCCEEDED')
+        self.assertEqual((artifacts / result['result']['artifact']).read_bytes(), b'preview')
+        other = self.jobs.create('preview', payload)
+        def cancel_render(source, output, document, quality):
+            output.write_bytes(b'late')
+            self.jobs.cancel(other)
+        with patch.object(worker, 'render_verified', side_effect=cancel_render):
+            self.assertTrue(worker.run_one(self.jobs, artifact_dir=artifacts))
+        self.assertEqual(self.jobs.get(other)['state'], 'CANCELLED')
+        self.assertEqual(len(list(artifacts.glob('*.mp4'))), 1)
+
+    def test_preview_worker_renders_real_media(self):
+        folder = Path(self.tmp.name)
+        source = folder / 'source.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=s=160x90:r=1:d=21',
+                        '-f', 'lavfi', '-i', 'sine=duration=21', '-c:v', 'libx264', '-c:a', 'aac', str(source)], check=True)
+        document = {'edit': {'source': {'inMs': 0, 'outMs': 20000}, 'layout': 'contain', 'captions': []}}
+        job = self.jobs.create('preview', {'source': str(source), 'document': document, 'projectId': 'p', 'revision': 1})
+        worker.run_one(self.jobs, artifact_dir=folder / 'artifacts')
+        result = self.jobs.get(job)
+        self.assertEqual(result['state'], 'SUCCEEDED')
+        self.assertTrue((folder / 'artifacts' / result['result']['artifact']).is_file())
