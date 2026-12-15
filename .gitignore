@@ -4,3 +4,4 @@ __pycache__/
 .codegraph/
 node_modules/
 dist/
+.playwright-cli/
