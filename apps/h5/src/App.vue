@@ -13,13 +13,56 @@ const busy = ref(false)
 const submittedSentences = ref<Sentence[]>([])
 const mediaUrl = ref('')
 const video = ref<HTMLVideoElement | null>(null)
+const firstId = ref('')
+const lastId = ref('')
+const layout = ref('contain')
+const captionEdits = ref<Record<string, string>>({})
+const validation = ref('')
+const validationError = ref('')
+const validating = ref(false)
 let inputVersion = 0
+let editVersion = 0
 
 watch([topic, keyword, duration, transcript], () => {
   inputVersion++
   candidates.value = null
   submittedSentences.value = []
+  firstId.value = ''
+  validation.value = ''
 })
+watch([firstId, lastId, layout, captionEdits], () => {
+  editVersion++
+  validation.value = ''
+  validationError.value = ''
+}, { deep: true, flush: 'sync' })
+function choose(candidate: Candidate) {
+  firstId.value = candidate.firstSentenceId
+  lastId.value = candidate.lastSentenceId
+  captionEdits.value = Object.fromEntries(submittedSentences.value.map(s => [s.id, s.text]))
+}
+async function validateEdit() {
+  if (!firstId.value || validating.value) return
+  validating.value = true
+  validationError.value = ''
+  validation.value = ''
+  const snapshot = editVersion
+  const sentences = submittedSentences.value
+  const first = sentences.findIndex(s => s.id === firstId.value)
+  const last = sentences.findIndex(s => s.id === lastId.value)
+  const overrides = sentences.filter((s, i) => i >= first && i <= last && captionEdits.value[s.id] !== s.text)
+    .map(s => ({ cueId: s.id, text: captionEdits.value[s.id] }))
+  try {
+    const response = await fetch('/api/local/edit/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), firstSentenceId: firstId.value, lastSentenceId: lastId.value,
+        requiredKeyword: keyword.value, layout: layout.value, sentences, cues: sentences.map(s => ({ ...s })), captionOverrides: overrides }) })
+    const result = await response.json()
+    if (snapshot !== editVersion) return
+    if (!response.ok) throw new Error(typeof result.detail?.message === 'string' ? result.detail.message : '片段校验失败，请检查内容。')
+    validation.value = `校验通过 · ${clock(result.source.inMs)} — ${clock(result.source.outMs)} · ${result.captions.length} 条字幕。当前结果尚未保存或生成视频。`
+  } catch (e) {
+    if (snapshot === editVersion) validationError.value = e instanceof TypeError ? '无法连接本地服务。' : (e as Error).message
+  } finally { validating.value = false }
+}
 function selectVideo(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
   if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
@@ -84,7 +127,8 @@ async function submit() {
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
       <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p>检查主题或必含词是否出现在同一句原文中，也可以调整输入后重试。</p></div>
-      <div v-else class="candidate-list"><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :disabled="!mediaUrl" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!mediaUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p></article></div>
+      <div v-else class="candidate-list"><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :disabled="!mediaUrl" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!mediaUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
     </section></div><footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
+    <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div><label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
   </main>
 </template>
