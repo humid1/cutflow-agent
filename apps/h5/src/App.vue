@@ -118,7 +118,7 @@ async function createProject() {
   try {
     const sentences = submittedSentences.value
     const body = JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value, topic: topic.value, targetSec: duration.value,
-      sentences, cues: sentences })
+      uploadId: uploadedId.value || null, sentences, cues: sentences })
     pendingCreate ??= { key: crypto.randomUUID(), body }
     const response = await fetch('/api/local/projects', { method: 'POST',
       body: pendingCreate.body, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingCreate.key } })
@@ -192,6 +192,8 @@ async function validateEdit() {
 }
 function selectVideo(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
+  inputVersion++
+  pendingCreate = null
   selectedFile.value = file ?? null
   uploadAuthorized.value = false
   uploadMessage.value = ''

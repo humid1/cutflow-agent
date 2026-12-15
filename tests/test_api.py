@@ -160,6 +160,29 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.uploads = api.app.state.jobs = api.app.state.model = None
 
+    def test_project_binds_only_completed_upload_and_checks_duration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.revisions = api.LocalRevisions(root / 'revisions.sqlite')
+            try:
+                data = b'video'
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+                body = {'durationMs': 45000, 'sentences': self.data['sentences'], 'cues': [], 'uploadId': upload}
+                headers = {'Idempotency-Key': 'project-bound'}
+                self.assertEqual(self.client.post('/api/local/projects', json=body, headers=headers).status_code, 409)
+                api.app.state.uploads.append(upload, 0, data)
+                api.app.state.uploads.finish(upload)
+                with patch.object(api, 'probe_media', return_value={'durationMs': 40000}):
+                    self.assertEqual(self.client.post('/api/local/projects', json=body, headers=headers).status_code, 422)
+                with patch.object(api, 'probe_media', return_value={'durationMs': 60000}):
+                    response = self.client.post('/api/local/projects', json=body, headers=headers)
+                self.assertEqual(response.status_code, 201)
+                project = self.client.get('/api/local/projects/' + response.json()['id']).json()
+                self.assertEqual(project['uploadId'], upload)
+            finally:
+                api.app.state.uploads = api.app.state.revisions = None
+
 
 if __name__ == '__main__':
     unittest.main()

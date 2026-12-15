@@ -61,6 +61,7 @@ class EditRequest(BaseModel):
 
 class LocalProjectRequest(BaseModel):
     durationMs: int = Field(gt=0)
+    uploadId: str | None = None
     topic: str = Field(default='', max_length=200)
     targetSec: int = 45
     requiredKeyword: str = Field(default='', max_length=200)
@@ -153,9 +154,18 @@ def create_local_project(request: LocalProjectRequest, idempotency_key: str = He
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
+        if request.uploadId is not None:
+            source = upload_store().completed_path(request.uploadId)
+            metadata = probe_media(source)
+            if request.durationMs > metadata['durationMs']:
+                raise ValueError('Transcript duration exceeds uploaded media')
         return revision_store().create([s.model_dump() for s in request.sentences],
                                        [cue.model_dump() for cue in request.cues], request.durationMs,
-                                       request.requiredKeyword, idempotency_key, request.topic, request.targetSec)
+                                       request.requiredKeyword, idempotency_key, request.topic, request.targetSec, request.uploadId)
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+    except MediaError as exc:
+        raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
     except Conflict as exc:
         raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
     except ValueError as exc:
