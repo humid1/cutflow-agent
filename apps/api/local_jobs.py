@@ -12,11 +12,14 @@ class LocalJobs:
     def __init__(self, database: Path):
         self.database = database
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             db.execute('''CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
                 state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
                 token TEXT, lease_until INTEGER, result TEXT,
                 created INTEGER NOT NULL DEFAULT (unixepoch()))''')
+            if 'available_at' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
+                db.execute('ALTER TABLE jobs ADD COLUMN available_at INTEGER NOT NULL DEFAULT 0')
 
     @contextmanager
     def connect(self):
@@ -43,8 +46,10 @@ class LocalJobs:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute("UPDATE jobs SET state=CASE WHEN attempt>=3 THEN 'FAILED' ELSE 'QUEUED' END, "
-                       "token=NULL, lease_until=NULL WHERE state='RUNNING' AND lease_until<=unixepoch()")
-            row = db.execute("SELECT * FROM jobs WHERE state='QUEUED' AND (? IS NULL OR kind=?) "
+                       "available_at=unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END, "
+                       "result=?, token=NULL, lease_until=NULL WHERE state='RUNNING' AND lease_until<=unixepoch()",
+                       (json.dumps({'stage': 'lease_expired'}),))
+            row = db.execute("SELECT * FROM jobs WHERE state='QUEUED' AND available_at<=unixepoch() AND (? IS NULL OR kind=?) "
                              "ORDER BY created, rowid LIMIT 1", (kind, kind)).fetchone()
             if row is None:
                 return None
@@ -73,11 +78,13 @@ class LocalJobs:
             return db.execute("UPDATE jobs SET state='CANCELLED', token=NULL, lease_until=NULL "
                               "WHERE id=? AND state IN ('QUEUED','RUNNING')", (job_id,)).rowcount == 1
 
-    def fail(self, job_id: str, token: str, stage: str) -> bool:
+    def fail(self, job_id: str, token: str, stage: str, retryable: bool = False) -> bool:
         with self.connect() as db:
-            return db.execute("UPDATE jobs SET state='FAILED', result=?, token=NULL, lease_until=NULL "
+            return db.execute("UPDATE jobs SET state=CASE WHEN ? AND attempt<3 THEN 'QUEUED' ELSE 'FAILED' END, "
+                              "available_at=CASE WHEN ? AND attempt<3 THEN unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END ELSE 0 END, "
+                              "result=?, token=NULL, lease_until=NULL "
                               "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
-                              (json.dumps({'stage': stage}), job_id, token)).rowcount == 1
+                              (retryable, retryable, json.dumps({'stage': stage}), job_id, token)).rowcount == 1
 
     def get(self, job_id: str) -> dict | None:
         with self.connect() as db:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -34,7 +35,8 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
         jobs.finish(job['id'], job['token'], result)
     except Exception as exc:
         stage = exc.stage if isinstance(exc, AnalysisError) else 'worker'
-        jobs.fail(job['id'], job['token'], stage)
+        cause = exc.cause if isinstance(exc, AnalysisError) else exc
+        jobs.fail(job['id'], job['token'], stage, retryable=isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)))
     finally:
         stop.set()
         thread.join()

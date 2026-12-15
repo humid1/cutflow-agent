@@ -32,6 +32,9 @@ class LocalJobsTest(unittest.TestCase):
             db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job_id,))
         self.assertFalse(self.jobs.renew(job_id, first['token']))
         self.assertFalse(self.jobs.finish(job_id, first['token'], {'old': True}))
+        self.assertIsNone(self.jobs.claim())
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET available_at=0 WHERE id=?', (job_id,))
         second = self.jobs.claim()
         self.assertNotEqual(first['token'], second['token'])
         self.assertEqual(second['attempt'], 2)
@@ -44,3 +47,17 @@ class LocalJobsTest(unittest.TestCase):
         self.assertTrue(self.jobs.cancel(job_id))
         self.assertFalse(self.jobs.finish(job_id, claim['token'], {}))
         self.assertEqual(self.jobs.get(job_id)['state'], 'CANCELLED')
+
+    def test_retry_backoff_and_attempt_limit(self):
+        job_id = self.jobs.create('analyze', {})
+        for attempt in range(1, 4):
+            claim = self.jobs.claim()
+            self.assertEqual(claim['attempt'], attempt)
+            self.assertTrue(self.jobs.fail(job_id, claim['token'], 'transcribe', retryable=True))
+            self.assertIsNone(self.jobs.claim())
+            self.assertEqual(self.jobs.get(job_id)['state'], 'FAILED' if attempt == 3 else 'QUEUED')
+            with self.jobs.connect() as db:
+                if attempt < 3:
+                    delay = db.execute('SELECT available_at-unixepoch() AS delay FROM jobs WHERE id=?', (job_id,)).fetchone()['delay']
+                    self.assertEqual(delay, 10 if attempt == 1 else 60)
+                    db.execute('UPDATE jobs SET available_at=0 WHERE id=?', (job_id,))

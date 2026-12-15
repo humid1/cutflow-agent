@@ -44,7 +44,7 @@ python -m venv .venv
 
 `POST /api/local/edit/validate` 可验证首尾句、必含词、字幕修订和画幅，并返回投影后的字幕。该接口当前只验证请求中的数据，不持久化版本，也不验证素材归属或并发冲突，不能当作正式保存接口。
 
-`apps/api/local_jobs.py` 是单机 SQLite 任务租约原型。`workers/media/local_worker.py` 可领取分析任务、续租并提交结果或失败阶段，已通过模拟分析的任务测试。它尚未接入 API，也未实现计划中的 PostgreSQL、项目权限、失败退避和独立回收服务。取消任务会阻止结果提交，但暂时不会中断正在执行的媒体进程，不应用作生产队列。
+`apps/api/local_jobs.py` 是单机 SQLite 任务租约原型。`workers/media/local_worker.py` 可领取分析任务、续租并提交结果或失败阶段，超时和租约失效会按 10 秒、60 秒退避，最多尝试三次。它尚未接入 API，也未实现计划中的 PostgreSQL、项目权限和独立回收服务。取消任务会阻止结果提交，但暂时不会中断正在执行的媒体进程，不应用作生产队列。
 
 ## H5 选段页面
 

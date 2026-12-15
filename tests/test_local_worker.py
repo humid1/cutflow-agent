@@ -1,5 +1,6 @@
 import importlib.util
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -40,3 +41,11 @@ class LocalWorkerTest(unittest.TestCase):
             worker.run_one(self.jobs)
         self.assertEqual(self.jobs.get(job)['state'], 'CANCELLED')
         self.assertIsNone(self.jobs.get(job)['result'])
+
+    def test_timeout_is_requeued(self):
+        job = self.jobs.create('analyze', self.payload)
+        with patch.object(worker, 'analyze', side_effect=worker.AnalysisError('extract_audio', subprocess.TimeoutExpired('ffmpeg', 1))):
+            worker.run_one(self.jobs)
+        self.assertEqual(self.jobs.get(job)['state'], 'QUEUED')
+        self.assertEqual(self.jobs.get(job)['result'], {'stage': 'extract_audio'})
+        self.assertIsNone(self.jobs.claim())
