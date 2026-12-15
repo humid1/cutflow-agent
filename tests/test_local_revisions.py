@@ -36,3 +36,22 @@ class LocalRevisionsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '必含词'):
             self.store.save(self.project['id'], new_intent, 0, 's1', 's1', [], 'contain')
         self.assertIsNone(self.store.get(self.project['id'], 1))
+
+    def test_retry_returns_same_revision_and_different_payload_conflicts(self):
+        args = (self.project['id'], self.project['intentId'], 0, 's1', 's1', [], 'contain')
+        first = self.store.save(*args, request_key='retry-1')
+        self.assertEqual(self.store.save(*args, request_key='retry-1'), first)
+        with self.assertRaisesRegex(module.Conflict, 'IDEMPOTENCY_CONFLICT'):
+            self.store.save(*args[:-1], 'cover', request_key='retry-1')
+        self.store.change_intent(self.project['id'], self.project['intentId'], '')
+        with self.assertRaisesRegex(module.Conflict, 'INTENT_CONFLICT'):
+            self.store.save(*args, request_key='retry-1')
+        self.assertIsNone(self.store.get(self.project['id'], 2))
+
+    def test_concurrent_same_key_reuses_committed_revision(self):
+        def save():
+            return self.store.save(self.project['id'], self.project['intentId'], 0, 's1', 's1', [], 'contain', 'same-key')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: save(), range(2)))
+        self.assertEqual(results[0], results[1])
+        self.assertIsNone(self.store.get(self.project['id'], 2))

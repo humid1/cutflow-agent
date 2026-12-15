@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 import sys
 import uuid
@@ -30,6 +31,11 @@ class LocalRevisions:
                     project_id TEXT NOT NULL, revision INTEGER NOT NULL, intent_id TEXT NOT NULL,
                     parent INTEGER NOT NULL, document TEXT NOT NULL,
                     PRIMARY KEY (project_id, revision), FOREIGN KEY (project_id) REFERENCES projects(id)
+                );
+                CREATE TABLE IF NOT EXISTS revision_requests (
+                    project_id TEXT NOT NULL, request_key TEXT NOT NULL, request_hash TEXT NOT NULL,
+                    revision INTEGER NOT NULL, PRIMARY KEY (project_id, request_key),
+                    FOREIGN KEY (project_id, revision) REFERENCES revisions(project_id, revision)
                 );
             ''')
 
@@ -62,12 +68,27 @@ class LocalRevisions:
         return intent
 
     def save(self, project_id: str, intent: str, base_revision: int, first: str, last: str,
-             overrides: list[dict], layout: str) -> dict:
+             overrides: list[dict], layout: str, request_key: str | None = None) -> dict:
+        if request_key is not None and (not request_key.strip() or len(request_key) > 128):
+            raise ValueError('Invalid request key')
+        request = {'intent': intent, 'baseRevision': base_revision, 'first': first, 'last': last,
+                   'overrides': overrides, 'layout': layout}
+        digest = hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True,
+                                           separators=(',', ':')).encode('utf-8')).hexdigest()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             project = db.execute('SELECT * FROM projects WHERE id=?', (project_id,)).fetchone()
             if project is None or project['intent_id'] != intent:
                 raise Conflict('INTENT_CONFLICT')
+            if request_key is not None:
+                existing = db.execute('SELECT request_hash, revision FROM revision_requests WHERE project_id=? AND request_key=?',
+                                      (project_id, request_key)).fetchone()
+                if existing:
+                    if existing['request_hash'] != digest:
+                        raise Conflict('IDEMPOTENCY_CONFLICT')
+                    row = db.execute('SELECT document FROM revisions WHERE project_id=? AND revision=?',
+                                     (project_id, existing['revision'])).fetchone()
+                    return json.loads(row['document'])
             if project['revision'] != base_revision:
                 raise Conflict('REVISION_CONFLICT')
             sentences = [Sentence(s['id'], s['startMs'], s['endMs'], s['text'])
@@ -79,6 +100,9 @@ class LocalRevisions:
             db.execute('INSERT INTO revisions VALUES (?, ?, ?, ?, ?)',
                        (project_id, revision, intent, base_revision, json.dumps(document, ensure_ascii=False)))
             db.execute('UPDATE projects SET revision=? WHERE id=?', (revision, project_id))
+            if request_key is not None:
+                db.execute('INSERT INTO revision_requests VALUES (?, ?, ?, ?)',
+                           (project_id, request_key, digest, revision))
             return document
 
     def get(self, project_id: str, revision: int) -> dict | None:
