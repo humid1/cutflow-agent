@@ -2,6 +2,7 @@ import importlib.util
 import unittest
 import tempfile
 import hashlib
+from unittest.mock import patch
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -111,8 +112,25 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(self.client.get(url).json()['offset'], 5)
                 headers['Upload-Offset'] = '5'
                 self.assertEqual(self.client.patch(url, headers=headers, content=data[5:]).status_code, 200)
-                self.assertEqual(self.client.post(url + '/finish').json()['state'], 'COMPLETE')
+                with patch.object(api, 'probe_media', return_value={'durationMs': 60000}):
+                    self.assertEqual(self.client.post(url + '/finish').json()['media']['durationMs'], 60000)
                 self.assertEqual(self.client.delete(url).status_code, 409)
+            finally:
+                api.app.state.uploads = None
+
+    def test_corrupt_upload_does_not_become_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.uploads = api.LocalUploads(Path(tmp))
+            try:
+                data = b'not a video'
+                created = self.client.post('/api/local/uploads', json={'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()
+                url = '/api/local/uploads/' + created['id']
+                self.client.patch(url, content=data, headers={'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'})
+                result = self.client.post(url + '/finish')
+                self.assertEqual(result.status_code, 422)
+                self.assertEqual(result.json()['detail']['code'], 'PROBE_FAILED')
+                self.assertEqual(self.client.get(url).json()['state'], 'OPEN')
+                self.assertEqual(self.client.delete(url).status_code, 204)
             finally:
                 api.app.state.uploads = None
 

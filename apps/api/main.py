@@ -12,6 +12,7 @@ from planner import Sentence, select, validate_sentences
 from edit import EditError, build_edit
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
+from workers.media.probe import probe as probe_media, MediaError
 
 app = FastAPI(title='CutFlow local planning prototype')
 app.state.revisions = LocalRevisions(Path(os.environ['CUTFLOW_LOCAL_DB'])) if os.getenv('CUTFLOW_LOCAL_DB') else None
@@ -212,10 +213,15 @@ async def append_local_upload(upload_id: str, request: Request, upload_offset: i
 @app.post('/api/local/uploads/{upload_id}/finish')
 def finish_local_upload(upload_id: str):
     try:
-        upload_store().finish(upload_id)
-        return {'id': upload_id, 'state': 'COMPLETE'}
+        media = {}
+        def validate(path):
+            media.update(probe_media(path))
+        upload_store().finish(upload_id, validate=validate)
+        return {'id': upload_id, 'state': 'COMPLETE', 'media': media}
     except UploadError as exc:
         raise upload_http_error(exc) from exc
+    except MediaError as exc:
+        raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
 
 
 @app.delete('/api/local/uploads/{upload_id}', status_code=204)

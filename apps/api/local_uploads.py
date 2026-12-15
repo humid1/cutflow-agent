@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Callable
 
 MAX_SIZE = 1024 ** 3
 MAX_CHUNK = 8 * 1024 * 1024
@@ -97,7 +98,7 @@ class LocalUploads:
             db.execute('UPDATE uploads SET offset=? WHERE id=?', (new_offset, upload_id))
             return new_offset
 
-    def finish(self, upload_id: str) -> Path:
+    def finish(self, upload_id: str, validate: Callable[[Path], object] | None = None) -> Path:
         path = self._path(upload_id)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -105,6 +106,8 @@ class LocalUploads:
             if not row:
                 raise UploadError('NOT_FOUND')
             if row['state'] == 'COMPLETE':
+                if validate is not None:
+                    validate(path)
                 return path
             if row['expires_at'] <= row['now']:
                 raise UploadError('EXPIRED')
@@ -116,6 +119,10 @@ class LocalUploads:
                     digest.update(block)
             if path.stat().st_size != row['size'] or digest.hexdigest() != row['digest']:
                 raise UploadError('DIGEST_MISMATCH')
+            if validate is not None:
+                validate(path)
+            if db.execute('SELECT unixepoch()').fetchone()[0] >= row['expires_at']:
+                raise UploadError('EXPIRED')
             db.execute("UPDATE uploads SET state='COMPLETE' WHERE id=?", (upload_id,))
             return path
 
