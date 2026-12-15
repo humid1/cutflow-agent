@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, onBeforeUnmount } from 'vue'
+import { ref, watch, onBeforeUnmount, onMounted } from 'vue'
 
 type Sentence = { id: string; startMs: number; endMs: number; text: string }
 type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
@@ -60,6 +60,18 @@ let pendingSave: { key: string; body: string } | null = null
 let pendingCreate: { key: string; body: string } | null = null
 let inputVersion = 0
 let editVersion = 0
+const recentProjectKey = 'cutflow.local.recentProject'
+
+function rememberProject(id: string) {
+  try { localStorage.setItem(recentProjectKey, id) } catch { /* Storage may be disabled. */ }
+}
+
+onMounted(() => {
+  try {
+    const id = localStorage.getItem(recentProjectKey)
+    if (id && /^[a-f0-9]{32}$/.test(id)) { restoreId.value = id; void restoreProject() }
+  } catch { /* Manual project recovery remains available. */ }
+})
 
 async function restoreProject() {
   if (!restoreId.value.trim() || saving.value) return
@@ -103,12 +115,35 @@ async function restoreProject() {
     exportState.value = ''
     pendingExport = null
     localProject.value = { id: project.id, intentId: project.intentId, revision: project.revision }
+    uploadedId.value = project.uploadId || ''
     savedEditVersion = editVersion
+    rememberProject(project.id)
     saveMessage.value = `已恢复第 ${project.revision} 版。转写和字幕使用本地数据库内容。`
     restoreMessage.value = project.topic ? '项目已恢复。' : '项目已恢复。该项目没有保存主题，重新查找候选前请填写。'
+    if (project.revision > 0) void restoreProjectJobs(project.id, project.intentId, project.revision, editVersion)
   } catch (e) {
     restoreMessage.value = e instanceof TypeError ? '无法连接本地服务。' : (e as Error).message
   } finally { saving.value = false }
+}
+
+async function restoreProjectJobs(id: string, intentId: string, revision: number, editSnapshot: number) {
+  try {
+    const response = await fetch(`/api/local/projects/${encodeURIComponent(id)}/jobs`)
+    if (!response.ok) return
+    const result = await response.json()
+    if (localProject.value?.id !== id || localProject.value.intentId !== intentId ||
+        localProject.value.revision !== revision || result.intentId !== intentId || result.revision !== revision ||
+        editSnapshot !== editVersion) return
+    if (result.jobs.preview && !previewJob.value) {
+      previewJob.value = result.jobs.preview
+      void pollPreview(previewJob.value, ++previewGeneration, revision)
+    }
+    if (result.jobs.export && !exportJob.value) {
+      exportJob.value = result.jobs.export
+      exportRevision.value = revision
+      void pollExport(exportJob.value, ++exportGeneration, revision)
+    }
+  } catch { /* The saved project can still be edited if task lookup is unavailable. */ }
 }
 
 watch([topic, keyword, duration, transcript], () => {
@@ -171,6 +206,7 @@ async function createProject() {
     const project = await response.json()
     if (snapshot !== inputVersion) return
     localProject.value = project
+    rememberProject(project.id)
     pendingCreate = null
     pendingSave = null
     saveMessage.value = '本地项目已创建，当前为第 0 版。'
@@ -344,7 +380,12 @@ async function pollExport(jobId: string, generation: number, revision: number) {
     if (!response.ok) throw new Error('无法读取导出状态。')
     const job = await response.json()
     if (generation !== exportGeneration) return
-    if (job.state === 'SUCCEEDED') { exportReady.value = true; exportState.value = `第 ${revision} 版导出完成。`; return }
+    if (job.state === 'SUCCEEDED') {
+      const media = await fetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
+      if (generation !== exportGeneration) return
+      if (!media.ok) { exportState.value = '成片文件无法读取，请重新导出。'; return }
+      exportReady.value = true; exportState.value = `第 ${revision} 版导出完成。`; return
+    }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') {
       exportState.value = job.result?.stage === 'artifact_missing' ? '之前的成片文件已丢失，请重新导出。' : `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`
       return
@@ -390,7 +431,12 @@ async function pollPreview(jobId: string, generation: number, revision: number) 
     if (!response.ok) throw new Error('无法读取样片任务。')
     const job = await response.json()
     if (generation !== previewGeneration || localProject.value?.revision !== revision || savedEditVersion !== editVersion) return
-    if (job.state === 'SUCCEEDED') { previewReady.value = true; previewState.value = `第 ${revision} 版样片已就绪。`; return }
+    if (job.state === 'SUCCEEDED') {
+      const media = await fetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
+      if (generation !== previewGeneration || localProject.value?.revision !== revision || savedEditVersion !== editVersion) return
+      if (!media.ok) { previewState.value = '样片文件无法读取，请重新生成。'; return }
+      previewReady.value = true; previewState.value = `第 ${revision} 版样片已就绪。`; return
+    }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') { previewState.value = job.state === 'FAILED' ? '样片生成失败。' : '样片任务已取消。'; return }
     previewState.value = job.state === 'RUNNING' ? '正在生成样片。' : '样片任务排队中。'
     previewTimer = window.setTimeout(() => pollPreview(jobId, generation, revision), 2000)

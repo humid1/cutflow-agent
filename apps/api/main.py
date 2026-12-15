@@ -217,6 +217,15 @@ def get_local_project(project_id: str):
     return project
 
 
+@app.get('/api/local/projects/{project_id}/jobs')
+def get_local_project_jobs(project_id: str):
+    project = revision_store().get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    return {'revision': project['revision'], 'intentId': project['intentId'],
+            'jobs': job_store().latest_revision_jobs(project_id, project['intentId'], project['revision'])}
+
+
 @app.post('/api/local/uploads', status_code=201)
 def create_local_upload(request: LocalUploadRequest, idempotency_key: str | None = Header(default=None, min_length=1, max_length=128)):
     try:

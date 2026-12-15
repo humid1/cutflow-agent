@@ -300,6 +300,31 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = api.app.state.artifact_dir = None
 
+    def test_project_recovery_returns_only_latest_current_revision_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.revisions = api.LocalRevisions(root / 'revisions.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            try:
+                project = api.app.state.revisions.create(self.data['sentences'], self.data['sentences'], 45000, '阴天')
+                revisions = api.app.state.revisions
+                revisions.save(project['id'], project['intentId'], 0, 's1', 's1', [], 'contain')
+                payload = {'projectId': project['id'], 'intentId': project['intentId'], 'revision': 1}
+                api.app.state.jobs.create('preview', payload)
+                latest = api.app.state.jobs.create('preview', payload)
+                export = api.app.state.jobs.create('export', payload)
+                api.app.state.jobs.create('preview', {**payload, 'intentId': 'other'})
+                api.app.state.jobs.create('export', {**payload, 'projectId': 'other'})
+                url = f"/api/local/projects/{project['id']}/jobs"
+                result = self.client.get(url).json()
+                self.assertEqual(result, {'revision': 1, 'intentId': project['intentId'],
+                                          'jobs': {'preview': latest, 'export': export}})
+                revisions.save(project['id'], project['intentId'], 1, 's1', 's1', [], 'cover')
+                self.assertEqual(self.client.get(url).json()['jobs'], {})
+                self.assertEqual(self.client.get('/api/local/projects/missing/jobs').status_code, 404)
+            finally:
+                api.app.state.revisions = api.app.state.jobs = None
+
 
 if __name__ == '__main__':
     unittest.main()

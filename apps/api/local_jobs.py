@@ -141,3 +141,16 @@ class LocalJobs:
         data = dict(row)
         data['result'] = json.loads(data['result']) if data['result'] else None
         return data
+
+    def latest_revision_jobs(self, project_id: str, intent_id: str, revision: int) -> dict:
+        """Return the latest preview and export for exactly this saved project revision."""
+        with self.connect() as db:
+            rows = db.execute("SELECT id, kind FROM jobs WHERE kind IN ('preview', 'export') "
+                              "AND json_extract(payload, '$.projectId')=? "
+                              "AND json_extract(payload, '$.intentId')=? "
+                              "AND json_extract(payload, '$.revision')=? ORDER BY rowid DESC",
+                              (project_id, intent_id, revision)).fetchall()
+        result = {}
+        for row in rows:
+            result.setdefault(row['kind'], row['id'])
+        return result
