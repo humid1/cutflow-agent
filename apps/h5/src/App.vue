@@ -48,6 +48,14 @@ let previewGeneration = 0
 let previewTimer: number | undefined
 let savedEditVersion = -1
 let pendingPreview: { key: string; body: string } | null = null
+const exportJob = ref('')
+const exportRevision = ref(0)
+const exportState = ref('')
+const exportReady = ref(false)
+const exportBusy = ref(false)
+let exportGeneration = 0
+let exportTimer: number | undefined
+let pendingExport: { key: string; body: string } | null = null
 let pendingSave: { key: string; body: string } | null = null
 let pendingCreate: { key: string; body: string } | null = null
 let inputVersion = 0
@@ -88,6 +96,12 @@ async function restoreProject() {
     previewReady.value = false
     previewState.value = ''
     pendingPreview = null
+    exportGeneration++
+    window.clearTimeout(exportTimer)
+    exportJob.value = ''
+    exportReady.value = false
+    exportState.value = ''
+    pendingExport = null
     localProject.value = { id: project.id, intentId: project.intentId, revision: project.revision }
     savedEditVersion = editVersion
     saveMessage.value = `已恢复第 ${project.revision} 版。转写和字幕使用本地数据库内容。`
@@ -113,6 +127,12 @@ watch([topic, keyword, duration, transcript], () => {
   previewJob.value = ''
   previewReady.value = false
   pendingPreview = null
+  exportGeneration++
+  window.clearTimeout(exportTimer)
+  exportJob.value = ''
+  exportReady.value = false
+  exportState.value = ''
+  pendingExport = null
 }, { flush: 'sync' })
 watch([firstId, lastId, layout, captionEdits], () => {
   editVersion++
@@ -306,7 +326,49 @@ async function uploadVideo() {
     uploadMessage.value = e instanceof TypeError ? '网络中断，请重试以恢复进度。' : (e as Error).message
   } finally { uploadBusy.value = false }
 }
-onBeforeUnmount(() => { analysisGeneration++; previewGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+onBeforeUnmount(() => { analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+async function pollExport(jobId: string, generation: number, revision: number) {
+  window.clearTimeout(exportTimer)
+  try {
+    const response = await fetch(`/api/local/jobs/${jobId}`)
+    if (!response.ok) throw new Error('无法读取导出状态。')
+    const job = await response.json()
+    if (generation !== exportGeneration) return
+    if (job.state === 'SUCCEEDED') { exportReady.value = true; exportState.value = `第 ${revision} 版导出完成。`; return }
+    if (job.state === 'FAILED' || job.state === 'CANCELLED') { exportState.value = `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`; return }
+    exportState.value = job.state === 'RUNNING' ? `正在导出第 ${revision} 版。` : `第 ${revision} 版等待导出。`
+    exportTimer = window.setTimeout(() => pollExport(jobId, generation, revision), 2000)
+  } catch {
+    if (generation === exportGeneration) exportState.value = '导出状态读取失败，请刷新状态。'
+  }
+}
+async function requestExport() {
+  const project = localProject.value
+  if (!project || !previewReady.value || !previewJob.value || exportBusy.value) return
+  if (savedEditVersion !== editVersion) { exportState.value = '请先保存当前编辑并生成样片。'; return }
+  if (!window.confirm(`确认导出第 ${project.revision} 版？成片为 1080×1920，使用当前样片的内容。`)) return
+  const body = JSON.stringify({ intentId: project.intentId, revision: project.revision, previewJobId: previewJob.value, confirmed: true })
+  if (pendingExport && pendingExport.body !== body) { exportState.value = '上次导出请求结果未知，请先恢复原版本后重试。'; return }
+  pendingExport ??= { key: crypto.randomUUID(), body }
+  exportBusy.value = true
+  const generation = ++exportGeneration
+  const revision = project.revision
+  window.clearTimeout(exportTimer)
+  try {
+    const response = await fetch(`/api/local/projects/${project.id}/exports`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingExport.key }, body: pendingExport.body })
+    const result = await response.json()
+    if (generation !== exportGeneration) return
+    if (!response.ok) { pendingExport = null; throw new Error('导出请求失败，请检查当前版本和样片。') }
+    pendingExport = null
+    exportJob.value = result.jobId
+    exportRevision.value = revision
+    exportReady.value = false
+    await pollExport(result.jobId, generation, revision)
+  } catch (e) {
+    if (generation === exportGeneration) exportState.value = e instanceof TypeError ? '导出请求结果未知，请直接重试。' : (e as Error).message
+  } finally { exportBusy.value = false }
+}
 async function pollPreview(jobId: string, generation: number, revision: number) {
   window.clearTimeout(previewTimer)
   if (savedEditVersion !== editVersion) { previewState.value = '请先保存当前编辑内容。'; return }
@@ -500,6 +562,7 @@ async function submit() {
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div><label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
     <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本仅保存在已配置的本地数据库。修改目标或转写后需要创建新项目。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p></section>
     <section v-if="localProject && localProject.revision > 0" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
+    <section v-if="localProject && localProject.revision > 0" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob && !exportReady" type="button" class="secondary" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button><a v-if="exportReady" class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
   </main>
 </template>

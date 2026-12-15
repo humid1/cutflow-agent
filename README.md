@@ -48,7 +48,7 @@ python -m venv .venv
 
 本地开发接口 `POST /api/local/projects/{id}/previews` 可检查项目绑定的素材和当前版本后创建样片任务。启动执行器时指定 `--artifacts` 私有目录可处理样片任务，并通过 `CUTFLOW_ARTIFACT_DIR` 为 API 配置同一目录。成功任务可通过 `/api/local/jobs/{id}/media` 读取样片，H5 可提交任务并播放结果。桌面浏览器已使用合成视频和手工转写验证样片加载，真实语音及手机端仍待验证。崩溃时可能留下孤立文件，接口没有用户身份校验，仅用于本地开发。
 
-本地 `POST /api/local/projects/{id}/exports` 要求用户确认并引用同一当前版本的已完成样片，执行器使用高清配置处理导出。同版活动或成功导出会复用任务。该能力尚未接入 H5，也未完成高清真实素材验收。
+本地 `POST /api/local/projects/{id}/exports` 要求用户确认并引用同一当前版本的已完成样片，执行器使用高清配置处理导出。同版活动或成功导出会复用任务。H5 已接入确认和下载入口，高清导出流程尚未完成浏览器及真实素材验收。
 
 `apps/api/local_revisions.py` 提供 SQLite 版本存储原型，使用事务拒绝过期目标和并发版本覆盖。启动 API 前可在当前 PowerShell 会话设置 `$env:CUTFLOW_LOCAL_DB = '本地数据库绝对路径'`，启用 `/api/local/projects` 下的创建、保存和读取接口。保存需提供 `Idempotency-Key`。这些接口只供可信本地测试，尚无身份验证、素材归属、到期删除或正式 PostgreSQL 存储，数据库包含明文转写。
 
