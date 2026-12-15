@@ -1,0 +1,6 @@
+{
+  "inMs": 1000,
+  "outMs": 5000,
+  "layout": "contain",
+  "cues": [{"startMs": 1500, "endMs": 3000, "text": "示例字幕"}]
+}

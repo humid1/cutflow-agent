@@ -1,0 +1,59 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+
+type Sentence = { id: string; startMs: number; endMs: number; text: string }
+type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
+const topic = ref('')
+const keyword = ref('')
+const duration = ref(45)
+const transcript = ref('')
+const candidates = ref<Candidate[] | null>(null)
+const error = ref('')
+const busy = ref(false)
+
+function parseTranscript(value: string): Sentence[] {
+  return value.split(/\r?\n/).filter(line => line.trim()).map((line, index) => {
+    const match = line.match(/^\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s+(.+?)\s*$/)
+    if (!match) throw new Error(`第 ${index + 1} 行格式有误，请使用“起始秒-结束秒 原文”。`)
+    return { id: `s${index + 1}`, startMs: Math.round(Number(match[1]) * 1000), endMs: Math.round(Number(match[2]) * 1000), text: match[3]! }
+  })
+}
+
+function clock(ms: number) {
+  const seconds = Math.floor(ms / 1000)
+  return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+async function submit() {
+  error.value = ''
+  candidates.value = null
+  try {
+    const sentences = parseTranscript(transcript.value)
+    if (!topic.value.trim() || !sentences.length) throw new Error('请填写主题并至少输入一句转写。')
+    busy.value = true
+    const response = await fetch('/api/local/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, sentences }) })
+    if (!response.ok) throw new Error(response.status === 422 ? '请检查时间顺序、句子范围和目标时长。' : '服务暂时不可用，请稍后重试。')
+    const result = await response.json()
+    candidates.value = result.candidates
+  } catch (e) {
+    error.value = e instanceof TypeError ? '无法连接本地服务，请确认 API 已启动。' : (e as Error).message
+  } finally { busy.value = false }
+}
+</script>
+
+<template>
+  <main class="shell">
+    <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span></header>
+    <section class="intro"><p class="eyebrow">从一句话开始</p><h1>找到值得留下的片段</h1><p>告诉剪序你想讲什么，再用原文核对每一个候选。</p></section>
+    <div class="layout"><section class="card"><div class="section-head"><div><span class="step">01</span><h2>描述你的目标</h2></div><p>支持带时间码的逐句转写</p></div>
+      <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" maxlength="200" placeholder="例如：窗边布光" required>
+      <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" maxlength="200" placeholder="例如：阴天"></div></div>
+      <label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
+      <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
+    </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div>
+      <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
+      <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p>检查主题或必含词是否出现在同一句原文中，也可以调整输入后重试。</p></div>
+      <div v-else class="candidate-list"><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文依据 · {{ item.evidenceSentenceIds.join('、') }}</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><p class="hint">句子范围 {{ item.firstSentenceId }} — {{ item.lastSentenceId }}</p></article></div>
+    </section></div><footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
+  </main>
+</template>

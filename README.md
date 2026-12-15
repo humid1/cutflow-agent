@@ -1,0 +1,68 @@
+# 剪序 CutFlow · 自动剪辑 Agent
+
+**把一段中文口播剪成一条能逐句核对的竖屏短片。** 在手机浏览器上传素材，用一句话描述要讲的内容，检查 Agent 选中的原话和切点，确认版本后导出。
+
+> 项目处于 M0 可行性验证阶段。产品名、用户场景、技术栈和指标均为提案，完整应用尚未实现。
+
+## 媒体处理验证
+
+已添加本地媒体渲染原型，需要 Python 3、FFmpeg、ffprobe，以及包含 libx264 和 libass 的 FFmpeg 构建。准备含音频的视频后，在项目根目录执行：
+
+```powershell
+python workers/media/render.py input.mp4 workers/media/example-edit.json preview.mp4 --quality preview
+python workers/media/render.py input.mp4 workers/media/example-edit.json export.mp4 --quality export
+python -m unittest discover -s tests -v
+```
+
+剪辑清单采用原片毫秒时间，字幕在渲染时裁切并转换为成片时间。当前原型用于验证单段剪辑，尚未完成原始音画偏移、可变帧率、中文字体配置和人工字幕锚点的验收，也没有 H5、上传或语音识别服务。请勿用于处理未授权素材。
+
+`packages/planner/planner.py` 提供独立的规则选段原型，接收带时间码的句子、主题和可选必含词，返回原文证据和最多三个候选。当前主题和关键词要求在单句原文中完整匹配，尚无中文分词、语义相似度、模型重排或自动转写。实际素材可能因为错字、同义表达或跨句表达而没有候选，仍需接入完整逐句手选流程。
+
+## 本地规划接口
+
+安装 Python 依赖后可在项目根目录启动本地原型。
+
+```powershell
+python -m venv .venv
+.venv/Scripts/python -m pip install -r apps/api/requirements.txt
+.venv/Scripts/python -m uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
+```
+
+访问 `http://127.0.0.1:8000/docs` 可以提交主题、时长、必含词和带时间码的逐句转写，查看候选。该接口没有账号或权限控制，仅供本机开发验证，不应部署到公网或接收真实用户资料。安装依赖后使用 `.venv/Scripts/python -m unittest discover -s tests -v` 执行测试。
+
+## H5 选段页面
+
+启动本地 API 后，在另一个终端运行：
+
+```powershell
+cd apps/h5
+npm install
+npm run dev
+```
+
+打开终端显示的本地地址，可填写主题、必含词和逐句时间码，并调用本地接口查看候选。此页面是选段实验界面，上传、播放、审片、导出和项目管理尚未接入。
+
+从 [规划导航](docs/README.md) 开始。想先看效果可直接读 [手机审片线框](docs/03-h5.md)，评估开发量可看 [交付与验收](docs/07-delivery.md)。
+
+```text
+cutflow-agent/
+├─ docs/                   调研、产品、交互、工程、验收
+│  └─ audits/              三轮文档审计
+├─ apps/
+│  ├─ h5/src/
+│  │  ├─ pages/            页面和路由
+│  │  ├─ components/       播放器、句子列表、任务提示
+│  │  └─ services/         上传、会话与状态同步
+│  └─ api/                 项目、权限、任务、媒体访问
+├─ packages/
+│  ├─ contracts/           接口与剪辑清单的版本化定义
+│  └─ planner/             目标解析、候选排序、规则校验
+├─ workers/media/          探测、转写、预览、导出、质检
+├─ infra/                  单机环境、运行配置与清理任务
+└─ tests/
+   ├─ fixtures/            合成样例和预期时间点
+   ├─ evaluation/          选段质量、成本与耗时评测
+   └─ e2e/                 H5 端到端场景
+```
+
+第一项开发验证是用一段带已知切点的授权素材，跑通“保留指定原话 → 生成低清样片 → 对照原声 → 导出同版成片”。先确认这条路径可信，再扩大素材类型。

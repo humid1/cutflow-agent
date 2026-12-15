@@ -1,0 +1,75 @@
+"""Render an immutable, single-interval edit using a shared subtitle timeline."""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def project_cues(cues: list[dict], start: int, end: int) -> list[dict]:
+    result = []
+    for cue in cues:
+        left, right = max(start, cue['startMs']), min(end, cue['endMs'])
+        if left < right:
+            result.append({'startMs': left - start, 'endMs': right - start, 'text': cue['text']})
+    return result
+
+
+def timestamp(ms: int) -> str:
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f'{h:02}:{m:02}:{s:02},{ms:03}'
+
+
+def render(source: Path, target: Path, edit: dict, quality: str) -> None:
+    start, end = edit['inMs'], edit['outMs']
+    if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start:
+        raise ValueError('Invalid edit interval')
+    if edit.get('layout', 'contain') not in ('contain', 'cover'):
+        raise ValueError('Invalid layout')
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                            '-of', 'json', str(source)], capture_output=True, text=True, check=True)
+    duration = float(json.loads(probe.stdout)['format']['duration'])
+    if end > round(duration * 1000):
+        raise ValueError('Edit exceeds source duration')
+    cues = project_cues(edit.get('cues', []), start, end)
+    for index, cue in enumerate(cues):
+        if not isinstance(cue['text'], str) or '\n' in cue['text'] or len(cue['text']) > 100:
+            raise ValueError('Invalid subtitle text')
+        if index and cues[index - 1]['endMs'] > cue['startMs']:
+            raise ValueError('Overlapping subtitles')
+    width, height = (540, 960) if quality == 'preview' else (1080, 1920)
+    mode = 'decrease' if edit.get('layout', 'contain') == 'contain' else 'increase'
+    fit = f'scale={width}:{height}:force_original_aspect_ratio={mode}'
+    fit += f',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2' if mode == 'decrease' else f',crop={width}:{height}'
+    with tempfile.TemporaryDirectory() as temp:
+        subtitle = Path(temp) / 'captions.srt'
+        subtitle.write_text('\n\n'.join(f"{i}\n{timestamp(c['startMs'])} --> {timestamp(c['endMs'])}\n{c['text']}"
+                                       for i, c in enumerate(cues, 1)), encoding='utf-8')
+        # Keep a safe fixed filename and use cwd to avoid FFmpeg filter path escaping.
+        video = f'[0:v]trim=start={start/1000}:end={end/1000},setpts=PTS-STARTPTS,{fit},fps=30'
+        if cues:
+            video += ",subtitles=captions.srt:force_style='FontName=Arial,FontSize=18,MarginV=35'"
+        video += '[v]'
+        audio = f'[0:a]atrim=start={start/1000}:end={end/1000},asetpts=PTS-STARTPTS[a]'
+        subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source.resolve()),
+                        '-filter_complex', video + ';' + audio, '-map', '[v]', '-map', '[a]',
+                        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+                        '-c:a', 'aac', '-movflags', '+faststart', str(target.resolve())], cwd=temp, check=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('edit', type=Path)
+    parser.add_argument('target', type=Path)
+    parser.add_argument('--quality', choices=['preview', 'export'], default='preview')
+    args = parser.parse_args()
+    render(args.source, args.target, json.loads(args.edit.read_text(encoding='utf-8')), args.quality)
+
+
+if __name__ == '__main__':
+    main()
