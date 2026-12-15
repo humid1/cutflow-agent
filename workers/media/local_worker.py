@@ -1,0 +1,52 @@
+"""Single-host development worker. Never expose its queue to untrusted callers."""
+from __future__ import annotations
+
+import argparse
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
+from local_jobs import LocalJobs
+from analyze import analyze, AnalysisError
+
+
+def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 15) -> bool:
+    if heartbeat_seconds <= 0 or heartbeat_seconds >= lease_seconds:
+        raise ValueError('Heartbeat must be positive and shorter than the lease')
+    job = jobs.claim(lease_seconds, kind='analyze')
+    if job is None:
+        return False
+    stop = threading.Event()
+    def heartbeat():
+        while not stop.wait(heartbeat_seconds):
+            try:
+                if not jobs.renew(job['id'], job['token'], lease_seconds):
+                    break
+            except Exception:
+                break
+    thread = threading.Thread(target=heartbeat, daemon=True)
+    thread.start()
+    try:
+        payload = job['payload']
+        result = analyze(Path(payload['source']), Path(payload['model']), payload['topic'],
+                         payload.get('targetSec', 45), payload.get('requiredKeyword', ''), payload.get('device', 'cpu'))
+        jobs.finish(job['id'], job['token'], result)
+    except Exception as exc:
+        stage = exc.stage if isinstance(exc, AnalysisError) else 'worker'
+        jobs.fail(job['id'], job['token'], stage)
+    finally:
+        stop.set()
+        thread.join()
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('database', type=Path)
+    args = parser.parse_args()
+    run_one(LocalJobs(args.database))
+
+
+if __name__ == '__main__':
+    main()

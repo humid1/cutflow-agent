@@ -37,14 +37,15 @@ class LocalJobs:
                        (job_id, kind, json.dumps(payload, ensure_ascii=False), 'QUEUED'))
         return job_id
 
-    def claim(self, lease_seconds: int = 60) -> dict | None:
+    def claim(self, lease_seconds: int = 60, kind: str | None = None) -> dict | None:
         if lease_seconds <= 0:
             raise ValueError('Lease must be positive')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute("UPDATE jobs SET state=CASE WHEN attempt>=3 THEN 'FAILED' ELSE 'QUEUED' END, "
                        "token=NULL, lease_until=NULL WHERE state='RUNNING' AND lease_until<=unixepoch()")
-            row = db.execute("SELECT * FROM jobs WHERE state='QUEUED' ORDER BY created, rowid LIMIT 1").fetchone()
+            row = db.execute("SELECT * FROM jobs WHERE state='QUEUED' AND (? IS NULL OR kind=?) "
+                             "ORDER BY created, rowid LIMIT 1", (kind, kind)).fetchone()
             if row is None:
                 return None
             token = uuid.uuid4().hex
@@ -71,6 +72,12 @@ class LocalJobs:
         with self.connect() as db:
             return db.execute("UPDATE jobs SET state='CANCELLED', token=NULL, lease_until=NULL "
                               "WHERE id=? AND state IN ('QUEUED','RUNNING')", (job_id,)).rowcount == 1
+
+    def fail(self, job_id: str, token: str, stage: str) -> bool:
+        with self.connect() as db:
+            return db.execute("UPDATE jobs SET state='FAILED', result=?, token=NULL, lease_until=NULL "
+                              "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
+                              (json.dumps({'stage': stage}), job_id, token)).rowcount == 1
 
     def get(self, job_id: str) -> dict | None:
         with self.connect() as db:

@@ -13,7 +13,7 @@ CutFlow is an early-stage prototype for finding and reviewing short clips from C
 
 Video upload, authentication, persistent projects and revisions, automatic transcription integration, and browser preview and export are still under development. The API has no authentication and must only be used locally with test data. Speech recognition with real model weights and complete audio/video synchronization have not yet been validated.
 
-An isolated SQLite task-lease prototype is included for local concurrency experiments. It is not connected to the API or media worker and does not implement the planned production PostgreSQL queue.
+An SQLite task-lease prototype and a local analysis worker are included for development. They are not connected to the API and do not implement the planned production PostgreSQL queue. Cancellation prevents result publication but does not stop a running media process.
 
 ## Run locally
 
