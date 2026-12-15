@@ -78,3 +78,10 @@ class LocalUploadsTest(unittest.TestCase):
         self.assertEqual(self.store.finish(new_upload).read_bytes(), self.data)
         with self.assertRaisesRegex(module.UploadError, 'UPLOAD_CLOSED'):
             self.store.discard(new_upload)
+
+    def test_create_retry_is_idempotent_and_rejects_changed_metadata(self):
+        digest = hashlib.sha256(self.data).hexdigest()
+        first = self.store.create(len(self.data), digest, 'request-key')
+        self.assertEqual(first, self.store.create(len(self.data), digest, 'request-key'))
+        with self.assertRaisesRegex(module.UploadError, 'IDEMPOTENCY_CONFLICT'):
+            self.store.create(len(self.data) + 1, digest, 'request-key')

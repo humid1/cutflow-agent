@@ -280,11 +280,16 @@ async function uploadVideo() {
   try {
     const digest = await hashFile(file)
     const key = `cutflow-upload:${digest}:${file.size}`
-    let id = localStorage.getItem(key)
+    const saved = localStorage.getItem(key)
+    let session: { key: string; id?: string }
+    try {
+      session = saved ? (saved.startsWith('{') ? JSON.parse(saved) : { key: crypto.randomUUID(), id: saved }) : { key: crypto.randomUUID() }
+    } catch { session = { key: crypto.randomUUID() } }
+    let id = session.id ?? null
     let offset = 0
     if (id) {
       const status = await fetch(`/api/local/uploads/${id}`)
-      if (status.status === 404 || status.status === 410) { localStorage.removeItem(key); id = null }
+      if (status.status === 404 || status.status === 410) { localStorage.removeItem(key); id = null; session = { key: crypto.randomUUID() } }
       else if (!status.ok) throw new Error('无法读取上传进度。')
       else {
         const info = await status.json()
@@ -294,11 +299,16 @@ async function uploadVideo() {
       }
     }
     if (!id) {
-      const response = await fetch('/api/local/uploads', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      localStorage.setItem(key, JSON.stringify(session))
+      const response = await fetch('/api/local/uploads', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': session.key },
         body: JSON.stringify({ size: file.size, sha256: digest }) })
+      if (response.status === 404 || response.status === 410) { localStorage.removeItem(key); throw new Error('上传会话已失效，请重试重新开始。') }
       if (!response.ok) throw new Error(response.status === 503 ? '本地上传存储尚未配置。' : '创建上传会话失败。')
-      id = (await response.json()).id as string
-      localStorage.setItem(key, id)
+      const created = await response.json()
+      id = created.id as string
+      offset = created.offset
+      session.id = id
+      localStorage.setItem(key, JSON.stringify(session))
     }
     while (offset < file.size) {
       uploadMessage.value = `正在上传 ${Math.round(offset / file.size * 100)}%`

@@ -134,6 +134,23 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.uploads = None
 
+    def test_upload_creation_retry_returns_current_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.uploads = api.LocalUploads(Path(tmp))
+            try:
+                data = b'example video'
+                body = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+                headers = {'Idempotency-Key': 'upload-create-1'}
+                first = self.client.post('/api/local/uploads', json=body, headers=headers).json()
+                self.client.patch('/api/local/uploads/' + first['id'], content=data[:5],
+                                  headers={'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'})
+                second = self.client.post('/api/local/uploads', json=body, headers=headers)
+                self.assertEqual(second.json(), {'id': first['id'], 'offset': 5})
+                body['size'] += 1
+                self.assertEqual(self.client.post('/api/local/uploads', json=body, headers=headers).status_code, 409)
+            finally:
+                api.app.state.uploads = None
+
     def test_analysis_requires_complete_upload_and_reuses_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

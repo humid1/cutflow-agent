@@ -117,7 +117,7 @@ def upload_store() -> LocalUploads:
 
 def upload_http_error(exc: UploadError) -> HTTPException:
     code = str(exc)
-    status = {'NOT_FOUND': 404, 'EXPIRED': 410, 'OFFSET_CONFLICT': 409, 'UPLOAD_CLOSED': 409,
+    status = {'NOT_FOUND': 404, 'EXPIRED': 410, 'OFFSET_CONFLICT': 409, 'UPLOAD_CLOSED': 409, 'IDEMPOTENCY_CONFLICT': 409,
               'INCOMPLETE': 409, 'DIGEST_MISMATCH': 422, 'SIZE_EXCEEDED': 413}.get(code, 422)
     return HTTPException(status_code=status, detail={'code': code})
 
@@ -218,9 +218,11 @@ def get_local_project(project_id: str):
 
 
 @app.post('/api/local/uploads', status_code=201)
-def create_local_upload(request: LocalUploadRequest):
+def create_local_upload(request: LocalUploadRequest, idempotency_key: str | None = Header(default=None, min_length=1, max_length=128)):
     try:
-        return {'id': upload_store().create(request.size, request.sha256), 'offset': 0}
+        store = upload_store()
+        upload_id = store.create(request.size, request.sha256, idempotency_key)
+        return {'id': upload_id, 'offset': store.status(upload_id)['offset']}
     except UploadError as exc:
         raise upload_http_error(exc) from exc
 

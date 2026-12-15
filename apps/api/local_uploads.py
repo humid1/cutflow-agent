@@ -29,6 +29,8 @@ class LocalUploads:
             db.execute('''CREATE TABLE IF NOT EXISTS uploads (
                 id TEXT PRIMARY KEY, size INTEGER NOT NULL, digest TEXT NOT NULL,
                 offset INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'OPEN')''')
+            db.execute('''CREATE TABLE IF NOT EXISTS upload_requests (
+                request_key TEXT PRIMARY KEY, size INTEGER NOT NULL, digest TEXT NOT NULL, upload_id TEXT NOT NULL)''')
             if 'expires_at' not in {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}:
                 db.execute('ALTER TABLE uploads ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0')
                 db.execute('UPDATE uploads SET expires_at=unixepoch()+? WHERE expires_at=0', (UPLOAD_TTL_SECONDS,))
@@ -48,13 +50,24 @@ class LocalUploads:
             raise UploadError('NOT_FOUND')
         return self.root / (upload_id + '.bin')
 
-    def create(self, size: int, digest: str) -> str:
+    def create(self, size: int, digest: str, request_key: str | None = None) -> str:
         if type(size) is not int or not 0 < size <= MAX_SIZE or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise UploadError('INVALID_METADATA')
+        if request_key is not None and (not request_key.strip() or len(request_key) > 128):
             raise UploadError('INVALID_METADATA')
         upload_id = uuid.uuid4().hex
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if request_key is not None:
+                old = db.execute('SELECT * FROM upload_requests WHERE request_key=?', (request_key,)).fetchone()
+                if old:
+                    if old['size'] != size or old['digest'] != digest:
+                        raise UploadError('IDEMPOTENCY_CONFLICT')
+                    return old['upload_id']
             db.execute('INSERT INTO uploads (id,size,digest,expires_at) VALUES (?,?,?,unixepoch()+?)',
                        (upload_id, size, digest, UPLOAD_TTL_SECONDS))
+            if request_key is not None:
+                db.execute('INSERT INTO upload_requests VALUES (?,?,?,?)', (request_key, size, digest, upload_id))
         return upload_id
 
     def status(self, upload_id: str) -> dict:
