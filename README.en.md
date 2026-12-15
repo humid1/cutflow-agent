@@ -15,7 +15,7 @@ Video upload, authentication, persistent projects and revisions, automatic trans
 
 An optional SQLite revision API can be enabled by setting `CUTFLOW_LOCAL_DB` to a local database path before starting the API. The H5 interface can create a local project, save revisions and restore the latest version by project ID when captions match transcript sentences. New projects retain the topic and target duration. This development prototype has no user isolation or retention controls and stores transcripts in plaintext.
 
-An SQLite task-lease prototype and a local analysis worker are included for development. They are not connected to the API and do not implement the planned production PostgreSQL queue. Cancellation prevents result publication but does not stop a running media process.
+An SQLite task-lease prototype and a local analysis worker are included for development. The local API can enqueue analysis jobs, and the worker can poll continuously using `--watch`. This does not implement the planned production PostgreSQL queue. Cancellation prevents result publication but does not stop a running media process.
 
 Setting `CUTFLOW_UPLOAD_DIR` enables an unauthenticated local chunk-upload prototype. The H5 page can calculate a file hash and resume interrupted uploads after the same file is selected again. It is not tus-compatible and does not yet associate uploads with projects or clean up completed files. Use it only for local testing.
 

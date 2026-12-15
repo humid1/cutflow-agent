@@ -1,6 +1,7 @@
 import importlib.util
 import tempfile
 import subprocess
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -49,3 +50,20 @@ class LocalWorkerTest(unittest.TestCase):
         self.assertEqual(self.jobs.get(job)['state'], 'QUEUED')
         self.assertEqual(self.jobs.get(job)['result'], {'stage': 'extract_audio'})
         self.assertIsNone(self.jobs.claim())
+
+    def test_watch_loop_waits_for_work_and_stops_after_current_job(self):
+        stop = threading.Event()
+        calls = []
+        def run(jobs):
+            calls.append(1)
+            if len(calls) == 2:
+                stop.set()
+                return True
+            return False
+        with patch.object(worker, 'run_one', side_effect=run):
+            worker.run_loop(self.jobs, stop, poll_seconds=0.001)
+        self.assertEqual(len(calls), 2)
+
+    def test_watch_loop_rejects_invalid_interval(self):
+        with self.assertRaises(ValueError):
+            worker.run_loop(self.jobs, threading.Event(), 0)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -43,11 +44,36 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
     return True
 
 
+def run_loop(jobs: LocalJobs, stop: threading.Event, poll_seconds: float = 2) -> None:
+    if poll_seconds <= 0:
+        raise ValueError('Polling interval must be positive')
+    while not stop.is_set():
+        if not run_one(jobs):
+            stop.wait(poll_seconds)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('database', type=Path)
+    parser.add_argument('--watch', action='store_true', help='Keep polling until interrupted')
+    parser.add_argument('--poll-seconds', type=float, default=2)
     args = parser.parse_args()
-    run_one(LocalJobs(args.database))
+    jobs = LocalJobs(args.database)
+    if not args.watch:
+        run_one(jobs)
+        return
+    if args.poll_seconds <= 0:
+        parser.error('Polling interval must be positive')
+    stop = threading.Event()
+    def request_stop(signum, frame):
+        stop.set()
+    previous_int = signal.signal(signal.SIGINT, request_stop)
+    previous_term = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        run_loop(jobs, stop, args.poll_seconds)
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 if __name__ == '__main__':
