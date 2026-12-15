@@ -59,7 +59,8 @@ class ApiTest(unittest.TestCase):
             try:
                 project = self.client.post('/api/local/projects', json={
                     'durationMs': 45000, 'requiredKeyword': '阴天', 'sentences': self.data['sentences'],
-                    'cues': [{'id': 'c1', 'startMs': 0, 'endMs': 1000, 'text': '阴天'}]}).json()
+                    'cues': [{'id': 'c1', 'startMs': 0, 'endMs': 1000, 'text': '阴天'}]},
+                    headers={'Idempotency-Key': 'project-1'}).json()
                 url = f"/api/local/projects/{project['id']}/revisions"
                 body = {'intentId': project['intentId'], 'baseRevision': 0,
                         'firstSentenceId': 's1', 'lastSentenceId': 's1'}
@@ -71,6 +72,21 @@ class ApiTest(unittest.TestCase):
                 body['layout'] = 'cover'
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'request-1'}).status_code, 409)
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'request-2'}).json()['detail']['code'], 'REVISION_CONFLICT')
+            finally:
+                api.app.state.revisions = None
+
+    def test_project_creation_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'local.sqlite')
+            try:
+                data = {'durationMs': 45000, 'sentences': self.data['sentences'], 'cues': []}
+                headers = {'Idempotency-Key': 'project-retry'}
+                first = self.client.post('/api/local/projects', json=data, headers=headers)
+                second = self.client.post('/api/local/projects', json=data, headers=headers)
+                self.assertEqual(first.status_code, 201)
+                self.assertEqual(first.json(), second.json())
+                data['requiredKeyword'] = '阴天'
+                self.assertEqual(self.client.post('/api/local/projects', json=data, headers=headers).status_code, 409)
             finally:
                 api.app.state.revisions = None
 

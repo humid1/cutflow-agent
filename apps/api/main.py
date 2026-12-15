@@ -102,7 +102,7 @@ def validate_edit(request: EditRequest):
 
 
 @app.post('/api/local/projects', status_code=201)
-def create_local_project(request: LocalProjectRequest):
+def create_local_project(request: LocalProjectRequest, idempotency_key: str = Header(min_length=1, max_length=128)):
     try:
         sentences = [Sentence(s.id, s.startMs, s.endMs, s.text) for s in request.sentences]
         validate_sentences(sentences)
@@ -110,8 +110,14 @@ def create_local_project(request: LocalProjectRequest):
             raise ValueError('Transcript exceeds duration')
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return revision_store().create([s.model_dump() for s in request.sentences],
-                                   [cue.model_dump() for cue in request.cues], request.durationMs, request.requiredKeyword)
+    try:
+        return revision_store().create([s.model_dump() for s in request.sentences],
+                                       [cue.model_dump() for cue in request.cues], request.durationMs,
+                                       request.requiredKeyword, idempotency_key)
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post('/api/local/projects/{project_id}/revisions')

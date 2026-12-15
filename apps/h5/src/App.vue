@@ -24,6 +24,7 @@ const localProject = ref<{ id: string; intentId: string; revision: number } | nu
 const saving = ref(false)
 const saveMessage = ref('')
 let pendingSave: { key: string; body: string } | null = null
+let pendingCreate: { key: string; body: string } | null = null
 let inputVersion = 0
 let editVersion = 0
 
@@ -35,6 +36,7 @@ watch([topic, keyword, duration, transcript], () => {
   validation.value = ''
   localProject.value = null
   pendingSave = null
+  pendingCreate = null
   saveMessage.value = ''
 }, { flush: 'sync' })
 watch([firstId, lastId, layout, captionEdits], () => {
@@ -61,17 +63,20 @@ async function createProject() {
   const snapshot = inputVersion
   try {
     const sentences = submittedSentences.value
-    const response = await fetch('/api/local/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value,
-        sentences, cues: sentences }) })
+    const body = JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value,
+      sentences, cues: sentences })
+    pendingCreate ??= { key: crypto.randomUUID(), body }
+    const response = await fetch('/api/local/projects', { method: 'POST',
+      body: pendingCreate.body, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingCreate.key } })
     if (!response.ok) throw new Error(response.status === 503 ? '本地版本存储尚未配置。' : '创建失败，请检查转写。')
     const project = await response.json()
     if (snapshot !== inputVersion) return
     localProject.value = project
+    pendingCreate = null
     pendingSave = null
     saveMessage.value = '本地项目已创建，当前为第 0 版。'
   } catch (e) {
-    if (snapshot === inputVersion) saveMessage.value = e instanceof TypeError ? '创建请求未确认，请检查服务后重试，可能产生重复项目。' : (e as Error).message
+    if (snapshot === inputVersion) saveMessage.value = e instanceof TypeError ? '创建结果未知，请直接重试当前内容。' : (e as Error).message
   } finally { saving.value = false }
 }
 async function saveRevision() {

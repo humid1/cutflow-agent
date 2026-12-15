@@ -37,6 +37,10 @@ class LocalRevisions:
                     revision INTEGER NOT NULL, PRIMARY KEY (project_id, request_key),
                     FOREIGN KEY (project_id, revision) REFERENCES revisions(project_id, revision)
                 );
+                CREATE TABLE IF NOT EXISTS project_requests (
+                    request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, project_id TEXT NOT NULL,
+                    intent_id TEXT NOT NULL, FOREIGN KEY (project_id) REFERENCES projects(id)
+                );
             ''')
 
     @contextmanager
@@ -50,12 +54,27 @@ class LocalRevisions:
         finally:
             db.close()
 
-    def create(self, sentences: list[dict], cues: list[dict], duration_ms: int, keyword: str) -> dict:
+    def create(self, sentences: list[dict], cues: list[dict], duration_ms: int, keyword: str,
+               request_key: str | None = None) -> dict:
+        if request_key is not None and (not request_key.strip() or len(request_key) > 128):
+            raise ValueError('Invalid request key')
+        payload = {'sentences': sentences, 'cues': cues, 'durationMs': duration_ms, 'keyword': keyword}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                           separators=(',', ':')).encode('utf-8')).hexdigest()
         project_id, intent_id = uuid.uuid4().hex, uuid.uuid4().hex
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if request_key is not None:
+                old = db.execute('SELECT * FROM project_requests WHERE request_key=?', (request_key,)).fetchone()
+                if old:
+                    if old['request_hash'] != digest:
+                        raise Conflict('IDEMPOTENCY_CONFLICT')
+                    return {'id': old['project_id'], 'intentId': old['intent_id'], 'revision': 0}
             db.execute('INSERT INTO projects VALUES (?, ?, 0, ?, ?, ?, ?)',
                        (project_id, intent_id, json.dumps(sentences, ensure_ascii=False),
                         json.dumps(cues, ensure_ascii=False), duration_ms, keyword))
+            if request_key is not None:
+                db.execute('INSERT INTO project_requests VALUES (?, ?, ?, ?)', (request_key, digest, project_id, intent_id))
         return {'id': project_id, 'intentId': intent_id, 'revision': 0}
 
     def change_intent(self, project_id: str, base_intent: str, keyword: str) -> str:
