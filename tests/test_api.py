@@ -282,6 +282,19 @@ class ApiTest(unittest.TestCase):
                 second = self.client.post(url, json=body, headers={'Idempotency-Key': 'two'})
                 self.assertEqual(first.status_code, 202)
                 self.assertEqual(first.json(), second.json())
+                export = first.json()['jobId']
+                claim = api.app.state.jobs.claim(kind='export')
+                export_name = f"{export}-{claim['token']}.mp4"
+                export_path = api.app.state.artifact_dir / export_name
+                export_path.write_bytes(b'export')
+                api.app.state.jobs.finish(export, claim['token'], {'artifact': export_name})
+                self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'existing'}).json()['jobId'], export)
+                export_path.unlink()
+                self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'one'}).json()['jobId'], export)
+                self.assertEqual(api.app.state.jobs.get(export)['result']['stage'], 'artifact_missing')
+                replacement = self.client.post(url, json=body, headers={'Idempotency-Key': 'replacement'}).json()['jobId']
+                self.assertNotEqual(export, replacement)
+                self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'another'}).json()['jobId'], replacement)
                 api.app.state.revisions.save(project['id'], project['intentId'], 1, 's1', 's1', [], 'cover')
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'three'}).status_code, 409)
             finally:

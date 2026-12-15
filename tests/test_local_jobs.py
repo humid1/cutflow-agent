@@ -25,6 +25,18 @@ class LocalJobsTest(unittest.TestCase):
         reopened = module.LocalJobs(self.jobs.database)
         self.assertEqual(reopened.get(job_id)['result'], {'ok': True})
 
+    def test_missing_deduplicated_artifact_creates_one_replacement(self):
+        old = self.jobs.create('export', {}, 'original', 'same')
+        claim = self.jobs.claim()
+        self.jobs.finish(old, claim['token'], {'artifact': 'missing'})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replacements = list(pool.map(lambda key: self.jobs.create('export', {}, key, 'same',
+                                                                       reusable=lambda job: False), ['new-1', 'new-2']))
+        self.assertEqual(replacements[0], replacements[1])
+        self.assertNotEqual(old, replacements[0])
+        self.assertEqual(self.jobs.get(old)['result']['stage'], 'artifact_missing')
+        self.assertEqual(self.jobs.create('export', {}, 'original', 'same', reusable=lambda job: False), old)
+
     def test_expired_lease_cannot_renew_or_commit(self):
         job_id = self.jobs.create('preview', {})
         first = self.jobs.claim()

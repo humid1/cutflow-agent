@@ -300,19 +300,27 @@ def get_local_job(job_id: str):
     return job
 
 
+def local_media_path(job):
+    if not job or job['kind'] not in ('preview', 'export') or job['state'] != 'SUCCEEDED' or not isinstance(job['result'], dict):
+        return None
+    name = job['result'].get('artifact')
+    if not isinstance(name, str) or not re.fullmatch(re.escape(job['id']) + r'-[0-9a-f]{32}\.mp4', name):
+        return None
+    if app.state.artifact_dir is None:
+        return None
+    root = app.state.artifact_dir.resolve()
+    path = (root / name).resolve()
+    if path.parent != root or not path.is_file():
+        return None
+    return path
+
+
 @app.get('/api/local/jobs/{job_id}/media')
 def get_local_job_media(job_id: str):
     if app.state.artifact_dir is None:
         raise HTTPException(status_code=503, detail='Local artifact storage is not configured')
-    job = job_store().get(job_id)
-    if not job or job['kind'] not in ('preview', 'export') or job['state'] != 'SUCCEEDED' or not isinstance(job['result'], dict):
-        raise HTTPException(status_code=404, detail='Media not found')
-    name = job['result'].get('artifact')
-    if not isinstance(name, str) or not re.fullmatch(re.escape(job_id) + r'-[0-9a-f]{32}\.mp4', name):
-        raise HTTPException(status_code=404, detail='Media not found')
-    root = app.state.artifact_dir.resolve()
-    path = (root / name).resolve()
-    if path.parent != root or not path.is_file():
+    path = local_media_path(job_store().get(job_id))
+    if path is None:
         raise HTTPException(status_code=404, detail='Media not found')
     return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
@@ -359,7 +367,8 @@ def create_local_export(project_id: str, request: LocalExportRequest,
             source = upload_store().completed_path(upload_id)
             payload = {'projectId': project_id, 'intentId': request.intentId, 'revision': request.revision,
                        'source': str(source), 'document': revision}
-            return job_store().create('export', payload, idempotency_key, f'export:{project_id}:{request.revision}:portrait-v1')
+            return job_store().create('export', payload, idempotency_key, f'export:{project_id}:{request.revision}:portrait-v1',
+                                      reusable=lambda job: local_media_path(job) is not None)
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job)}
     except Conflict as exc:
         raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc

@@ -36,7 +36,8 @@ class LocalJobs:
         finally:
             db.close()
 
-    def create(self, kind: str, payload: dict, request_key: str | None = None, dedupe_key: str | None = None) -> str:
+    def create(self, kind: str, payload: dict, request_key: str | None = None, dedupe_key: str | None = None,
+               reusable=None) -> str:
         if kind not in ('analyze', 'preview', 'export'):
             raise ValueError('Unsupported job type')
         if request_key is not None and (not request_key.strip() or len(request_key) > 128):
@@ -46,15 +47,25 @@ class LocalJobs:
         job_id = uuid.uuid4().hex
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            def check_reusable(row):
+                if row and row['state'] == 'SUCCEEDED' and reusable is not None:
+                    job = dict(row)
+                    job['result'] = json.loads(job['result']) if job['result'] else None
+                    if not reusable(job):
+                        db.execute("UPDATE jobs SET state='FAILED', result=? WHERE id=? AND state='SUCCEEDED'",
+                                   (json.dumps({'stage': 'artifact_missing'}), row['id']))
+                        return False
+                return bool(row and row['state'] in ('QUEUED', 'RUNNING', 'SUCCEEDED'))
             if request_key is not None:
                 old = db.execute('SELECT * FROM job_requests WHERE request_key=?', (request_key,)).fetchone()
                 if old:
                     if old['request_hash'] != digest:
                         raise ValueError('IDEMPOTENCY_CONFLICT')
+                    check_reusable(db.execute('SELECT * FROM jobs WHERE id=?', (old['job_id'],)).fetchone())
                     return old['job_id']
             if dedupe_key is not None:
-                existing = db.execute('SELECT j.id, j.state FROM job_deduplication d JOIN jobs j ON j.id=d.job_id WHERE d.dedupe_key=?', (dedupe_key,)).fetchone()
-                if existing and existing['state'] in ('QUEUED', 'RUNNING', 'SUCCEEDED'):
+                existing = db.execute('SELECT j.* FROM job_deduplication d JOIN jobs j ON j.id=d.job_id WHERE d.dedupe_key=?', (dedupe_key,)).fetchone()
+                if check_reusable(existing):
                     if request_key is not None:
                         db.execute('INSERT INTO job_requests VALUES (?, ?, ?)', (request_key, digest, existing['id']))
                     return existing['id']

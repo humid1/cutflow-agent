@@ -345,7 +345,10 @@ async function pollExport(jobId: string, generation: number, revision: number) {
     const job = await response.json()
     if (generation !== exportGeneration) return
     if (job.state === 'SUCCEEDED') { exportReady.value = true; exportState.value = `第 ${revision} 版导出完成。`; return }
-    if (job.state === 'FAILED' || job.state === 'CANCELLED') { exportState.value = `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`; return }
+    if (job.state === 'FAILED' || job.state === 'CANCELLED') {
+      exportState.value = job.result?.stage === 'artifact_missing' ? '之前的成片文件已丢失，请重新导出。' : `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`
+      return
+    }
     exportState.value = job.state === 'RUNNING' ? `正在导出第 ${revision} 版。` : `第 ${revision} 版等待导出。`
     exportTimer = window.setTimeout(() => pollExport(jobId, generation, revision), 2000)
   } catch {
