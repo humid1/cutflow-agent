@@ -45,10 +45,7 @@ class LocalJobs:
             raise ValueError('Lease must be positive')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            db.execute("UPDATE jobs SET state=CASE WHEN attempt>=3 THEN 'FAILED' ELSE 'QUEUED' END, "
-                       "available_at=unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END, "
-                       "result=?, token=NULL, lease_until=NULL WHERE state='RUNNING' AND lease_until<=unixepoch()",
-                       (json.dumps({'stage': 'lease_expired'}),))
+            self._reap(db)
             row = db.execute("SELECT * FROM jobs WHERE state='QUEUED' AND available_at<=unixepoch() AND (? IS NULL OR kind=?) "
                              "ORDER BY created, rowid LIMIT 1", (kind, kind)).fetchone()
             if row is None:
@@ -58,6 +55,19 @@ class LocalJobs:
                        (token, lease_seconds, row['id']))
             return {'id': row['id'], 'kind': row['kind'], 'payload': json.loads(row['payload']),
                     'attempt': row['attempt'] + 1, 'token': token}
+
+    @staticmethod
+    def _reap(db: sqlite3.Connection) -> int:
+        return db.execute("UPDATE jobs SET state=CASE WHEN attempt>=3 THEN 'FAILED' ELSE 'QUEUED' END, "
+                          "available_at=unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END, "
+                          "result=?, token=NULL, lease_until=NULL WHERE state='RUNNING' AND lease_until<=unixepoch()",
+                          (json.dumps({'stage': 'lease_expired'}),)).rowcount
+
+    def reap(self) -> int:
+        """Reclaim expired leases independently of task claiming."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return self._reap(db)
 
     def renew(self, job_id: str, token: str, lease_seconds: int = 60) -> bool:
         if lease_seconds <= 0:

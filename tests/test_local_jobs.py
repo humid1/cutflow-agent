@@ -61,3 +61,28 @@ class LocalJobsTest(unittest.TestCase):
                     delay = db.execute('SELECT available_at-unixepoch() AS delay FROM jobs WHERE id=?', (job_id,)).fetchone()['delay']
                     self.assertEqual(delay, 10 if attempt == 1 else 60)
                     db.execute('UPDATE jobs SET available_at=0 WHERE id=?', (job_id,))
+
+    def test_independent_reaper_is_idempotent_and_cancel_wins(self):
+        job = self.jobs.create('analyze', {})
+        claim = self.jobs.claim()
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job,))
+        self.assertEqual(self.jobs.reap(), 1)
+        self.assertEqual(self.jobs.reap(), 0)
+        self.assertEqual(self.jobs.get(job)['state'], 'QUEUED')
+        self.assertFalse(self.jobs.finish(job, claim['token'], {}))
+        self.assertTrue(self.jobs.cancel(job))
+        self.assertEqual(self.jobs.reap(), 0)
+        self.assertEqual(self.jobs.get(job)['state'], 'CANCELLED')
+
+    def test_reaper_and_cancellation_race(self):
+        job = self.jobs.create('analyze', {})
+        self.jobs.claim()
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job,))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(self.jobs.reap), pool.submit(self.jobs.cancel, job)]
+            for result in results:
+                result.result()
+        self.assertEqual(self.jobs.get(job)['state'], 'CANCELLED')
+        self.assertIsNone(self.jobs.claim())
