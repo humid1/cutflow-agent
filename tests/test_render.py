@@ -3,6 +3,8 @@ import json
 import subprocess
 import tempfile
 import unittest
+import wave
+from array import array
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +14,21 @@ spec.loader.exec_module(module)
 
 
 class MediaTest(unittest.TestCase):
+    def test_delayed_audio_keeps_its_position_after_cut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source, output, decoded = folder / 'delayed.mp4', folder / 'cut.mp4', folder / 'decoded.wav'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=s=320x180:r=30:d=3',
+                            '-itsoffset', '1', '-f', 'lavfi', '-i', 'sine=frequency=1000:duration=1',
+                            '-c:v', 'libx264', '-c:a', 'aac', str(source)], check=True)
+            module.render(source, output, {'inMs': 500, 'outMs': 2500}, 'preview')
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(output), '-vn', '-ac', '1',
+                            '-ar', '16000', '-c:a', 'pcm_s16le', str(decoded)], check=True)
+            with wave.open(str(decoded), 'rb') as audio:
+                samples = array('h', audio.readframes(audio.getnframes()))
+            self.assertLess(max(abs(x) for x in samples[:4800]), 100)
+            self.assertGreater(max(abs(x) for x in samples[9600:12800]), 1000)
+
     def test_invalid_interval_is_rejected_before_running_ffmpeg(self):
         with self.assertRaises(ValueError):
             module.render(Path('missing.mp4'), Path('out.mp4'), {'inMs': 5, 'outMs': 5}, 'preview')

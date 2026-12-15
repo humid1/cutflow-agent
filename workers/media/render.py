@@ -50,11 +50,13 @@ def render(source: Path, target: Path, edit: dict, quality: str) -> None:
         subtitle.write_text('\n\n'.join(f"{i}\n{timestamp(c['startMs'])} --> {timestamp(c['endMs'])}\n{c['text']}"
                                        for i, c in enumerate(cues, 1)), encoding='utf-8')
         # Keep a safe fixed filename and use cwd to avoid FFmpeg filter path escaping.
-        video = f'[0:v]trim=start={start/1000}:end={end/1000},setpts=PTS-STARTPTS,{fit},fps=30'
+        video = f'[0:v]trim=start={start/1000}:end={end/1000},setpts=PTS-{start/1000}/TB,{fit},fps=30'
         if cues:
             video += ",subtitles=captions.srt:force_style='FontName=Arial,FontSize=18,MarginV=35'"
         video += '[v]'
-        audio = f'[0:a]atrim=start={start/1000}:end={end/1000},asetpts=PTS-STARTPTS[a]'
+        audio = (f'[0:a]atrim=start={start/1000}:end={end/1000},'
+                 f'asetpts=PTS-{start/1000}/TB,aresample=48000:async=1:first_pts=0,'
+                 f'apad,atrim=duration={(end-start)/1000}[a]')
         subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source.resolve()),
                         '-filter_complex', video + ';' + audio, '-map', '[v]', '-map', '[a]',
                         '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
