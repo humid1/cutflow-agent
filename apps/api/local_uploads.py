@@ -11,6 +11,7 @@ from pathlib import Path
 
 MAX_SIZE = 1024 ** 3
 MAX_CHUNK = 8 * 1024 * 1024
+UPLOAD_TTL_SECONDS = 24 * 60 * 60
 
 
 class UploadError(ValueError):
@@ -23,9 +24,13 @@ class LocalUploads:
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = self.root / 'uploads.sqlite'
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             db.execute('''CREATE TABLE IF NOT EXISTS uploads (
                 id TEXT PRIMARY KEY, size INTEGER NOT NULL, digest TEXT NOT NULL,
                 offset INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'OPEN')''')
+            if 'expires_at' not in {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}:
+                db.execute('ALTER TABLE uploads ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0')
+                db.execute('UPDATE uploads SET expires_at=unixepoch()+? WHERE expires_at=0', (UPLOAD_TTL_SECONDS,))
 
     @contextmanager
     def connect(self):
@@ -47,16 +52,19 @@ class LocalUploads:
             raise UploadError('INVALID_METADATA')
         upload_id = uuid.uuid4().hex
         with self.connect() as db:
-            db.execute('INSERT INTO uploads (id,size,digest) VALUES (?,?,?)', (upload_id, size, digest))
+            db.execute('INSERT INTO uploads (id,size,digest,expires_at) VALUES (?,?,?,unixepoch()+?)',
+                       (upload_id, size, digest, UPLOAD_TTL_SECONDS))
         return upload_id
 
     def status(self, upload_id: str) -> dict:
         self._path(upload_id)
         with self.connect() as db:
-            row = db.execute('SELECT size, offset, state FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            row = db.execute('SELECT size, offset, state, expires_at, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
         if not row:
             raise UploadError('NOT_FOUND')
-        return dict(row)
+        if row['state'] == 'OPEN' and row['expires_at'] <= row['now']:
+            raise UploadError('EXPIRED')
+        return {key: row[key] for key in ('size', 'offset', 'state', 'expires_at')}
 
     def append(self, upload_id: str, offset: int, chunk: bytes) -> int:
         path = self._path(upload_id)
@@ -64,11 +72,13 @@ class LocalUploads:
             raise UploadError('INVALID_CHUNK')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            row = db.execute('SELECT *, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
             if not row:
                 raise UploadError('NOT_FOUND')
             if row['state'] != 'OPEN':
                 raise UploadError('UPLOAD_CLOSED')
+            if row['expires_at'] <= row['now']:
+                raise UploadError('EXPIRED')
             if offset != row['offset']:
                 raise UploadError('OFFSET_CONFLICT')
             if offset + len(chunk) > row['size']:
@@ -91,11 +101,13 @@ class LocalUploads:
         path = self._path(upload_id)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            row = db.execute('SELECT *, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
             if not row:
                 raise UploadError('NOT_FOUND')
             if row['state'] == 'COMPLETE':
                 return path
+            if row['expires_at'] <= row['now']:
+                raise UploadError('EXPIRED')
             if row['offset'] != row['size'] or not path.is_file():
                 raise UploadError('INCOMPLETE')
             digest = hashlib.sha256()
@@ -106,3 +118,27 @@ class LocalUploads:
                 raise UploadError('DIGEST_MISMATCH')
             db.execute("UPDATE uploads SET state='COMPLETE' WHERE id=?", (upload_id,))
             return path
+
+    def discard(self, upload_id: str) -> bool:
+        """Discard an unfinished session; keep completed assets intact."""
+        path = self._path(upload_id)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT state FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            if not row:
+                return False
+            if row['state'] != 'OPEN':
+                raise UploadError('UPLOAD_CLOSED')
+            path.unlink(missing_ok=True)
+            db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
+            return True
+
+    def cleanup_expired(self) -> int:
+        """Remove expired unfinished uploads, retrying safely after an interrupted cleanup."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = db.execute("SELECT id FROM uploads WHERE state='OPEN' AND expires_at<=unixepoch()").fetchall()
+            for row in rows:
+                self._path(row['id']).unlink(missing_ok=True)
+                db.execute('DELETE FROM uploads WHERE id=?', (row['id'],))
+            return len(rows)

@@ -49,3 +49,32 @@ class LocalUploadsTest(unittest.TestCase):
         with self.assertRaisesRegex(module.UploadError, 'DIGEST_MISMATCH'):
             self.store.finish(self.upload)
         self.assertEqual(self.store.status(self.upload)['state'], 'OPEN')
+
+    def test_expired_upload_cleanup_and_completed_file_preservation(self):
+        self.store.append(self.upload, 0, self.data[:5])
+        complete = self.store.create(len(self.data), hashlib.sha256(self.data).hexdigest())
+        self.store.append(complete, 0, self.data)
+        completed_path = self.store.finish(complete)
+        with self.store.connect() as db:
+            db.execute('UPDATE uploads SET expires_at=unixepoch()-1')
+        for method in (lambda: self.store.status(self.upload),
+                       lambda: self.store.append(self.upload, 5, self.data[5:]),
+                       lambda: self.store.finish(self.upload)):
+            with self.assertRaisesRegex(module.UploadError, 'EXPIRED'):
+                method()
+        self.assertEqual(self.store.cleanup_expired(), 1)
+        self.assertEqual(self.store.cleanup_expired(), 0)
+        self.assertEqual(completed_path.read_bytes(), self.data)
+        self.assertEqual(self.store.status(complete)['state'], 'COMPLETE')
+
+    def test_discard_failed_upload_then_start_again(self):
+        self.store.append(self.upload, 0, b'x' * len(self.data))
+        with self.assertRaisesRegex(module.UploadError, 'DIGEST_MISMATCH'):
+            self.store.finish(self.upload)
+        self.assertTrue(self.store.discard(self.upload))
+        self.assertFalse(self.store.discard(self.upload))
+        new_upload = self.store.create(len(self.data), hashlib.sha256(self.data).hexdigest())
+        self.store.append(new_upload, 0, self.data)
+        self.assertEqual(self.store.finish(new_upload).read_bytes(), self.data)
+        with self.assertRaisesRegex(module.UploadError, 'UPLOAD_CLOSED'):
+            self.store.discard(new_upload)
