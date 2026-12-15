@@ -46,6 +46,8 @@ python -m venv .venv
 
 `POST /api/local/edit/validate` 可验证首尾句、必含词、字幕修订和画幅，并返回投影后的字幕。该接口当前只验证请求中的数据，不持久化版本，也不验证素材归属或并发冲突，不能当作正式保存接口。
 
+本地开发接口 `POST /api/local/projects/{id}/previews` 可检查项目绑定的素材和当前版本后创建样片任务。任务携带版本快照，尚无执行器消费样片任务或下载入口，不会生成可播放样片。它没有用户身份校验，仅用于本地开发。
+
 `apps/api/local_revisions.py` 提供 SQLite 版本存储原型，使用事务拒绝过期目标和并发版本覆盖。启动 API 前可在当前 PowerShell 会话设置 `$env:CUTFLOW_LOCAL_DB = '本地数据库绝对路径'`，启用 `/api/local/projects` 下的创建、保存和读取接口。保存需提供 `Idempotency-Key`。这些接口只供可信本地测试，尚无身份验证、素材归属、到期删除或正式 PostgreSQL 存储，数据库包含明文转写。
 
 `apps/api/local_uploads.py` 提供单机分片存储原型，支持偏移校验、续传和完成时 SHA-256 校验。设置 `CUTFLOW_UPLOAD_DIR` 后可使用 `/api/local/uploads` 下的开发接口，分片使用 `Upload-Offset` 和 `application/octet-stream`。完成请求会执行格式探测，失败时会话保持未完成，可丢弃后重试。该接口使用内部协议，尚未实现 tus。未完成的会话 24 小时后失效，调用 `cleanup_expired()` 可清理，摘要错误时可调用 `discard()` 后重新创建。清理函数尚未由定时服务调用，已完成素材不在其清理范围内。接口没有账号隔离或项目关联，不能用于正式部署。

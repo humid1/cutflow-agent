@@ -157,3 +157,20 @@ class LocalRevisions:
                     'uploadId': row['upload_id'],
                     'sentences': json.loads(row['transcript']), 'cues': json.loads(row['cues']),
                     'latestRevision': json.loads(latest['document']) if latest else None}
+
+    def with_current_revision(self, project_id: str, intent: str, revision: int, callback):
+        """Hold a write lock while a caller creates a task for the current immutable revision."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            project = db.execute('SELECT intent_id, revision, upload_id FROM projects WHERE id=?', (project_id,)).fetchone()
+            if project is None or project['intent_id'] != intent:
+                raise Conflict('INTENT_CONFLICT')
+            if project['revision'] != revision or revision <= 0:
+                raise Conflict('REVISION_CONFLICT')
+            if not project['upload_id']:
+                raise Conflict('UPLOAD_REQUIRED')
+            saved = db.execute('SELECT document, intent_id FROM revisions WHERE project_id=? AND revision=?',
+                               (project_id, revision)).fetchone()
+            if saved is None or saved['intent_id'] != intent:
+                raise Conflict('INTENT_CONFLICT')
+            return callback(project['upload_id'], json.loads(saved['document']))

@@ -90,6 +90,11 @@ class LocalAnalysisRequest(BaseModel):
     requiredKeyword: str = Field(default='', max_length=200)
 
 
+class LocalPreviewRequest(BaseModel):
+    intentId: str
+    revision: int = Field(gt=0)
+
+
 def job_store() -> LocalJobs:
     if app.state.jobs is None:
         raise HTTPException(status_code=503, detail='Local job storage is not configured')
@@ -290,3 +295,21 @@ def cancel_local_job(job_id: str):
     if not job_store().cancel(job_id):
         raise HTTPException(status_code=409, detail='Job cannot be cancelled')
     return {'state': 'CANCELLED'}
+
+
+@app.post('/api/local/projects/{project_id}/previews', status_code=202)
+def create_local_preview(project_id: str, request: LocalPreviewRequest,
+                         idempotency_key: str = Header(min_length=1, max_length=128)):
+    try:
+        def create_job(upload_id, revision):
+            source = upload_store().completed_path(upload_id)
+            return job_store().create('preview', {'projectId': project_id, 'intentId': request.intentId,
+                                      'revision': request.revision, 'source': str(source), 'document': revision},
+                                      idempotency_key)
+        return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job)}
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc

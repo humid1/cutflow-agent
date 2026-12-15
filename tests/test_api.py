@@ -183,6 +183,37 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.uploads = api.app.state.revisions = None
 
+    def test_preview_requires_bound_current_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.revisions = api.LocalRevisions(root / 'revisions.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            try:
+                data = b'sample'
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+                api.app.state.uploads.append(upload, 0, data)
+                api.app.state.uploads.finish(upload)
+                project = api.app.state.revisions.create(self.data['sentences'], [], 45000, '阴天', upload_id=upload)
+                api.app.state.revisions.save(project['id'], project['intentId'], 0, 's1', 's1', [], 'contain')
+                url = f"/api/local/projects/{project['id']}/previews"
+                body = {'intentId': project['intentId'], 'revision': 1}
+                headers = {'Idempotency-Key': 'preview-1'}
+                response = self.client.post(url, json=body, headers=headers)
+                self.assertEqual(response.status_code, 202)
+                self.assertEqual(self.client.post(url, json=body, headers=headers).json(), response.json())
+                claim = api.app.state.jobs.claim(kind='preview')
+                self.assertEqual(claim['payload']['source'], str(api.app.state.uploads.completed_path(upload)))
+                self.assertEqual(claim['payload']['document']['revision'], 1)
+                api.app.state.revisions.save(project['id'], project['intentId'], 1, 's1', 's1', [], 'cover')
+                self.assertEqual(self.client.post(url, json=body, headers=headers).json()['detail']['code'], 'REVISION_CONFLICT')
+                unbound = api.app.state.revisions.create(self.data['sentences'], [], 45000, '阴天')
+                api.app.state.revisions.save(unbound['id'], unbound['intentId'], 0, 's1', 's1', [], 'contain')
+                unbound_url = f"/api/local/projects/{unbound['id']}/previews"
+                self.assertEqual(self.client.post(unbound_url, json={'intentId': unbound['intentId'], 'revision': 1}, headers={'Idempotency-Key': 'no-asset'}).json()['detail']['code'], 'UPLOAD_REQUIRED')
+            finally:
+                api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = None
+
 
 if __name__ == '__main__':
     unittest.main()
