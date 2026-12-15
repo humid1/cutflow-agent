@@ -46,6 +46,8 @@ python -m venv .venv
 
 `apps/api/local_revisions.py` 提供 SQLite 版本存储原型，使用事务拒绝过期目标和并发版本覆盖。启动 API 前可在当前 PowerShell 会话设置 `$env:CUTFLOW_LOCAL_DB = '本地数据库绝对路径'`，启用 `/api/local/projects` 下的创建、保存和读取接口。保存需提供 `Idempotency-Key`。这些接口只供可信本地测试，尚无身份验证、素材归属、到期删除或正式 PostgreSQL 存储，数据库包含明文转写。
 
+`apps/api/local_uploads.py` 提供单机分片存储原型，支持偏移校验、续传和完成时 SHA-256 校验。它尚无 HTTP/tus 接口、账号隔离、过期清理或项目关联。校验失败的上传目前需要重新创建，不能用于正式部署。
+
 `apps/api/local_jobs.py` 是单机 SQLite 任务租约原型。`workers/media/local_worker.py` 可领取分析任务、续租并提交结果或失败阶段，超时和租约失效会按 10 秒、60 秒退避，最多尝试三次。`workers/media/local_reaper.py` 可独立轮询回收过期租约。两者尚未接入 API，也未实现计划中的 PostgreSQL 和项目权限。取消任务会阻止结果提交，但暂时不会中断正在执行的媒体进程，不应用作生产队列。
 
 ## H5 选段页面
