@@ -48,7 +48,9 @@ python -m venv .venv
 
 `apps/api/local_uploads.py` 提供单机分片存储原型，支持偏移校验、续传和完成时 SHA-256 校验。设置 `CUTFLOW_UPLOAD_DIR` 后可使用 `/api/local/uploads` 下的开发接口，分片使用 `Upload-Offset` 和 `application/octet-stream`。完成请求会执行格式探测，失败时会话保持未完成，可丢弃后重试。该接口使用内部协议，尚未实现 tus。未完成的会话 24 小时后失效，调用 `cleanup_expired()` 可清理，摘要错误时可调用 `discard()` 后重新创建。清理函数尚未由定时服务调用，已完成素材不在其清理范围内。接口没有账号隔离或项目关联，不能用于正式部署。
 
-`apps/api/local_jobs.py` 是单机 SQLite 任务租约原型。`workers/media/local_worker.py` 可领取分析任务、续租并提交结果或失败阶段，超时和租约失效会按 10 秒、60 秒退避，最多尝试三次。`workers/media/local_reaper.py` 可独立轮询回收过期租约。两者尚未接入 API，也未实现计划中的 PostgreSQL 和项目权限。取消任务会阻止结果提交，但暂时不会中断正在执行的媒体进程，不应用作生产队列。
+`apps/api/local_jobs.py` 是单机 SQLite 任务租约原型。`workers/media/local_worker.py` 可领取分析任务、续租并提交结果或失败阶段，超时和租约失效会按 10 秒、60 秒退避，最多尝试三次。`workers/media/local_reaper.py` 可独立轮询回收过期租约。尚未实现计划中的 PostgreSQL 和项目权限。取消任务会阻止结果提交，但暂时不会中断正在执行的媒体进程，不应用作生产队列。
+
+开发接口可通过 `CUTFLOW_JOBS_DB` 和 `CUTFLOW_MODEL_DIR` 配置任务数据库与本地模型目录，再通过 `/api/local/analyses` 提交已完成的上传，使用 `/api/local/jobs/{id}` 查询结果。执行器需使用同一个数据库路径手动运行，单次执行处理一个任务。上述接口尚无身份校验和项目归属，H5 尚未接入任务进度。取消只阻止结果提交，不会终止运行中的进程。
 
 ## H5 选段页面
 

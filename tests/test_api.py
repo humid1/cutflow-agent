@@ -134,6 +134,32 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.uploads = None
 
+    def test_analysis_requires_complete_upload_and_reuses_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.model = root
+            try:
+                data = b'test video'
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+                body = {'uploadId': upload, 'topic': '窗边布光', 'requiredKeyword': '阴天'}
+                headers = {'Idempotency-Key': 'analysis-1'}
+                self.assertEqual(self.client.post('/api/local/analyses', json=body, headers=headers).status_code, 409)
+                api.app.state.uploads.append(upload, 0, data)
+                api.app.state.uploads.finish(upload)
+                first = self.client.post('/api/local/analyses', json=body, headers=headers)
+                retry = self.client.post('/api/local/analyses', json=body, headers=headers)
+                self.assertEqual(first.status_code, 202)
+                self.assertEqual(first.json(), retry.json())
+                job_id = first.json()['jobId']
+                self.assertEqual(self.client.get('/api/local/jobs/' + job_id).json()['state'], 'QUEUED')
+                body['topic'] = '其他'
+                self.assertEqual(self.client.post('/api/local/analyses', json=body, headers=headers).status_code, 409)
+                self.assertEqual(self.client.post('/api/local/jobs/' + job_id + '/cancel').json()['state'], 'CANCELLED')
+            finally:
+                api.app.state.uploads = api.app.state.jobs = api.app.state.model = None
+
 
 if __name__ == '__main__':
     unittest.main()

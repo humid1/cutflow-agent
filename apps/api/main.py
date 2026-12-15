@@ -12,11 +12,14 @@ from planner import Sentence, select, validate_sentences
 from edit import EditError, build_edit
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
+from apps.api.local_jobs import LocalJobs
 from workers.media.probe import probe as probe_media, MediaError
 
 app = FastAPI(title='CutFlow local planning prototype')
 app.state.revisions = LocalRevisions(Path(os.environ['CUTFLOW_LOCAL_DB'])) if os.getenv('CUTFLOW_LOCAL_DB') else None
 app.state.uploads = LocalUploads(Path(os.environ['CUTFLOW_UPLOAD_DIR'])) if os.getenv('CUTFLOW_UPLOAD_DIR') else None
+app.state.jobs = LocalJobs(Path(os.environ['CUTFLOW_JOBS_DB'])) if os.getenv('CUTFLOW_JOBS_DB') else None
+app.state.model = Path(os.environ['CUTFLOW_MODEL_DIR']).resolve() if os.getenv('CUTFLOW_MODEL_DIR') else None
 
 
 class TranscriptSentence(BaseModel):
@@ -77,6 +80,19 @@ class LocalRevisionRequest(BaseModel):
 class LocalUploadRequest(BaseModel):
     size: int = Field(gt=0, le=1024 ** 3)
     sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+class LocalAnalysisRequest(BaseModel):
+    uploadId: str
+    topic: str = Field(min_length=1, max_length=200)
+    targetSec: int = 45
+    requiredKeyword: str = Field(default='', max_length=200)
+
+
+def job_store() -> LocalJobs:
+    if app.state.jobs is None:
+        raise HTTPException(status_code=503, detail='Local job storage is not configured')
+    return app.state.jobs
 
 
 def upload_store() -> LocalUploads:
@@ -231,3 +247,36 @@ def discard_local_upload(upload_id: str):
             raise HTTPException(status_code=404, detail={'code': 'NOT_FOUND'})
     except UploadError as exc:
         raise upload_http_error(exc) from exc
+
+
+@app.post('/api/local/analyses', status_code=202)
+def create_local_analysis(request: LocalAnalysisRequest, idempotency_key: str = Header(min_length=1, max_length=128)):
+    if not request.topic.strip() or request.targetSec not in (30, 45, 60):
+        raise HTTPException(status_code=422, detail='Invalid analysis target')
+    if app.state.model is None or not app.state.model.is_dir():
+        raise HTTPException(status_code=503, detail='Local model is not configured')
+    try:
+        source = upload_store().completed_path(request.uploadId)
+        job_id = job_store().create('analyze', {'source': str(source), 'model': str(app.state.model),
+                                     'topic': request.topic, 'targetSec': request.targetSec,
+                                     'requiredKeyword': request.requiredKeyword}, idempotency_key)
+        return {'jobId': job_id}
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+
+
+@app.get('/api/local/jobs/{job_id}')
+def get_local_job(job_id: str):
+    job = job_store().get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail='Job not found')
+    return job
+
+
+@app.post('/api/local/jobs/{job_id}/cancel')
+def cancel_local_job(job_id: str):
+    if not job_store().cancel(job_id):
+        raise HTTPException(status_code=409, detail='Job cannot be cancelled')
+    return {'state': 'CANCELLED'}

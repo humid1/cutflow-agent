@@ -140,6 +140,18 @@ class LocalUploads:
             db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
             return True
 
+    def completed_path(self, upload_id: str) -> Path:
+        path = self._path(upload_id)
+        with self.connect() as db:
+            row = db.execute('SELECT state FROM uploads WHERE id=?', (upload_id,)).fetchone()
+        if row is None:
+            raise UploadError('NOT_FOUND')
+        if row['state'] != 'COMPLETE':
+            raise UploadError('INCOMPLETE')
+        if not path.is_file():
+            raise UploadError('DATA_MISSING')
+        return path
+
     def cleanup_expired(self) -> int:
         """Remove expired unfinished uploads, retrying safely after an interrupted cleanup."""
         with self.connect() as db:

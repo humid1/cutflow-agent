@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -18,6 +19,8 @@ class LocalJobs:
                 state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
                 token TEXT, lease_until INTEGER, result TEXT,
                 created INTEGER NOT NULL DEFAULT (unixepoch()))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS job_requests (
+                request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, job_id TEXT NOT NULL)''')
             if 'available_at' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute('ALTER TABLE jobs ADD COLUMN available_at INTEGER NOT NULL DEFAULT 0')
 
@@ -31,13 +34,26 @@ class LocalJobs:
         finally:
             db.close()
 
-    def create(self, kind: str, payload: dict) -> str:
+    def create(self, kind: str, payload: dict, request_key: str | None = None) -> str:
         if kind not in ('analyze', 'preview', 'export'):
             raise ValueError('Unsupported job type')
+        if request_key is not None and (not request_key.strip() or len(request_key) > 128):
+            raise ValueError('Invalid request key')
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        digest = hashlib.sha256((kind + '\n' + encoded).encode('utf-8')).hexdigest()
         job_id = uuid.uuid4().hex
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if request_key is not None:
+                old = db.execute('SELECT * FROM job_requests WHERE request_key=?', (request_key,)).fetchone()
+                if old:
+                    if old['request_hash'] != digest:
+                        raise ValueError('IDEMPOTENCY_CONFLICT')
+                    return old['job_id']
             db.execute('INSERT INTO jobs (id, kind, payload, state) VALUES (?, ?, ?, ?)',
-                       (job_id, kind, json.dumps(payload, ensure_ascii=False), 'QUEUED'))
+                       (job_id, kind, encoded, 'QUEUED'))
+            if request_key is not None:
+                db.execute('INSERT INTO job_requests VALUES (?, ?, ?)', (request_key, digest, job_id))
         return job_id
 
     def claim(self, lease_seconds: int = 60, kind: str | None = None) -> dict | None:
