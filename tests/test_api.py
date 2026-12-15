@@ -27,6 +27,31 @@ class ApiTest(unittest.TestCase):
         self.data['sentences'][0]['endMs'] = 0
         self.assertEqual(self.client.post('/api/local/plan', json=self.data).status_code, 422)
 
+    def test_edit_validation_preserves_original_keyword_and_projects_captions(self):
+        request = {'durationMs': 60000, 'firstSentenceId': 's1', 'lastSentenceId': 's2',
+                   'requiredKeyword': '阴天', 'layout': 'contain',
+                   'sentences': [{'id': 's1', 'startMs': 10000, 'endMs': 30000, 'text': '阴天。'},
+                                 {'id': 's2', 'startMs': 30000, 'endMs': 55000, 'text': '侧光。'}],
+                   'cues': [{'id': 'c1', 'startMs': 30000, 'endMs': 32000, 'text': '测光'}],
+                   'captionOverrides': [{'cueId': 'c1', 'text': '侧光'}]}
+        response = self.client.post('/api/local/edit/validate', json=request)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['captions'][0]['startMs'], 20000)
+        self.assertEqual(response.json()['captions'][0]['text'], '侧光')
+        request['firstSentenceId'] = 's2'
+        request['captionOverrides'][0]['text'] = '阴天'
+        response = self.client.post('/api/local/edit/validate', json=request)
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()['detail']['code'], 'KEYWORD_MISSING')
+
+    def test_edit_validation_rejects_duplicate_cue_ids(self):
+        cue = {'id': 'c1', 'startMs': 0, 'endMs': 1000, 'text': '阴天'}
+        request = {'durationMs': 45000, 'firstSentenceId': 's1', 'lastSentenceId': 's1',
+                   'sentences': self.data['sentences'], 'cues': [cue, cue]}
+        response = self.client.post('/api/local/edit/validate', json=request)
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()['detail']['code'], 'INVALID_CUE')
+
 
 if __name__ == '__main__':
     unittest.main()
