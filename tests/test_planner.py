@@ -29,6 +29,19 @@ class PlannerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             planner.select([self.sentences[1], self.sentences[0]], '窗边布光')
 
+    def test_evidence_deduplicates_topic_and_keyword_in_source_order(self):
+        sentences = [planner.Sentence('a', 0, 15000, '阴天的窗边。'),
+                     planner.Sentence('b', 15000, 30000, '阴天。'),
+                     planner.Sentence('c', 30000, 45000, '窗边。')]
+        result = planner.select(sentences, '窗边', 45, '阴天')
+        self.assertEqual(result[0]['evidenceSentenceIds'], ['a', 'c', 'b'])
+        self.assertEqual((result[0]['inMs'], result[0]['outMs']), (0, 45000))
+
+    def test_cross_boundary_unicode_composition_does_not_invent_evidence(self):
+        sentences = [planner.Sentence('a', 0, 10000, 'e'),
+                     planner.Sentence('b', 10000, 20000, '\u0301')]
+        self.assertEqual(planner.select(sentences, 'e'), [])
+
 
 if __name__ == '__main__':
     unittest.main()

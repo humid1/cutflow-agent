@@ -38,51 +38,60 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
     keyword = normalize(required_keyword)
     if not topic or target_sec not in (30, 45, 60):
         raise ValueError('A topic and supported target duration are required')
-    # Without a Chinese tokenizer, require literal topic evidence rather than guessing synonyms.
+    # Evidence must occur within a sentence; cache normalization and matches once.
+    normalized = [normalize(s.text) for s in sentences]
+    topic_matches = [topic in text for text in normalized]
+    keyword_matches = [bool(keyword) and keyword in text for text in normalized]
+    # Unicode composition can cross a sentence boundary. Retain the original full-window
+    # check for such unusual transcripts, so evidence and normalization stay consistent.
+    boundary_sensitive = any(normalize(sentences[i - 1].text + sentences[i].text) != normalized[i - 1] + normalized[i]
+                             for i in range(1, len(sentences)))
     candidates = []
     for left in range(len(sentences)):
+        topic_count = keyword_count = 0
         for right in range(left, len(sentences)):
+            topic_count += topic_matches[right]
+            keyword_count += keyword_matches[right]
             start, end = sentences[left].start_ms, sentences[right].end_ms
             seconds = (end - start) / 1000
             if seconds > 75:
                 break
             if seconds < 20:
                 continue
-            window = sentences[left:right + 1]
-            text = normalize(''.join(s.text for s in window))
-            if topic not in text or (keyword and keyword not in text):
+            if not topic_count or (keyword and not keyword_count):
                 continue
-            topic_ids = [s.id for s in window if topic in normalize(s.text)]
-            keyword_ids = [s.id for s in window if keyword and keyword in normalize(s.text)]
-            # Phrase matches crossing sentence boundaries have no single evidence sentence.
-            if not topic_ids or (keyword and not keyword_ids):
-                continue
+            if boundary_sensitive:
+                text = normalize(''.join(s.text for s in sentences[left:right + 1]))
+                if topic not in text or (keyword and keyword not in text):
+                    continue
             duration_score = max(0, 1 - abs(seconds - target_sec) / 30)
-            complete = float(bool(re.search(r'[。！？.!?]$', window[-1].text.strip())))
+            complete = float(bool(re.search(r'[。！？.!?]$', sentences[right].text.strip())))
             before = start - sentences[left - 1].end_ms if left else 1000
             after = sentences[right + 1].start_ms - end if right + 1 < len(sentences) else 1000
             pause = min(1, max(0, before) / 500, max(0, after) / 500)
             score = 0.4 + 0.3 * complete + 0.2 * duration_score + 0.1 * pause
+            candidates.append((round(score, 6), abs(seconds - target_sec), start, end, left, right))
+    candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
+    selected = []
+    for score, duration_delta, start, end, left, right in candidates:
+        def overlap(other: dict) -> float:
+            intersection = max(0, min(end, other['outMs']) - max(start, other['inMs']))
+            union = max(end, other['outMs']) - min(start, other['inMs'])
+            return intersection / union
+        if all(overlap(existing) <= 0.60 for existing in selected):
+            topic_ids = [sentences[i].id for i in range(left, right + 1) if topic_matches[i]]
+            keyword_ids = [sentences[i].id for i in range(left, right + 1) if keyword_matches[i]]
             warnings = []
-            if abs(seconds - target_sec) > 5:
+            if duration_delta > 5:
                 warnings.append('时长与目标相差超过 5 秒')
-            if re.match(r'^(这|那|它|他|她|所以|因此)', window[0].text.strip()):
+            if re.match(r'^(这|那|它|他|她|所以|因此)', sentences[left].text.strip()):
                 warnings.append('开头可能依赖上文，请回听')
             if left and re.search(r'如果|但是|不过|前提|只有|除非', sentences[left - 1].text):
                 warnings.append('前一句可能包含限定条件，请回听')
-            candidates.append({'firstSentenceId': window[0].id, 'lastSentenceId': window[-1].id,
-                               'inMs': start, 'outMs': end, 'evidenceSentenceIds': list(dict.fromkeys(topic_ids + keyword_ids)),
-                               'reason': '原文包含主题' + ('和必含词' if keyword else ''),
-                               'warnings': warnings, 'score': round(score, 6)})
-    candidates.sort(key=lambda c: (-c['score'], abs((c['outMs'] - c['inMs']) / 1000 - target_sec), c['inMs']))
-    selected = []
-    for candidate in candidates:
-        def overlap(other: dict) -> float:
-            intersection = max(0, min(candidate['outMs'], other['outMs']) - max(candidate['inMs'], other['inMs']))
-            union = max(candidate['outMs'], other['outMs']) - min(candidate['inMs'], other['inMs'])
-            return intersection / union
-        if all(overlap(existing) <= 0.60 for existing in selected):
-            selected.append(candidate)
+            selected.append({'firstSentenceId': sentences[left].id, 'lastSentenceId': sentences[right].id,
+                             'inMs': start, 'outMs': end, 'evidenceSentenceIds': list(dict.fromkeys(topic_ids + keyword_ids)),
+                             'reason': '原文包含主题' + ('和必含词' if keyword else ''),
+                             'warnings': warnings, 'score': score})
         if len(selected) == 3:
             break
     return selected
