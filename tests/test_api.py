@@ -214,6 +214,29 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = None
 
+    def test_preview_media_requires_success_and_supports_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.artifact_dir = root / 'artifacts'
+            api.app.state.artifact_dir.mkdir()
+            try:
+                job_id = api.app.state.jobs.create('preview', {})
+                url = '/api/local/jobs/' + job_id + '/media'
+                self.assertEqual(self.client.get(url).status_code, 404)
+                claim = api.app.state.jobs.claim(kind='preview')
+                name = f"{job_id}-{claim['token']}.mp4"
+                (api.app.state.artifact_dir / name).write_bytes(b'0123456789')
+                api.app.state.jobs.finish(job_id, claim['token'], {'artifact': name})
+                response = self.client.get(url, headers={'Range': 'bytes=2-5'})
+                self.assertEqual(response.status_code, 206)
+                self.assertEqual(response.content, b'2345')
+                self.assertEqual(response.headers['content-range'], 'bytes 2-5/10')
+                (api.app.state.artifact_dir / name).unlink()
+                self.assertEqual(self.client.get(url).status_code, 404)
+            finally:
+                api.app.state.jobs = api.app.state.artifact_dir = None
+
 
 if __name__ == '__main__':
     unittest.main()

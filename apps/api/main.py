@@ -1,10 +1,12 @@
 """Local planning API prototype. Do not expose it to untrusted networks."""
 from pathlib import Path
 import os
+import re
 import sys
 
 from fastapi import FastAPI, HTTPException, Header, Request
 from starlette.concurrency import run_in_threadpool
+from starlette.responses import FileResponse
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
@@ -20,6 +22,7 @@ app.state.revisions = LocalRevisions(Path(os.environ['CUTFLOW_LOCAL_DB'])) if os
 app.state.uploads = LocalUploads(Path(os.environ['CUTFLOW_UPLOAD_DIR'])) if os.getenv('CUTFLOW_UPLOAD_DIR') else None
 app.state.jobs = LocalJobs(Path(os.environ['CUTFLOW_JOBS_DB'])) if os.getenv('CUTFLOW_JOBS_DB') else None
 app.state.model = Path(os.environ['CUTFLOW_MODEL_DIR']).resolve() if os.getenv('CUTFLOW_MODEL_DIR') else None
+app.state.artifact_dir = Path(os.environ['CUTFLOW_ARTIFACT_DIR']).resolve() if os.getenv('CUTFLOW_ARTIFACT_DIR') else None
 
 
 class TranscriptSentence(BaseModel):
@@ -288,6 +291,23 @@ def get_local_job(job_id: str):
     if job is None:
         raise HTTPException(status_code=404, detail='Job not found')
     return job
+
+
+@app.get('/api/local/jobs/{job_id}/media')
+def get_local_job_media(job_id: str):
+    if app.state.artifact_dir is None:
+        raise HTTPException(status_code=503, detail='Local artifact storage is not configured')
+    job = job_store().get(job_id)
+    if not job or job['kind'] != 'preview' or job['state'] != 'SUCCEEDED' or not isinstance(job['result'], dict):
+        raise HTTPException(status_code=404, detail='Media not found')
+    name = job['result'].get('artifact')
+    if not isinstance(name, str) or not re.fullmatch(re.escape(job_id) + r'-[0-9a-f]{32}\.mp4', name):
+        raise HTTPException(status_code=404, detail='Media not found')
+    root = app.state.artifact_dir.resolve()
+    path = (root / name).resolve()
+    if path.parent != root or not path.is_file():
+        raise HTTPException(status_code=404, detail='Media not found')
+    return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
 
 @app.post('/api/local/jobs/{job_id}/cancel')
