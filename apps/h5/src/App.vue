@@ -20,6 +20,10 @@ const captionEdits = ref<Record<string, string>>({})
 const validation = ref('')
 const validationError = ref('')
 const validating = ref(false)
+const localProject = ref<{ id: string; intentId: string; revision: number } | null>(null)
+const saving = ref(false)
+const saveMessage = ref('')
+let pendingSave: { key: string; body: string } | null = null
 let inputVersion = 0
 let editVersion = 0
 
@@ -29,6 +33,9 @@ watch([topic, keyword, duration, transcript], () => {
   submittedSentences.value = []
   firstId.value = ''
   validation.value = ''
+  localProject.value = null
+  pendingSave = null
+  saveMessage.value = ''
 }, { flush: 'sync' })
 watch([firstId, lastId, layout, captionEdits], () => {
   editVersion++
@@ -46,6 +53,60 @@ function chooseManually() {
   firstId.value = sentences[0]!.id
   lastId.value = sentences[sentences.length - 1]!.id
   captionEdits.value = Object.fromEntries(sentences.map(s => [s.id, s.text]))
+}
+async function createProject() {
+  if (saving.value || !submittedSentences.value.length) return
+  saving.value = true
+  saveMessage.value = ''
+  const snapshot = inputVersion
+  try {
+    const sentences = submittedSentences.value
+    const response = await fetch('/api/local/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value,
+        sentences, cues: sentences }) })
+    if (!response.ok) throw new Error(response.status === 503 ? '本地版本存储尚未配置。' : '创建失败，请检查转写。')
+    const project = await response.json()
+    if (snapshot !== inputVersion) return
+    localProject.value = project
+    pendingSave = null
+    saveMessage.value = '本地项目已创建，当前为第 0 版。'
+  } catch (e) {
+    if (snapshot === inputVersion) saveMessage.value = e instanceof TypeError ? '创建请求未确认，请检查服务后重试，可能产生重复项目。' : (e as Error).message
+  } finally { saving.value = false }
+}
+async function saveRevision() {
+  const project = localProject.value
+  if (!project || !firstId.value || saving.value) return
+  const sentences = submittedSentences.value
+  const first = sentences.findIndex(s => s.id === firstId.value)
+  const last = sentences.findIndex(s => s.id === lastId.value)
+  const captionOverrides = sentences.filter((s, i) => i >= first && i <= last && captionEdits.value[s.id] !== s.text)
+    .map(s => ({ cueId: s.id, text: captionEdits.value[s.id] }))
+  const body = JSON.stringify({ intentId: project.intentId, baseRevision: project.revision,
+    firstSentenceId: firstId.value, lastSentenceId: lastId.value, layout: layout.value, captionOverrides })
+  if (pendingSave && pendingSave.body !== body) {
+    saveMessage.value = '上次保存结果未知，请先恢复原编辑内容并重试。'
+    return
+  }
+  pendingSave ??= { key: crypto.randomUUID(), body }
+  saving.value = true
+  const snapshot = inputVersion
+  const editSnapshot = editVersion
+  try {
+    const response = await fetch(`/api/local/projects/${project.id}/revisions`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingSave.key }, body: pendingSave.body })
+    const result = await response.json()
+    if (snapshot !== inputVersion) return
+    if (!response.ok) {
+      pendingSave = null
+      throw new Error(response.status === 409 ? '版本已变化，请重新创建本地项目。' : (result.detail?.message || '保存失败，请检查片段。'))
+    }
+    project.revision = result.revision
+    pendingSave = null
+    saveMessage.value = editSnapshot === editVersion ? `已保存第 ${result.revision} 版。尚未生成视频。` : `已保存第 ${result.revision} 版，当前更改尚未保存。`
+  } catch (e) {
+    if (snapshot === inputVersion) saveMessage.value = e instanceof TypeError ? '保存结果未知，请直接重试当前内容。' : (e as Error).message
+  } finally { saving.value = false }
 }
 async function validateEdit() {
   if (!firstId.value || validating.value) return
@@ -140,6 +201,7 @@ async function submit() {
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div><label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
+    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本仅保存在已配置的本地数据库。修改目标或转写后需要创建新项目。</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
   </main>
 </template>
