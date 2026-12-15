@@ -36,6 +36,9 @@ def transcript_from_segments(segments: Iterable[Segment], duration_ms: int, chec
         if not math.isfinite(segment.start) or not math.isfinite(segment.end):
             raise ValueError('Transcript timestamps must be finite')
         start, end = round(segment.start * 1000), round(segment.end * 1000)
+        # Decoders may round the last timestamp slightly beyond the container duration.
+        if duration_ms < end <= duration_ms + 500:
+            end = duration_ms
         if start < previous_end or end <= start or end > duration_ms:
             raise ValueError('Transcript timestamps must be ordered and within the source')
         sentences.append({'id': f's{len(sentences) + 1}', 'startMs': start, 'endMs': end, 'text': text})

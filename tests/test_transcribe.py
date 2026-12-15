@@ -27,6 +27,14 @@ class TranscriptTest(unittest.TestCase):
             with self.subTest(segments=segments), self.assertRaises(ValueError):
                 transcribe.transcript_from_segments(segments, 10000)
 
+    def test_clamps_small_end_overrun_without_accepting_a_new_out_of_range_segment(self):
+        s = SimpleNamespace
+        result = transcribe.transcript_from_segments([s(start=9, end=10.32, text='结尾')], 10000)
+        self.assertEqual(result['sentences'][0]['endMs'], 10000)
+        with self.assertRaises(ValueError):
+            transcribe.transcript_from_segments([s(start=9, end=10.32, text='结尾'),
+                                                s(start=10.01, end=10.2, text='片外')], 10000)
+
     def test_missing_model_is_rejected_before_import(self):
         with self.assertRaises(ValueError):
             transcribe.transcribe(Path('input.mp4'), 10000, Path('missing-model'))

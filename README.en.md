@@ -2,34 +2,41 @@
 
 [中文](README.md)
 
-CutFlow is an early-stage prototype for finding and reviewing short clips from Chinese spoken videos. Its planned workflow covers upload, transcription, candidate selection, subtitle editing, preview and export. The current implementation provides local development tools and an experimental H5 interface. It is not yet a complete editing service.
+CutFlow helps creators find a continuous clip in a Chinese spoken video, review its transcript, edit captions and framing, and export a vertical video after previewing it. This is a **local development prototype**, not a production service. The [planning index](docs/README.md) links to the product documents and three review rounds (in Chinese).
 
-## Current capabilities
+## What works today
 
-- Select candidate clips from a supplied timestamped transcript using a topic and an optional required phrase.
-- Review candidate text and surrounding sentences in the H5 interface, and seek within a video selected locally in the browser.
-- Select a candidate or choose sentences manually, adjust boundaries, caption text and layout, then validate the proposed edit through the local API.
-- Probe media, extract speech audio, and render a single clip using FFmpeg. A faster-whisper adapter is available for locally supplied model weights.
+- Upload a local video and resume an interrupted upload after selecting the same file again.
+- Enter a timestamped transcript, or configure a local faster-whisper model and submit a background transcription job. Find candidates by topic, target duration and an optional required phrase, or select a continuous range manually.
+- Change sentence boundaries, caption text and framing; save a local revision; render a 540×960 preview and confirm a 1080×1920, 30 fps MP4 export.
+- Restore the most recently saved local project and its current revision's tasks after a page reload. A recovered analysis result is applied only when the user chooses to load it. Resuming an upload still requires selecting the original file again.
 
-Video upload, authentication, persistent projects and revisions, automatic transcription integration, and browser preview and export are still under development. The API has no authentication and must only be used locally with test data. Speech recognition with real model weights and complete audio/video synchronization have not yet been validated.
-
-An optional SQLite revision API can be enabled by setting `CUTFLOW_LOCAL_DB` to a local database path before starting the API. The H5 interface can create a local project, save revisions and restore the latest version by project ID when captions match transcript sentences. New projects retain the topic and target duration. This development prototype has no user isolation or retention controls and stores transcripts in plaintext.
-
-An SQLite task-lease prototype and a local analysis worker are included for development. The local API can enqueue analysis jobs, and the worker can poll continuously using `--watch`. This does not implement the planned production PostgreSQL queue. Cancellation prevents result publication and is checked between stages and transcription segments. It does not immediately stop a running FFmpeg or model call.
-
-Setting `CUTFLOW_UPLOAD_DIR` enables an unauthenticated local chunk-upload prototype. The H5 page can calculate a file hash and resume interrupted uploads after the same file is selected again. It is not tus-compatible and does not yet associate uploads with projects or clean up completed files. Use it only for local testing.
+Inputs must be MP4/MOV with one H.264 video track and one AAC audio track, 1–20 minutes long, at most 1 GiB and no larger than 1920×1080 in either orientation. Flagged HDR is unsupported. Only process media you have permission to use.
 
 ## Run locally
 
-Requirements include Python 3, Node.js, FFmpeg and ffprobe. FFmpeg must include libx264 and libass for rendering. On Windows, from the project root run:
+You need Python 3, Node.js, FFmpeg and ffprobe. Rendering requires an FFmpeg build with libx264 and libass. The examples below use Windows PowerShell from the repository root. Data is stored in the current user's local directory, outside the repository.
 
 ```powershell
 python -m venv .venv
 .venv/Scripts/python -m pip install -r apps/api/requirements.txt
+$work = Join-Path $env:LOCALAPPDATA 'CutFlowDev'
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$env:CUTFLOW_LOCAL_DB = Join-Path $work 'projects.sqlite'
+$env:CUTFLOW_JOBS_DB = Join-Path $work 'jobs.sqlite'
+$env:CUTFLOW_UPLOAD_DIR = Join-Path $work 'uploads'
+$env:CUTFLOW_ARTIFACT_DIR = Join-Path $work 'artifacts'
 .venv/Scripts/python -m uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-In a second terminal, start the H5 development server:
+In a second terminal at the repository root, start the worker:
+
+```powershell
+$work = Join-Path $env:LOCALAPPDATA 'CutFlowDev'
+.venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts')
+```
+
+In a third terminal, start the H5 application:
 
 ```powershell
 cd apps/h5
@@ -37,9 +44,17 @@ npm install
 npm run dev
 ```
 
-Open the local address printed by Vite. API documentation is available at `http://127.0.0.1:8000/docs`. The video selected in the H5 page stays in the browser. Make sure its transcript corresponds to that video.
+Open the local address printed by Vite. The API reference is available at `http://127.0.0.1:8000/docs`. After uploading a video and entering a timestamped transcript, you can create a project, save an edit, render a preview and export it. Keep the worker running. Projects and transcripts are stored in SQLite; media is stored under the local directory above.
 
-Run tests and the frontend build from the project root:
+### Optional: local speech recognition
+
+```powershell
+.venv/Scripts/python -m pip install -r workers/media/requirements-asr.txt
+```
+
+Obtain a faster-whisper/CTranslate2 model directory separately. In the API terminal, set `$env:CUTFLOW_MODEL_DIR = 'absolute path to model directory'` before starting the API. The worker and API must use the same Python environment and have access to the model directory. Model weights are not distributed with this repository; check their license. Manual transcripts work without a model. Recognition quality and timing require evaluation on the target hardware with authorized speech samples.
+
+## Verification
 
 ```powershell
 .venv/Scripts/python -m unittest discover -s tests -v
@@ -47,19 +62,17 @@ cd apps/h5
 npm run build
 ```
 
-The optional transcription adapter requires the dependencies in `workers/media/requirements-asr.txt` and a separately obtained local model directory. Its input audio must already be aligned to the source timeline. Refer to the Chinese README for the current media prototype details.
+Automated tests cover synthetic media, uploads, jobs and rendering. The transcription integration test uses a stub. A real model was also run once on synthetic Chinese speech and made recognition errors; see the [local verification record](docs/asr-local-verification.md) (Chinese). This does not establish real-world accuracy. Synthetic previews and exports have been checked in a desktop browser; mobile devices, complex media timestamps, full caption presentation and real footage still need the [acceptance plan](docs/07-delivery.md).
 
-`workers/media/analyze.py` connects media probing, audio extraction, local transcription and candidate selection in a synchronous command. Its integration test uses synthetic media and a stub transcript. Real model inference and background task integration remain unverified.
+## Current limitations
 
-## Project layout
+The API has no sign-in, account isolation or access control. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication but does not immediately stop a running FFmpeg or model call. Candidate selection uses literal transcript rules rather than semantic understanding; long captions need manual review.
 
 | Path | Purpose |
 | --- | --- |
-| `apps/h5` | Vue H5 review prototype |
-| `apps/api` | Local FastAPI prototype |
-| `packages/planner` | Candidate selection and edit validation |
-| `workers/media` | Media probing, transcription adapter and rendering |
-| `tests` | Unit and media regression tests |
-| `docs` | Product, architecture and delivery plans, currently in Chinese |
-
-The planning documents and three review records are indexed in [docs/README.md](docs/README.md).
+| `apps/h5` | Vue mobile-browser workspace |
+| `apps/api` | Local FastAPI, upload, project and task storage |
+| `packages/planner` | Rule-based candidate selection and edit validation |
+| `workers/media` | Media probing, transcription, rendering and worker |
+| `tests` | Unit, media and API regression tests |
+| `docs` | Research, plans, acceptance criteria and three review rounds |
