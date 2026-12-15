@@ -22,6 +22,8 @@ const uploadedId = ref('')
 const analysisJob = ref('')
 const analysisState = ref('')
 const analysisBusy = ref(false)
+const restoreJobId = ref('')
+const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[] } | null>(null)
 let analysisGeneration = 0
 let analysisTimer: number | undefined
 let analysisInputSnapshot = 0
@@ -199,6 +201,7 @@ function selectVideo(event: Event) {
   window.clearTimeout(analysisTimer)
   analysisJob.value = ''
   analysisState.value = ''
+  recoveredAnalysis.value = null
   pendingAnalysis = null
   if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
   mediaUrl.value = file ? URL.createObjectURL(file) : ''
@@ -271,7 +274,7 @@ async function uploadVideo() {
   } finally { uploadBusy.value = false }
 }
 onBeforeUnmount(() => { analysisGeneration++; window.clearTimeout(analysisTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
-async function pollAnalysis(jobId: string, generation: number, inputSnapshot: number) {
+async function pollAnalysis(jobId: string, generation: number, inputSnapshot: number, recovered = false) {
   window.clearTimeout(analysisTimer)
   try {
     const response = await fetch(`/api/local/jobs/${jobId}`)
@@ -279,6 +282,11 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
     const job = await response.json()
     if (generation !== analysisGeneration) return
     if (job.state === 'SUCCEEDED') {
+      if (recovered) {
+        recoveredAnalysis.value = job.result
+        analysisState.value = '任务已完成，可选择载入转写和候选。载入会替换当前编辑内容。'
+        return
+      }
       if (inputSnapshot !== inputVersion) { analysisState.value = '任务已完成，但目标或转写已更改，请重新提交。'; return }
       const sentences: Sentence[] = job.result.transcript.sentences
       transcript.value = sentences.map(s => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
@@ -290,10 +298,32 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
     }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') { analysisState.value = job.state === 'FAILED' ? `分析失败，阶段：${job.result?.stage || '未知'}。` : '任务已取消。'; return }
     analysisState.value = job.state === 'RUNNING' ? '正在分析，请稍候。' : '任务排队中。'
-    analysisTimer = window.setTimeout(() => pollAnalysis(jobId, generation, inputSnapshot), 2000)
+    analysisTimer = window.setTimeout(() => pollAnalysis(jobId, generation, inputSnapshot, recovered), 2000)
   } catch {
     if (generation === analysisGeneration) analysisState.value = '任务状态暂时不可用，请点击刷新状态。'
   }
+}
+let recoveringJob = false
+function restoreAnalysis() {
+  const id = restoreJobId.value.trim()
+  if (!/^[0-9a-f]{32}$/.test(id)) { analysisState.value = '请输入有效的任务编号。'; return }
+  analysisGeneration++
+  window.clearTimeout(analysisTimer)
+  analysisJob.value = id
+  recoveringJob = true
+  recoveredAnalysis.value = null
+  analysisInputSnapshot = inputVersion
+  pollAnalysis(id, analysisGeneration, analysisInputSnapshot, true)
+}
+function applyRecoveredAnalysis() {
+  if (!recoveredAnalysis.value) return
+  const result = recoveredAnalysis.value
+  transcript.value = result.transcript.sentences.map(s => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
+  submittedSentences.value = result.transcript.sentences
+  candidates.value = result.candidates
+  recoveredAnalysis.value = null
+  analysisInputSnapshot = inputVersion
+  analysisState.value = '已载入任务结果，请检查原文和候选。'
 }
 async function startAnalysis() {
   if (!uploadedId.value || analysisBusy.value || !topic.value.trim()) { analysisState.value = '请先上传素材并填写主题。'; return }
@@ -311,6 +341,8 @@ async function startAnalysis() {
     if (generation !== analysisGeneration) return
     pendingAnalysis = null
     analysisJob.value = result.jobId
+    recoveringJob = false
+    restoreJobId.value = result.jobId
     analysisInputSnapshot = inputSnapshot
     await pollAnalysis(result.jobId, generation, inputSnapshot)
   } catch (e) {
@@ -383,7 +415,7 @@ async function submit() {
       <label for="video-file">选择视频 <small>选填</small></label><input id="video-file" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy" @change="selectVideo"><video v-if="mediaUrl" ref="video" class="player" :src="mediaUrl" controls playsinline preload="metadata" aria-label="原片播放器"></video><label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label><button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button><progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" maxlength="200" placeholder="例如：窗边布光" required>
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" maxlength="200" placeholder="例如：阴天"></div></div>
-      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy" @click="startAnalysis">自动转写并找片段</button><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot)">刷新任务状态</button> <button type="button" class="secondary" @click="cancelAnalysis">取消任务</button></div>
+      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button type="button" class="secondary" @click="cancelAnalysis">取消任务</button> <button v-if="recoveredAnalysis" type="button" class="secondary" @click="applyRecoveredAnalysis">载入任务结果</button></div>
       <label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div>
