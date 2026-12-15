@@ -244,6 +244,15 @@ def get_local_upload(upload_id: str):
         raise upload_http_error(exc) from exc
 
 
+@app.get('/api/local/uploads/{upload_id}/media')
+def get_local_upload_media(upload_id: str):
+    try:
+        path = upload_store().completed_path(upload_id)
+    except UploadError as exc:
+        raise HTTPException(status_code=404, detail='Media not found') from exc
+    return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+
+
 @app.patch('/api/local/uploads/{upload_id}')
 async def append_local_upload(upload_id: str, request: Request, upload_offset: int = Header(ge=0)):
     if request.headers.get('content-type') != 'application/octet-stream':

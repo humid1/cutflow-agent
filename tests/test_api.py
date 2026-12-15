@@ -259,6 +259,26 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.jobs = api.app.state.artifact_dir = None
 
+    def test_original_media_requires_completed_upload_and_supports_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.uploads = api.LocalUploads(Path(tmp) / 'uploads')
+            try:
+                data = b'0123456789'
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+                url = f'/api/local/uploads/{upload}/media'
+                api.app.state.uploads.append(upload, 0, data)
+                self.assertEqual(self.client.get(url).status_code, 404)
+                api.app.state.uploads.finish(upload)
+                response = self.client.get(url, headers={'Range': 'bytes=2-5'})
+                self.assertEqual(response.status_code, 206)
+                self.assertEqual(response.content, b'2345')
+                self.assertEqual(response.headers['cache-control'], 'no-store')
+                api.app.state.uploads.completed_path(upload).unlink()
+                self.assertEqual(self.client.get(url).status_code, 404)
+                self.assertEqual(self.client.get('/api/local/uploads/invalid/media').status_code, 404)
+            finally:
+                api.app.state.uploads = None
+
     def test_export_requires_confirmed_current_preview_and_deduplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

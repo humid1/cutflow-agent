@@ -9,7 +9,7 @@ CutFlow helps creators find a continuous clip in a Chinese spoken video, review 
 - Upload a local video and resume an interrupted upload after selecting the same file again.
 - Enter a timestamped transcript, or configure a local faster-whisper model and submit a background transcription job. Find candidates by topic, target duration and an optional required phrase, or select a continuous range manually.
 - Change sentence boundaries, caption text and framing; save a local revision; render a 540×960 preview and confirm a 1080×1920, 30 fps MP4 export.
-- Restore the most recently saved local project and its current revision's tasks after a page reload. A recovered analysis result is applied only when the user chooses to load it. Resuming an upload still requires selecting the original file again.
+- Restore the most recently saved local project, source video and current revision's tasks after a page reload; click a candidate's timestamp to review its source audio. A recovered analysis result is applied only when the user chooses to load it. Resuming an upload still requires selecting the original file again.
 
 Inputs must be MP4/MOV with one H.264 video track and one AAC audio track, 1–20 minutes long, at most 1 GiB and no larger than 1920×1080 in either orientation. Flagged HDR is unsupported. Only process media you have permission to use.
 
