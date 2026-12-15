@@ -1,0 +1,82 @@
+"""Single-host SQLite task-lease prototype; not the production PostgreSQL queue."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+
+class LocalJobs:
+    def __init__(self, database: Path):
+        self.database = database
+        with self.connect() as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
+                state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
+                token TEXT, lease_until INTEGER, result TEXT,
+                created INTEGER NOT NULL DEFAULT (unixepoch()))''')
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.database, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def create(self, kind: str, payload: dict) -> str:
+        if kind not in ('analyze', 'preview', 'export'):
+            raise ValueError('Unsupported job type')
+        job_id = uuid.uuid4().hex
+        with self.connect() as db:
+            db.execute('INSERT INTO jobs (id, kind, payload, state) VALUES (?, ?, ?, ?)',
+                       (job_id, kind, json.dumps(payload, ensure_ascii=False), 'QUEUED'))
+        return job_id
+
+    def claim(self, lease_seconds: int = 60) -> dict | None:
+        if lease_seconds <= 0:
+            raise ValueError('Lease must be positive')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("UPDATE jobs SET state=CASE WHEN attempt>=3 THEN 'FAILED' ELSE 'QUEUED' END, "
+                       "token=NULL, lease_until=NULL WHERE state='RUNNING' AND lease_until<=unixepoch()")
+            row = db.execute("SELECT * FROM jobs WHERE state='QUEUED' ORDER BY created, rowid LIMIT 1").fetchone()
+            if row is None:
+                return None
+            token = uuid.uuid4().hex
+            db.execute("UPDATE jobs SET state='RUNNING', attempt=attempt+1, token=?, lease_until=unixepoch()+? WHERE id=?",
+                       (token, lease_seconds, row['id']))
+            return {'id': row['id'], 'kind': row['kind'], 'payload': json.loads(row['payload']),
+                    'attempt': row['attempt'] + 1, 'token': token}
+
+    def renew(self, job_id: str, token: str, lease_seconds: int = 60) -> bool:
+        if lease_seconds <= 0:
+            raise ValueError('Lease must be positive')
+        with self.connect() as db:
+            return db.execute("UPDATE jobs SET lease_until=unixepoch()+? WHERE id=? AND token=? "
+                              "AND state='RUNNING' AND lease_until>unixepoch()",
+                              (lease_seconds, job_id, token)).rowcount == 1
+
+    def finish(self, job_id: str, token: str, result: dict) -> bool:
+        with self.connect() as db:
+            return db.execute("UPDATE jobs SET state='SUCCEEDED', result=?, token=NULL, lease_until=NULL "
+                              "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
+                              (json.dumps(result, ensure_ascii=False), job_id, token)).rowcount == 1
+
+    def cancel(self, job_id: str) -> bool:
+        with self.connect() as db:
+            return db.execute("UPDATE jobs SET state='CANCELLED', token=NULL, lease_until=NULL "
+                              "WHERE id=? AND state IN ('QUEUED','RUNNING')", (job_id,)).rowcount == 1
+
+    def get(self, job_id: str) -> dict | None:
+        with self.connect() as db:
+            row = db.execute('SELECT id, kind, state, attempt, result FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        data['result'] = json.loads(data['result']) if data['result'] else None
+        return data

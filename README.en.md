@@ -13,6 +13,8 @@ CutFlow is an early-stage prototype for finding and reviewing short clips from C
 
 Video upload, authentication, persistent projects and revisions, automatic transcription integration, and browser preview and export are still under development. The API has no authentication and must only be used locally with test data. Speech recognition with real model weights and complete audio/video synchronization have not yet been validated.
 
+An isolated SQLite task-lease prototype is included for local concurrency experiments. It is not connected to the API or media worker and does not implement the planned production PostgreSQL queue.
+
 ## Run locally
 
 Requirements include Python 3, Node.js, FFmpeg and ffprobe. FFmpeg must include libx264 and libass for rendering. On Windows, from the project root run:

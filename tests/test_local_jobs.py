@@ -1,0 +1,46 @@
+import importlib.util
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location('local_jobs', Path(__file__).resolve().parents[1] / 'apps/api/local_jobs.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class LocalJobsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.jobs = module.LocalJobs(Path(self.tmp.name) / 'jobs.sqlite')
+
+    def test_concurrent_claim_and_reopen(self):
+        job_id = self.jobs.create('analyze', {'assetId': 'a1'})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claimed = list(pool.map(lambda _: self.jobs.claim(), range(2)))
+        claims = [c for c in claimed if c]
+        self.assertEqual(len(claims), 1)
+        self.assertTrue(self.jobs.finish(job_id, claims[0]['token'], {'ok': True}))
+        reopened = module.LocalJobs(self.jobs.database)
+        self.assertEqual(reopened.get(job_id)['result'], {'ok': True})
+
+    def test_expired_lease_cannot_renew_or_commit(self):
+        job_id = self.jobs.create('preview', {})
+        first = self.jobs.claim()
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job_id,))
+        self.assertFalse(self.jobs.renew(job_id, first['token']))
+        self.assertFalse(self.jobs.finish(job_id, first['token'], {'old': True}))
+        second = self.jobs.claim()
+        self.assertNotEqual(first['token'], second['token'])
+        self.assertEqual(second['attempt'], 2)
+        self.assertTrue(self.jobs.finish(job_id, second['token'], {'new': True}))
+        self.assertEqual(self.jobs.get(job_id)['result'], {'new': True})
+
+    def test_cancel_fences_worker(self):
+        job_id = self.jobs.create('export', {})
+        claim = self.jobs.claim()
+        self.assertTrue(self.jobs.cancel(job_id))
+        self.assertFalse(self.jobs.finish(job_id, claim['token'], {}))
+        self.assertEqual(self.jobs.get(job_id)['state'], 'CANCELLED')
