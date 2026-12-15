@@ -42,8 +42,22 @@ class RevisionRenderTest(unittest.TestCase):
             edit = build_edit([Sentence('s1', 1000, 21000, '阴天')],
                               [{'id': 'c1', 'startMs': 5000, 'endMs': 6000, 'text': 'subtitle'}],
                               23000, 's1', 's1', '阴天', [], 'contain')
-            render(source, output, module.render_spec({'revision': 1, 'edit': edit}), 'preview')
+            module.render_verified(source, output, {'revision': 1, 'edit': edit}, 'preview')
             info = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_format', '-show_streams',
                                                '-of', 'json', str(output)], check=True, capture_output=True, text=True).stdout)
             self.assertAlmostEqual(float(info['format']['duration']), 20, delta=0.1)
             self.assertEqual({s['codec_type'] for s in info['streams']}, {'video', 'audio'})
+
+    def test_failed_quality_check_preserves_existing_output(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / 'source.mp4', Path(tmp) / 'output.mp4'
+            source.write_bytes(b'source')
+            output.write_bytes(b'existing')
+            revision = {'edit': {'source': {'inMs': 0, 'outMs': 1000}, 'layout': 'contain', 'captions': []}}
+            def bad_render(source, target, spec, quality):
+                target.write_bytes(b'broken')
+            with patch.object(module, 'render', side_effect=bad_render):
+                with self.assertRaisesRegex(ValueError, 'validation'):
+                    module.render_verified(source, output, revision, 'preview')
+            self.assertEqual(output.read_bytes(), b'existing')

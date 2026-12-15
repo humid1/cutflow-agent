@@ -1,0 +1,30 @@
+"""Check the mechanical properties of a rendered MP4 before publication."""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from fractions import Fraction
+from pathlib import Path
+
+
+def check_output(path: Path, expected_duration_ms: int, quality: str) -> None:
+    if quality not in ('preview', 'export') or expected_duration_ms <= 0:
+        raise ValueError('Invalid output expectations')
+    try:
+        result = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
+                                check=True, capture_output=True, text=True, timeout=30)
+        info = json.loads(result.stdout)
+        videos = [s for s in info['streams'] if s['codec_type'] == 'video']
+        audios = [s for s in info['streams'] if s['codec_type'] == 'audio']
+        duration = float(info['format']['duration'])
+        expected_size = (540, 960) if quality == 'preview' else (1080, 1920)
+        if (len(videos) != 1 or len(audios) != 1 or videos[0]['codec_name'] != 'h264'
+                or audios[0]['codec_name'] != 'aac' or (videos[0]['width'], videos[0]['height']) != expected_size
+                or Fraction(videos[0]['avg_frame_rate']) != 30
+                or not math.isfinite(duration) or abs(duration * 1000 - expected_duration_ms) > 100):
+            raise ValueError('Rendered output does not match profile')
+        subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(path), '-map', '0:v:0', '-map', '0:a:0',
+                        '-f', 'null', '-'], check=True, capture_output=True, timeout=300)
+    except (subprocess.SubprocessError, OSError, KeyError, ValueError, TypeError, ZeroDivisionError) as exc:
+        raise ValueError('Rendered output failed validation') from exc

@@ -20,7 +20,7 @@ python -m unittest discover -s tests -v
 
 渲染器已有延迟音轨及截取音轨开始前区间的合成回归测试，后者验证输出包含完整时长的静音音轨。其他复杂音画起始时间、真实素材和精确字幕锚点仍需验证，暂不视为通过完整同步验收。
 
-`workers/media/revision_render.py` 可将本地版本接口返回的版本 JSON 转换为渲染器输入，并生成样片或成片。例如 `.venv/Scripts/python workers/media/revision_render.py input.mp4 revision.json preview.mp4 --quality preview`。调用方必须自行确认原片与版本对应，当前工具尚无素材归属验证、成片质检或 H5 导出接口。
+`workers/media/revision_render.py` 可将本地版本接口返回的版本 JSON 转换为渲染器输入，并生成样片或成片。例如 `.venv/Scripts/python workers/media/revision_render.py input.mp4 revision.json preview.mp4 --quality preview`。输出先经过流信息、帧率、时长和解码检查，再替换目标文件。调用方必须自行确认原片与版本对应，字幕视觉质量、素材归属及 H5 导出接口尚未验证或实现。
 
 `workers/media/probe.py` 提供服务端素材探测函数，检查容量、容器、轨道、编码、时长、尺寸及常见 HDR 传递特征。当前实现要求恰好一条视频轨和一条音频轨，色彩信息缺失时无法确认素材一定为 SDR。探测器尚未连接上传接口。
 

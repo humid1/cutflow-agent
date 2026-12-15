@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from render import render
+from quality import check_output
 
 
 def render_spec(revision: dict) -> dict:
@@ -32,6 +35,18 @@ def render_spec(revision: dict) -> dict:
         raise ValueError('Invalid revision document') from exc
 
 
+def render_verified(source: Path, output: Path, revision: dict, quality: str) -> None:
+    if source.resolve() == output.resolve() or (source.exists() and output.exists() and os.path.samefile(source, output)):
+        raise ValueError('Output must differ from source')
+    spec = render_spec(revision)
+    # Place temporary output beside the final file so replacement is atomic on the same volume.
+    with tempfile.TemporaryDirectory(prefix='.cutflow-render-', dir=output.resolve().parent) as temp:
+        candidate = Path(temp) / 'candidate.mp4'
+        render(source, candidate, spec, quality)
+        check_output(candidate, spec['outMs'] - spec['inMs'], quality)
+        os.replace(candidate, output)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
@@ -39,10 +54,10 @@ def main() -> None:
     parser.add_argument('output', type=Path)
     parser.add_argument('--quality', choices=['preview', 'export'], default='preview')
     args = parser.parse_args()
-    if args.output.resolve() == args.revision.resolve():
+    if args.output.resolve() == args.revision.resolve() or (args.output.exists() and args.revision.exists() and os.path.samefile(args.output, args.revision)):
         parser.error('Output must differ from revision file')
     document = json.loads(args.revision.read_text(encoding='utf-8'))
-    render(args.source, args.output, render_spec(document), args.quality)
+    render_verified(args.source, args.output, document, args.quality)
 
 
 if __name__ == '__main__':
