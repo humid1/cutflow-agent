@@ -170,7 +170,12 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(first.status_code, 202)
                 self.assertEqual(first.json(), retry.json())
                 job_id = first.json()['jobId']
-                self.assertEqual(self.client.get('/api/local/jobs/' + job_id).json()['state'], 'QUEUED')
+                job = self.client.get('/api/local/jobs/' + job_id).json()
+                self.assertEqual(job['state'], 'QUEUED')
+                self.assertEqual(job['context'], {'uploadId': upload, 'topic': '窗边布光',
+                                                   'requiredKeyword': '阴天', 'targetSec': 45})
+                self.assertNotIn('source', str(job))
+                self.assertNotIn('model', str(job))
                 body['topic'] = '其他'
                 self.assertEqual(self.client.post('/api/local/analyses', json=body, headers=headers).status_code, 409)
                 self.assertEqual(self.client.post('/api/local/jobs/' + job_id + '/cancel').json()['state'], 'CANCELLED')

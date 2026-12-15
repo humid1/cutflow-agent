@@ -3,6 +3,7 @@ import { ref, watch, onBeforeUnmount, onMounted } from 'vue'
 
 type Sentence = { id: string; startMs: number; endMs: number; text: string }
 type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
+type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
 const topic = ref('')
 const keyword = ref('')
 const duration = ref(45)
@@ -23,7 +24,7 @@ const analysisJob = ref('')
 const analysisState = ref('')
 const analysisBusy = ref(false)
 const restoreJobId = ref('')
-const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[] } | null>(null)
+const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[]; context: AnalysisContext } | null>(null)
 let analysisGeneration = 0
 let analysisTimer: number | undefined
 let analysisInputSnapshot = 0
@@ -61,6 +62,7 @@ let pendingCreate: { key: string; body: string } | null = null
 let inputVersion = 0
 let editVersion = 0
 const recentProjectKey = 'cutflow.local.recentProject'
+const recentAnalysisKey = 'cutflow.local.recentAnalysis'
 
 function rememberProject(id: string) {
   try { localStorage.setItem(recentProjectKey, id) } catch { /* Storage may be disabled. */ }
@@ -70,6 +72,8 @@ onMounted(() => {
   try {
     const id = localStorage.getItem(recentProjectKey)
     if (id && /^[a-f0-9]{32}$/.test(id)) { restoreId.value = id; void restoreProject() }
+    const analysisId = localStorage.getItem(recentAnalysisKey)
+    if (analysisId && /^[a-f0-9]{32}$/.test(analysisId)) { restoreJobId.value = analysisId; restoreAnalysis() }
   } catch { /* Manual project recovery remains available. */ }
 })
 
@@ -280,6 +284,12 @@ async function validateEdit() {
 function selectVideo(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
   inputVersion++
+  transcript.value = ''
+  submittedSentences.value = []
+  candidates.value = null
+  firstId.value = ''
+  localProject.value = null
+  try { localStorage.removeItem(recentProjectKey); localStorage.removeItem(recentAnalysisKey) } catch { /* Storage may be disabled. */ }
   pendingCreate = null
   selectedFile.value = file ?? null
   uploadAuthorized.value = false
@@ -475,10 +485,17 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
     if (!response.ok) throw new Error('任务状态读取失败。')
     const job = await response.json()
     if (generation !== analysisGeneration) return
+    if (job.kind !== 'analyze') { analysisState.value = '该编号不是分析任务。'; return }
     if (job.state === 'SUCCEEDED') {
       if (recovered) {
-        recoveredAnalysis.value = job.result
-        analysisState.value = '任务已完成，可选择载入转写和候选。载入会替换当前编辑内容。'
+        const context = job.context
+        if (!context || !/^[0-9a-f]{32}$/.test(context.uploadId || '') || typeof context.topic !== 'string' ||
+            ![30, 45, 60].includes(context.targetSec) || typeof context.requiredKeyword !== 'string') {
+          analysisState.value = '该旧任务缺少素材或目标信息，请重新提交分析。'
+          return
+        }
+        recoveredAnalysis.value = { ...job.result, context }
+        analysisState.value = `任务已完成，主题：${context.topic}。载入将替换当前目标、素材和编辑内容。`
         return
       }
       if (inputSnapshot !== inputVersion) { analysisState.value = '任务已完成，但目标或转写已更改，请重新提交。'; return }
@@ -504,6 +521,7 @@ function restoreAnalysis() {
   analysisGeneration++
   window.clearTimeout(analysisTimer)
   analysisJob.value = id
+  try { localStorage.setItem(recentAnalysisKey, id) } catch { /* Manual recovery remains available. */ }
   recoveringJob = true
   recoveredAnalysis.value = null
   analysisInputSnapshot = inputVersion
@@ -512,6 +530,15 @@ function restoreAnalysis() {
 function applyRecoveredAnalysis() {
   if (!recoveredAnalysis.value) return
   const result = recoveredAnalysis.value
+  inputVersion++
+  topic.value = result.context.topic
+  keyword.value = result.context.requiredKeyword
+  duration.value = result.context.targetSec
+  uploadedId.value = result.context.uploadId
+  selectedFile.value = null
+  if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
+  mediaUrl.value = ''
+  uploadMessage.value = '已关联分析任务的素材，可继续创建项目。更换视频会清除当前分析。'
   transcript.value = result.transcript.sentences.map(s => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
   submittedSentences.value = result.transcript.sentences
   candidates.value = result.candidates
@@ -535,6 +562,7 @@ async function startAnalysis() {
     if (generation !== analysisGeneration) return
     pendingAnalysis = null
     analysisJob.value = result.jobId
+    try { localStorage.setItem(recentAnalysisKey, result.jobId) } catch { /* Manual recovery remains available. */ }
     recoveringJob = false
     restoreJobId.value = result.jobId
     analysisInputSnapshot = inputSnapshot

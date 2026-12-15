@@ -135,11 +135,14 @@ class LocalJobs:
 
     def get(self, job_id: str) -> dict | None:
         with self.connect() as db:
-            row = db.execute('SELECT id, kind, state, attempt, result FROM jobs WHERE id=?', (job_id,)).fetchone()
+            row = db.execute('SELECT id, kind, state, attempt, result, payload FROM jobs WHERE id=?', (job_id,)).fetchone()
         if row is None:
             return None
         data = dict(row)
+        payload = json.loads(data.pop('payload'))
         data['result'] = json.loads(data['result']) if data['result'] else None
+        if data['kind'] == 'analyze':
+            data['context'] = {key: payload.get(key) for key in ('uploadId', 'topic', 'targetSec', 'requiredKeyword')}
         return data
 
     def latest_revision_jobs(self, project_id: str, intent_id: str, revision: int) -> dict:

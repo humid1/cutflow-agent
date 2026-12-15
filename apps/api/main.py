@@ -291,7 +291,7 @@ def create_local_analysis(request: LocalAnalysisRequest, idempotency_key: str = 
         raise HTTPException(status_code=503, detail='Local model is not configured')
     try:
         source = upload_store().completed_path(request.uploadId)
-        job_id = job_store().create('analyze', {'source': str(source), 'model': str(app.state.model),
+        job_id = job_store().create('analyze', {'source': str(source), 'model': str(app.state.model), 'uploadId': request.uploadId,
                                      'topic': request.topic, 'targetSec': request.targetSec,
                                      'requiredKeyword': request.requiredKeyword}, idempotency_key)
         return {'jobId': job_id}
