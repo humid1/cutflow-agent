@@ -2,3 +2,5 @@
 :root .player{width:100%;max-height:320px;background:#17241f;border-radius:10px;margin-top:14px}.context{list-style:none;padding:0;margin:0}.context li{display:flex;align-items:baseline;gap:8px;margin:10px 0;font-size:13px;line-height:1.6}.context li.outside{color:#8d9b93}.context small{color:#267e5a}.time-link{background:none;border:0;padding:4px 0;color:#267e5a;cursor:pointer;min-height:32px}.time-link:disabled{color:#8d9b93;cursor:default}
 :root .editor{margin:20px 0 40px}.secondary{border:1px solid #b8d7c4;border-radius:8px;background:#f4faf6;color:#176b50;padding:10px 16px;cursor:pointer;min-height:44px}.success{color:#176b50;font-size:13px;line-height:1.6}.caption-row label{font-weight:500}
 :root .restore{margin-bottom:20px;padding:18px 24px}.restore label{margin-top:0}.restore .row{grid-template-columns:1fr auto}
+:root .upload-button{margin-top:12px}progress{display:block;width:100%;margin-top:10px;accent-color:#176b50}
+:root .consent{display:flex;align-items:center;gap:8px;font-weight:400}.consent input{width:18px;height:18px;accent-color:#176b50}

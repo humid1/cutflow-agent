@@ -13,6 +13,11 @@ const busy = ref(false)
 const submittedSentences = ref<Sentence[]>([])
 const mediaUrl = ref('')
 const video = ref<HTMLVideoElement | null>(null)
+const selectedFile = ref<File | null>(null)
+const uploadBusy = ref(false)
+const uploadAuthorized = ref(false)
+const uploadMessage = ref('')
+const uploadProgress = ref(0)
 const firstId = ref('')
 const lastId = ref('')
 const layout = ref('contain')
@@ -177,8 +182,78 @@ async function validateEdit() {
 }
 function selectVideo(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
+  selectedFile.value = file ?? null
+  uploadAuthorized.value = false
+  uploadMessage.value = ''
+  uploadProgress.value = 0
   if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
   mediaUrl.value = file ? URL.createObjectURL(file) : ''
+}
+function hashFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./hash.worker.ts', import.meta.url), { type: 'module' })
+    worker.onmessage = (event) => {
+      if (event.data.error) { worker.terminate(); reject(new Error(event.data.error)) }
+      else if (event.data.digest) { worker.terminate(); resolve(event.data.digest) }
+      else uploadMessage.value = `正在校验文件 ${Math.round(event.data.progress / file.size * 100)}%`
+    }
+    worker.onerror = () => { worker.terminate(); reject(new Error('文件校验失败。')) }
+    worker.postMessage(file)
+  })
+}
+async function uploadVideo() {
+  const file = selectedFile.value
+  if (!file || uploadBusy.value) return
+  if (!uploadAuthorized.value) { uploadMessage.value = '请先确认有权处理该视频。'; return }
+  if (file.size < 1 || file.size > 1024 ** 3) { uploadMessage.value = '文件大小需大于 0 且不超过 1 GiB。'; return }
+  uploadBusy.value = true
+  try {
+    const digest = await hashFile(file)
+    const key = `cutflow-upload:${digest}:${file.size}`
+    let id = localStorage.getItem(key)
+    let offset = 0
+    if (id) {
+      const status = await fetch(`/api/local/uploads/${id}`)
+      if (status.status === 404 || status.status === 410) { localStorage.removeItem(key); id = null }
+      else if (!status.ok) throw new Error('无法读取上传进度。')
+      else {
+        const info = await status.json()
+        if (info.size !== file.size) throw new Error('上传文件大小不匹配。')
+        offset = info.offset
+        if (info.state === 'COMPLETE') { localStorage.removeItem(key); uploadMessage.value = '素材已上传并通过格式检查。'; return }
+      }
+    }
+    if (!id) {
+      const response = await fetch('/api/local/uploads', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ size: file.size, sha256: digest }) })
+      if (!response.ok) throw new Error(response.status === 503 ? '本地上传存储尚未配置。' : '创建上传会话失败。')
+      id = (await response.json()).id as string
+      localStorage.setItem(key, id)
+    }
+    while (offset < file.size) {
+      uploadMessage.value = `正在上传 ${Math.round(offset / file.size * 100)}%`
+      uploadProgress.value = Math.round(offset / file.size * 100)
+      const response = await fetch(`/api/local/uploads/${id}`, { method: 'PATCH',
+        headers: { 'Content-Type': 'application/octet-stream', 'Upload-Offset': String(offset) }, body: file.slice(offset, offset + 4 * 1024 * 1024) })
+      if (!response.ok) throw new Error(response.status === 409 ? '上传偏移已变化，请重试以恢复进度。' : '上传中断，请重试以恢复进度。')
+      offset = (await response.json()).offset
+    }
+    uploadProgress.value = 100
+    uploadMessage.value = '正在检查媒体格式…'
+    const finish = await fetch(`/api/local/uploads/${id}/finish`, { method: 'POST' })
+    if (!finish.ok) {
+      const result = await finish.json()
+      if (finish.status === 422) {
+        const discarded = await fetch(`/api/local/uploads/${id}`, { method: 'DELETE' })
+        if (discarded.ok || discarded.status === 404) localStorage.removeItem(key)
+      }
+      throw new Error(result.detail?.message || '素材检查失败，请确认文件格式。')
+    }
+    localStorage.removeItem(key)
+    uploadMessage.value = '素材已上传并通过格式检查。当前尚未关联剪辑项目。'
+  } catch (e) {
+    uploadMessage.value = e instanceof TypeError ? '网络中断，请重试以恢复进度。' : (e as Error).message
+  } finally { uploadBusy.value = false }
 }
 onBeforeUnmount(() => { if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
 function showContext(candidate: Candidate): Sentence[] {
@@ -234,7 +309,7 @@ async function submit() {
     <section class="intro"><p class="eyebrow">从一句话开始</p><h1>找到值得留下的片段</h1><p>告诉剪序你想讲什么，再用原文核对每一个候选。</p></section>
     <section class="card restore"><label for="restore-id">恢复本地项目</label><div class="row"><input id="restore-id" v-model="restoreId" placeholder="输入本地项目编号"><button type="button" class="secondary" :disabled="saving" @click="restoreProject">读取项目</button></div><p v-if="restoreMessage" role="status" class="hint">{{ restoreMessage }}</p></section>
     <div class="layout"><section class="card"><div class="section-head"><div><span class="step">01</span><h2>描述你的目标</h2></div><p>支持带时间码的逐句转写</p></div>
-      <label for="video-file">选择视频 <small>选填，仅在本机播放</small></label><input id="video-file" type="file" accept="video/mp4,video/quicktime" @change="selectVideo"><video v-if="mediaUrl" ref="video" class="player" :src="mediaUrl" controls playsinline preload="metadata" aria-label="原片播放器"></video>
+      <label for="video-file">选择视频 <small>选填</small></label><input id="video-file" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy" @change="selectVideo"><video v-if="mediaUrl" ref="video" class="player" :src="mediaUrl" controls playsinline preload="metadata" aria-label="原片播放器"></video><label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label><button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button><progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" maxlength="200" placeholder="例如：窗边布光" required>
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" maxlength="200" placeholder="例如：阴天"></div></div>
       <label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
