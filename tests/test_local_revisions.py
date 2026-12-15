@@ -38,6 +38,40 @@ class LocalRevisionsTest(unittest.TestCase):
             self.store.save(self.project['id'], new_intent, 0, 's1', 's1', [], 'contain')
         self.assertIsNone(self.store.get(self.project['id'], 1))
 
+    def test_restore_creates_new_version_with_same_edit_and_idempotency(self):
+        p = self.project
+        first = self.store.save(p['id'], p['intentId'], 0, 's1', 's1', [{'cueId': 'c1', 'text': '侧光'}], 'contain')
+        self.store.save(p['id'], p['intentId'], 1, 's1', 's1', [], 'cover')
+        restored = self.store.restore(p['id'], p['intentId'], 2, 1, request_key='restore')
+        self.assertEqual(restored['revision'], 3)
+        self.assertEqual(restored['parentRevision'], 2)
+        self.assertEqual(restored['restoredFromRevision'], 1)
+        self.assertEqual(restored['edit'], first['edit'])
+        self.assertEqual(self.store.restore(p['id'], p['intentId'], 2, 1, request_key='restore'), restored)
+        with self.assertRaisesRegex(module.Conflict, 'IDEMPOTENCY_CONFLICT'):
+            self.store.restore(p['id'], p['intentId'], 2, 2, request_key='restore')
+        history = self.store.list_revisions(p['id'], limit=2)
+        self.assertEqual([r['revision'] for r in history['revisions']], [3, 2])
+        self.assertTrue(history['hasMore'])
+        self.assertEqual(history['revisions'][0]['restoredFromRevision'], 1)
+
+    def test_restore_rejects_old_intent_and_stale_concurrent_writer(self):
+        p = self.project
+        self.store.save(p['id'], p['intentId'], 0, 's1', 's1', [], 'contain')
+        def restore(key):
+            try:
+                return self.store.restore(p['id'], p['intentId'], 1, 1, request_key=key)
+            except module.Conflict as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(restore, ['first', 'second']))
+        self.assertEqual(sum(isinstance(result, dict) for result in results), 1)
+        self.assertIn('REVISION_CONFLICT', results)
+        intent = self.store.change_intent(p['id'], p['intentId'], '')
+        self.assertFalse(self.store.list_revisions(p['id'])['revisions'][0]['restorable'])
+        with self.assertRaisesRegex(module.Conflict, 'INTENT_CONFLICT'):
+            self.store.restore(p['id'], intent, 2, 1, request_key='old-intent')
+
     def test_retry_returns_same_revision_and_different_payload_conflicts(self):
         args = (self.project['id'], self.project['intentId'], 0, 's1', 's1', [], 'contain')
         first = self.store.save(*args, request_key='retry-1')

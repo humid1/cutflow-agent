@@ -366,6 +366,30 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.revisions = None
 
+    def test_restore_history_creates_new_revision_and_rejects_stale_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'revisions.sqlite')
+            try:
+                p = api.app.state.revisions.create(self.data['sentences'], self.data['sentences'], 45000, '阴天')
+                api.app.state.revisions.save(p['id'], p['intentId'], 0, 's1', 's1', [], 'contain')
+                api.app.state.revisions.save(p['id'], p['intentId'], 1, 's1', 's1', [], 'cover')
+                base = f"/api/local/projects/{p['id']}/revisions"
+                history = self.client.get(base + '?limit=1').json()
+                self.assertEqual(history['revisions'][0]['revision'], 2)
+                self.assertTrue(history['hasMore'])
+                body = {'intentId': p['intentId'], 'baseRevision': 2, 'targetRevision': 1}
+                response = self.client.post(base + '/restore', json=body, headers={'Idempotency-Key': 'r1'})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()['revision'], 3)
+                self.assertEqual(response.json()['edit']['layout'], 'contain')
+                self.assertEqual(self.client.post(base + '/restore', json=body, headers={'Idempotency-Key': 'r1'}).json(), response.json())
+                stale = self.client.post(base + '/restore', json=body, headers={'Idempotency-Key': 'r2'})
+                self.assertEqual(stale.status_code, 409)
+                self.assertEqual(stale.json()['detail']['code'], 'REVISION_CONFLICT')
+                self.assertEqual(self.client.get('/api/local/projects/missing/revisions').status_code, 404)
+            finally:
+                api.app.state.revisions = None
+
 
 if __name__ == '__main__':
     unittest.main()

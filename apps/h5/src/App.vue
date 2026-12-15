@@ -5,6 +5,7 @@ type Sentence = { id: string; startMs: number; endMs: number; text: string }
 type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
 type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null }
+type RevisionSummary = { revision: number; inMs: number; outMs: number; layout: string; restorable: boolean; restoredFromRevision: number | null }
 const topic = ref('')
 const keyword = ref('')
 const duration = ref(45)
@@ -50,6 +51,12 @@ const projects = ref<ProjectSummary[]>([])
 const projectsLoading = ref(false)
 const projectsMore = ref(false)
 const projectsMessage = ref('')
+const history = ref<RevisionSummary[]>([])
+const historyLoading = ref(false)
+const historyMore = ref(false)
+const historyMessage = ref('')
+const selectedHistory = ref(0)
+let historyGeneration = 0
 const previewState = ref('')
 const previewJob = ref('')
 const previewBusy = ref(false)
@@ -68,6 +75,7 @@ let exportTimer: number | undefined
 let pendingExport: { key: string; body: string } | null = null
 let pendingSave: { key: string; body: string } | null = null
 let pendingCreate: { key: string; body: string } | null = null
+let pendingRestore: { projectId: string; key: string; body: string } | null = null
 let inputVersion = 0
 let editVersion = 0
 const recentProjectKey = 'cutflow.local.recentProject'
@@ -201,6 +209,84 @@ async function restoreProjectJobs(id: string, intentId: string, revision: number
   } catch { /* The saved project can still be edited if task lookup is unavailable. */ }
 }
 
+watch(() => [localProject.value?.id, localProject.value?.intentId, localProject.value?.revision], () => {
+  historyGeneration++
+  history.value = []
+  historyMore.value = false
+  historyLoading.value = false
+  selectedHistory.value = 0
+  historyMessage.value = ''
+  if (localProject.value && localProject.value.revision > 0) void loadHistory()
+})
+
+async function loadHistory(append = false) {
+  const project = localProject.value
+  if (!project || historyLoading.value) return
+  const generation = historyGeneration
+  historyLoading.value = true
+  try {
+    const offset = append ? history.value.length : 0
+    const response = await fetch(`/api/local/projects/${encodeURIComponent(project.id)}/revisions?limit=20&offset=${offset}`)
+    if (!response.ok) throw new Error('无法读取版本历史。')
+    const result = await response.json()
+    if (generation !== historyGeneration) return
+    if (result.currentRevision !== project.revision) { historyMessage.value = '项目版本已变化，请重新读取项目。'; return }
+    history.value = append ? [...history.value, ...result.revisions] : result.revisions
+    historyMore.value = result.hasMore
+    historyMessage.value = ''
+  } catch {
+    if (generation === historyGeneration) historyMessage.value = '无法读取版本历史，请重试。'
+  } finally { if (generation === historyGeneration) historyLoading.value = false }
+}
+
+async function restoreHistory() {
+  const project = localProject.value
+  const target = selectedHistory.value
+  if (!project || !target || saving.value || uploadBusy.value || analysisBusy.value) return
+  if (pendingSave) { historyMessage.value = '上次保存结果未知，请先重试保存。'; return }
+  const body = JSON.stringify({ intentId: project.intentId, baseRevision: project.revision, targetRevision: target })
+  if (pendingRestore) {
+    const pending = JSON.parse(pendingRestore.body)
+    if (pendingRestore.projectId !== project.id || pending.intentId !== project.intentId || pending.targetRevision !== target) {
+      historyMessage.value = '上次还原结果未知，请先恢复原项目并重试原请求。'
+      return
+    }
+  }
+  if (!window.confirm(`将第 ${target} 版还原为新版本？当前未保存修改会被替换。`)) return
+  pendingRestore ??= { projectId: project.id, key: crypto.randomUUID(), body }
+  const inputSnapshot = inputVersion
+  const editSnapshot = editVersion
+  saving.value = true
+  historyMessage.value = ''
+  try {
+    const response = await fetch(`/api/local/projects/${encodeURIComponent(project.id)}/revisions/restore`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingRestore.key }, body: pendingRestore.body })
+    const result = await response.json()
+    if (!response.ok) {
+      pendingRestore = null
+      throw new Error(response.status === 409 ? '版本或目标已变化，请重新读取项目。' : (result.detail?.message || '还原失败。'))
+    }
+    pendingRestore = null
+    void loadProjects()
+    if (inputSnapshot !== inputVersion || editSnapshot !== editVersion || localProject.value?.id !== project.id || uploadBusy.value || analysisBusy.value) {
+      if (localProject.value?.id === project.id && localProject.value.revision === project.revision) {
+        localProject.value.revision = result.revision
+        savedEditVersion = -1
+      }
+      historyMessage.value = `已还原为第 ${result.revision} 版；页面内容已变化，请重新读取项目。`
+      return
+    }
+    restoreId.value = project.id
+    saving.value = false
+    await restoreProject()
+    if (localProject.value?.id === project.id && localProject.value.revision === result.revision) {
+      saveMessage.value = `已将第 ${target} 版还原为第 ${result.revision} 版，请重新生成样片。`
+    }
+  } catch (e) {
+    historyMessage.value = e instanceof TypeError ? '还原结果未知，请保持原项目并重试。' : (e as Error).message
+  } finally { saving.value = false }
+}
+
 watch([topic, keyword, duration, transcript], () => {
   inputVersion++
   candidates.value = null
@@ -273,6 +359,7 @@ async function createProject() {
 async function saveRevision() {
   const project = localProject.value
   if (!project || !firstId.value || saving.value) return
+  if (pendingRestore?.projectId === project.id) { saveMessage.value = '上次还原结果未知，请先重试还原。'; return }
   const sentences = submittedSentences.value
   const first = sentences.findIndex(s => s.id === firstId.value)
   const last = sentences.findIndex(s => s.id === lastId.value)
@@ -701,7 +788,9 @@ async function submit() {
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div><label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，可能遮挡画面。请在样片中检查，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
-    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本仅保存在已配置的本地数据库。修改目标或转写后需要创建新项目。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p></section>
+    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本仅保存在已配置的本地数据库。修改目标或转写后需要创建新项目。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
+      <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
+    </section>
     <section v-if="localProject && localProject.revision > 0" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
     <section v-if="localProject && localProject.revision > 0" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob && !exportReady" type="button" class="secondary" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button><a v-if="exportReady" class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>

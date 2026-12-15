@@ -81,6 +81,12 @@ class LocalRevisionRequest(BaseModel):
     captionOverrides: list[CaptionOverride] = Field(default_factory=list, max_length=5000)
 
 
+class LocalRestoreRequest(BaseModel):
+    intentId: str
+    baseRevision: int = Field(ge=0)
+    targetRevision: int = Field(gt=0)
+
+
 class LocalUploadRequest(BaseModel):
     size: int = Field(gt=0, le=1024 ** 3)
     sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
@@ -198,6 +204,28 @@ def save_local_revision(project_id: str, request: LocalRevisionRequest,
                                      request.firstSentenceId, request.lastSentenceId,
                                      [cue.model_dump() for cue in request.captionOverrides], request.layout,
                                      request_key=idempotency_key)
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+    except EditError as exc:
+        raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get('/api/local/projects/{project_id}/revisions')
+def list_local_revisions(project_id: str, limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0)):
+    result = revision_store().list_revisions(project_id, limit, offset)
+    if result is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    return result
+
+
+@app.post('/api/local/projects/{project_id}/revisions/restore')
+def restore_local_revision(project_id: str, request: LocalRestoreRequest,
+                           idempotency_key: str = Header(min_length=1, max_length=128)):
+    try:
+        return revision_store().restore(project_id, request.intentId, request.baseRevision,
+                                        request.targetRevision, request_key=idempotency_key)
     except Conflict as exc:
         raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
     except EditError as exc:

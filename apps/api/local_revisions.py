@@ -105,11 +105,14 @@ class LocalRevisions:
         return intent
 
     def save(self, project_id: str, intent: str, base_revision: int, first: str, last: str,
-             overrides: list[dict], layout: str, request_key: str | None = None) -> dict:
+             overrides: list[dict], layout: str, request_key: str | None = None,
+             restored_from: int | None = None) -> dict:
         if request_key is not None and (not request_key.strip() or len(request_key) > 128):
             raise ValueError('Invalid request key')
         request = {'intent': intent, 'baseRevision': base_revision, 'first': first, 'last': last,
                    'overrides': overrides, 'layout': layout}
+        if restored_from is not None:
+            request['restoredFromRevision'] = restored_from
         digest = hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True,
                                            separators=(',', ':')).encode('utf-8')).hexdigest()
         with self.connect() as db:
@@ -128,12 +131,21 @@ class LocalRevisions:
                     return json.loads(row['document'])
             if project['revision'] != base_revision:
                 raise Conflict('REVISION_CONFLICT')
+            if restored_from is not None:
+                old = db.execute('SELECT intent_id FROM revisions WHERE project_id=? AND revision=?',
+                                 (project_id, restored_from)).fetchone()
+                if restored_from < 1 or restored_from > base_revision or old is None:
+                    raise Conflict('REVISION_NOT_FOUND')
+                if old['intent_id'] != intent:
+                    raise Conflict('INTENT_CONFLICT')
             sentences = [Sentence(s['id'], s['startMs'], s['endMs'], s['text'])
                          for s in json.loads(project['transcript'])]
             edit = build_edit(sentences, json.loads(project['cues']), project['duration_ms'],
                               first, last, project['keyword'], overrides, layout)
             revision = base_revision + 1
             document = {'revision': revision, 'parentRevision': base_revision, 'intentId': intent, 'edit': edit}
+            if restored_from is not None:
+                document['restoredFromRevision'] = restored_from
             db.execute('INSERT INTO revisions VALUES (?, ?, ?, ?, ?)',
                        (project_id, revision, intent, base_revision, json.dumps(document, ensure_ascii=False)))
             db.execute('UPDATE projects SET revision=?, updated_at=unixepoch() WHERE id=?', (revision, project_id))
@@ -141,6 +153,37 @@ class LocalRevisions:
                 db.execute('INSERT INTO revision_requests VALUES (?, ?, ?, ?)',
                            (project_id, request_key, digest, revision))
             return document
+
+    def restore(self, project_id: str, intent: str, base_revision: int, target_revision: int,
+                request_key: str | None = None) -> dict:
+        old = self.get(project_id, target_revision)
+        if old is None:
+            raise Conflict('REVISION_NOT_FOUND')
+        if old['intentId'] != intent:
+            raise Conflict('INTENT_CONFLICT')
+        edit = old['edit']
+        return self.save(project_id, intent, base_revision, edit['source']['firstSentenceId'],
+                         edit['source']['lastSentenceId'], edit['captionOverrides'], edit['layout'],
+                         request_key=request_key, restored_from=target_revision)
+
+    def list_revisions(self, project_id: str, limit: int = 20, offset: int = 0) -> dict | None:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError('Invalid pagination')
+        with self.connect() as db:
+            db.execute('BEGIN')
+            project = db.execute('SELECT intent_id, revision FROM projects WHERE id=?', (project_id,)).fetchone()
+            if project is None:
+                return None
+            rows = db.execute('SELECT revision, intent_id, document FROM revisions WHERE project_id=? '
+                              'ORDER BY revision DESC LIMIT ? OFFSET ?', (project_id, limit + 1, offset)).fetchall()
+        history = []
+        for row in rows[:limit]:
+            document = json.loads(row['document'])
+            source = document['edit']['source']
+            history.append({'revision': row['revision'], 'inMs': source['inMs'], 'outMs': source['outMs'],
+                            'layout': document['edit']['layout'], 'restorable': row['intent_id'] == project['intent_id'],
+                            'restoredFromRevision': document.get('restoredFromRevision')})
+        return {'currentRevision': project['revision'], 'revisions': history, 'hasMore': len(rows) > limit}
 
     def list_projects(self, limit: int = 20, offset: int = 0) -> dict:
         if not 1 <= limit <= 100 or offset < 0:
