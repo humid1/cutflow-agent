@@ -3,16 +3,19 @@ from pathlib import Path
 import os
 import sys
 
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
 from planner import Sentence, select, validate_sentences
 from edit import EditError, build_edit
 from apps.api.local_revisions import LocalRevisions, Conflict
+from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 
 app = FastAPI(title='CutFlow local planning prototype')
 app.state.revisions = LocalRevisions(Path(os.environ['CUTFLOW_LOCAL_DB'])) if os.getenv('CUTFLOW_LOCAL_DB') else None
+app.state.uploads = LocalUploads(Path(os.environ['CUTFLOW_UPLOAD_DIR'])) if os.getenv('CUTFLOW_UPLOAD_DIR') else None
 
 
 class TranscriptSentence(BaseModel):
@@ -68,6 +71,24 @@ class LocalRevisionRequest(BaseModel):
     lastSentenceId: str
     layout: str = 'contain'
     captionOverrides: list[CaptionOverride] = Field(default_factory=list, max_length=5000)
+
+
+class LocalUploadRequest(BaseModel):
+    size: int = Field(gt=0, le=1024 ** 3)
+    sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+def upload_store() -> LocalUploads:
+    if app.state.uploads is None:
+        raise HTTPException(status_code=503, detail='Local upload storage is not configured')
+    return app.state.uploads
+
+
+def upload_http_error(exc: UploadError) -> HTTPException:
+    code = str(exc)
+    status = {'NOT_FOUND': 404, 'EXPIRED': 410, 'OFFSET_CONFLICT': 409, 'UPLOAD_CLOSED': 409,
+              'INCOMPLETE': 409, 'DIGEST_MISMATCH': 422, 'SIZE_EXCEEDED': 413}.get(code, 422)
+    return HTTPException(status_code=status, detail={'code': code})
 
 
 def revision_store() -> LocalRevisions:
@@ -154,3 +175,53 @@ def get_local_project(project_id: str):
     if project is None:
         raise HTTPException(status_code=404, detail='Project not found')
     return project
+
+
+@app.post('/api/local/uploads', status_code=201)
+def create_local_upload(request: LocalUploadRequest):
+    try:
+        return {'id': upload_store().create(request.size, request.sha256), 'offset': 0}
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+
+
+@app.get('/api/local/uploads/{upload_id}')
+def get_local_upload(upload_id: str):
+    try:
+        return upload_store().status(upload_id)
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+
+
+@app.patch('/api/local/uploads/{upload_id}')
+async def append_local_upload(upload_id: str, request: Request, upload_offset: int = Header(ge=0)):
+    if request.headers.get('content-type') != 'application/octet-stream':
+        raise HTTPException(status_code=415, detail='Expected application/octet-stream')
+    chunks = bytearray()
+    async for part in request.stream():
+        if len(chunks) + len(part) > MAX_CHUNK:
+            raise HTTPException(status_code=413, detail='Chunk too large')
+        chunks.extend(part)
+    try:
+        offset = await run_in_threadpool(upload_store().append, upload_id, upload_offset, bytes(chunks))
+        return {'offset': offset}
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+
+
+@app.post('/api/local/uploads/{upload_id}/finish')
+def finish_local_upload(upload_id: str):
+    try:
+        upload_store().finish(upload_id)
+        return {'id': upload_id, 'state': 'COMPLETE'}
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+
+
+@app.delete('/api/local/uploads/{upload_id}', status_code=204)
+def discard_local_upload(upload_id: str):
+    try:
+        if not upload_store().discard(upload_id):
+            raise HTTPException(status_code=404, detail={'code': 'NOT_FOUND'})
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc

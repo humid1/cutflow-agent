@@ -17,6 +17,8 @@ An optional SQLite revision API can be enabled by setting `CUTFLOW_LOCAL_DB` to 
 
 An SQLite task-lease prototype and a local analysis worker are included for development. They are not connected to the API and do not implement the planned production PostgreSQL queue. Cancellation prevents result publication but does not stop a running media process.
 
+Setting `CUTFLOW_UPLOAD_DIR` enables an unauthenticated local chunk-upload prototype. It is not tus-compatible and does not yet associate uploads with projects or clean up completed files. Use it only for local testing.
+
 ## Run locally
 
 Requirements include Python 3, Node.js, FFmpeg and ffprobe. FFmpeg must include libx264 and libass for rendering. On Windows, from the project root run:
