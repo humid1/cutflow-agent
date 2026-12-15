@@ -50,7 +50,7 @@ python -m venv .venv
 
 `apps/api/local_jobs.py` 是单机 SQLite 任务租约原型。`workers/media/local_worker.py` 可领取分析任务、续租并提交结果或失败阶段，超时和租约失效会按 10 秒、60 秒退避，最多尝试三次。`workers/media/local_reaper.py` 可独立轮询回收过期租约。尚未实现计划中的 PostgreSQL 和项目权限。取消任务会阻止结果提交，但暂时不会中断正在执行的媒体进程，不应用作生产队列。
 
-开发接口可通过 `CUTFLOW_JOBS_DB` 和 `CUTFLOW_MODEL_DIR` 配置任务数据库与本地模型目录，再通过 `/api/local/analyses` 提交已完成的上传，使用 `/api/local/jobs/{id}` 查询结果。执行器需使用同一个数据库路径手动运行，单次执行处理一个任务。上述接口尚无身份校验和项目归属，H5 尚未接入任务进度。取消只阻止结果提交，不会终止运行中的进程。
+开发接口可通过 `CUTFLOW_JOBS_DB` 和 `CUTFLOW_MODEL_DIR` 配置任务数据库与本地模型目录，再通过 H5 或 `/api/local/analyses` 提交已完成的上传，并查看任务状态。执行器需使用同一个数据库路径手动运行，单次执行处理一个任务。上述接口尚无身份校验和项目归属，页面刷新后任务状态尚不能恢复。取消只阻止结果提交，不会终止运行中的进程。真实模型推理及 H5 任务流程尚未完成端到端验证。
 
 ## H5 选段页面
 

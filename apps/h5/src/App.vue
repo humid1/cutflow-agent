@@ -18,6 +18,14 @@ const uploadBusy = ref(false)
 const uploadAuthorized = ref(false)
 const uploadMessage = ref('')
 const uploadProgress = ref(0)
+const uploadedId = ref('')
+const analysisJob = ref('')
+const analysisState = ref('')
+const analysisBusy = ref(false)
+let analysisGeneration = 0
+let analysisTimer: number | undefined
+let analysisInputSnapshot = 0
+let pendingAnalysis: { key: string; body: string } | null = null
 const firstId = ref('')
 const lastId = ref('')
 const layout = ref('contain')
@@ -186,6 +194,12 @@ function selectVideo(event: Event) {
   uploadAuthorized.value = false
   uploadMessage.value = ''
   uploadProgress.value = 0
+  uploadedId.value = ''
+  analysisGeneration++
+  window.clearTimeout(analysisTimer)
+  analysisJob.value = ''
+  analysisState.value = ''
+  pendingAnalysis = null
   if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
   mediaUrl.value = file ? URL.createObjectURL(file) : ''
 }
@@ -220,7 +234,7 @@ async function uploadVideo() {
         const info = await status.json()
         if (info.size !== file.size) throw new Error('上传文件大小不匹配。')
         offset = info.offset
-        if (info.state === 'COMPLETE') { localStorage.removeItem(key); uploadMessage.value = '素材已上传并通过格式检查。'; return }
+        if (info.state === 'COMPLETE') { uploadedId.value = id; localStorage.removeItem(key); uploadMessage.value = '素材已上传并通过格式检查。'; return }
       }
     }
     if (!id) {
@@ -250,12 +264,69 @@ async function uploadVideo() {
       throw new Error(result.detail?.message || '素材检查失败，请确认文件格式。')
     }
     localStorage.removeItem(key)
+    uploadedId.value = id
     uploadMessage.value = '素材已上传并通过格式检查。当前尚未关联剪辑项目。'
   } catch (e) {
     uploadMessage.value = e instanceof TypeError ? '网络中断，请重试以恢复进度。' : (e as Error).message
   } finally { uploadBusy.value = false }
 }
-onBeforeUnmount(() => { if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+onBeforeUnmount(() => { analysisGeneration++; window.clearTimeout(analysisTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+async function pollAnalysis(jobId: string, generation: number, inputSnapshot: number) {
+  window.clearTimeout(analysisTimer)
+  try {
+    const response = await fetch(`/api/local/jobs/${jobId}`)
+    if (!response.ok) throw new Error('任务状态读取失败。')
+    const job = await response.json()
+    if (generation !== analysisGeneration) return
+    if (job.state === 'SUCCEEDED') {
+      if (inputSnapshot !== inputVersion) { analysisState.value = '任务已完成，但目标或转写已更改，请重新提交。'; return }
+      const sentences: Sentence[] = job.result.transcript.sentences
+      transcript.value = sentences.map(s => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
+      submittedSentences.value = sentences
+      candidates.value = job.result.candidates
+      analysisInputSnapshot = inputVersion
+      analysisState.value = '分析完成，请检查原文和候选。'
+      return
+    }
+    if (job.state === 'FAILED' || job.state === 'CANCELLED') { analysisState.value = job.state === 'FAILED' ? `分析失败，阶段：${job.result?.stage || '未知'}。` : '任务已取消。'; return }
+    analysisState.value = job.state === 'RUNNING' ? '正在分析，请稍候。' : '任务排队中。'
+    analysisTimer = window.setTimeout(() => pollAnalysis(jobId, generation, inputSnapshot), 2000)
+  } catch {
+    if (generation === analysisGeneration) analysisState.value = '任务状态暂时不可用，请点击刷新状态。'
+  }
+}
+async function startAnalysis() {
+  if (!uploadedId.value || analysisBusy.value || !topic.value.trim()) { analysisState.value = '请先上传素材并填写主题。'; return }
+  const body = JSON.stringify({ uploadId: uploadedId.value, topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value })
+  if (pendingAnalysis && pendingAnalysis.body !== body) { analysisState.value = '上次提交结果未知，请恢复原目标后重试。'; return }
+  pendingAnalysis ??= { key: crypto.randomUUID(), body }
+  analysisBusy.value = true
+  const generation = ++analysisGeneration
+  const inputSnapshot = inputVersion
+  window.clearTimeout(analysisTimer)
+  try {
+    const response = await fetch('/api/local/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingAnalysis.key }, body })
+    if (!response.ok) { pendingAnalysis = null; throw new Error(response.status === 503 ? '请先配置本地任务数据库和模型。' : '无法提交分析任务。') }
+    const result = await response.json()
+    if (generation !== analysisGeneration) return
+    pendingAnalysis = null
+    analysisJob.value = result.jobId
+    analysisInputSnapshot = inputSnapshot
+    await pollAnalysis(result.jobId, generation, inputSnapshot)
+  } catch (e) {
+    if (generation === analysisGeneration) analysisState.value = e instanceof TypeError ? '提交结果未知，请直接重试当前目标。' : (e as Error).message
+  } finally { analysisBusy.value = false }
+}
+async function cancelAnalysis() {
+  if (!analysisJob.value) return
+  const generation = analysisGeneration
+  const response = await fetch(`/api/local/jobs/${analysisJob.value}/cancel`, { method: 'POST' }).catch(() => null)
+  if (generation !== analysisGeneration) return
+  if (!response?.ok) { analysisState.value = '取消失败，请刷新状态。'; return }
+  analysisGeneration++
+  window.clearTimeout(analysisTimer)
+  analysisState.value = '任务已取消，正在运行的处理可能仍需时间退出。'
+}
 function showContext(candidate: Candidate): Sentence[] {
   const all = submittedSentences.value
   const start = all.findIndex(s => s.id === candidate.firstSentenceId)
@@ -312,6 +383,7 @@ async function submit() {
       <label for="video-file">选择视频 <small>选填</small></label><input id="video-file" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy" @change="selectVideo"><video v-if="mediaUrl" ref="video" class="player" :src="mediaUrl" controls playsinline preload="metadata" aria-label="原片播放器"></video><label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label><button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button><progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" maxlength="200" placeholder="例如：窗边布光" required>
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" maxlength="200" placeholder="例如：阴天"></div></div>
+      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy" @click="startAnalysis">自动转写并找片段</button><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot)">刷新任务状态</button> <button type="button" class="secondary" @click="cancelAnalysis">取消任务</button></div>
       <label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div>
