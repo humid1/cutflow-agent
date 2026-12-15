@@ -33,7 +33,7 @@ In a second terminal at the repository root, start the worker:
 
 ```powershell
 $work = Join-Path $env:LOCALAPPDATA 'CutFlowDev'
-.venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts')
+.venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts') --uploads (Join-Path $work 'uploads')
 ```
 
 In a third terminal, start the H5 application:
@@ -44,7 +44,7 @@ npm install
 npm run dev
 ```
 
-Open the local address printed by Vite. The API reference is available at `http://127.0.0.1:8000/docs`. After uploading a video and entering a timestamped transcript, you can create a project, save an edit, render a preview and export it. Keep the worker running. Projects and transcripts are stored in SQLite; media is stored under the local directory above.
+Open the local address printed by Vite. The API reference is available at `http://127.0.0.1:8000/docs`. After uploading a video and entering a timestamped transcript, you can create a project, save an edit, render a preview and export it. Keep the worker running. Projects and transcripts are stored in SQLite; media is stored under the local directory above. With `--uploads` configured, the worker cleans incomplete uploads older than 24 hours at startup and every 15 minutes while running. It does not clean while stopped, and completed media is excluded.
 
 ### Optional: local speech recognition
 

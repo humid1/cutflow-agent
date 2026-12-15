@@ -33,7 +33,7 @@ $env:CUTFLOW_ARTIFACT_DIR = Join-Path $work 'artifacts'
 
 ```powershell
 $work = Join-Path $env:LOCALAPPDATA 'CutFlowDev'
-.venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts')
+.venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts') --uploads (Join-Path $work 'uploads')
 ```
 
 在第三个终端启动页面：
@@ -44,7 +44,7 @@ npm install
 npm run dev
 ```
 
-打开 Vite 显示的本地地址。API 文档在 `http://127.0.0.1:8000/docs`。上传并手工输入带时间码的转写后，可以创建项目、保存片段、生成样片和导出；执行器必须持续运行。项目和转写保存于 SQLite，媒体保存在上述本地目录。
+打开 Vite 显示的本地地址。API 文档在 `http://127.0.0.1:8000/docs`。上传并手工输入带时间码的转写后，可以创建项目、保存片段、生成样片和导出；执行器必须持续运行。项目和转写保存于 SQLite，媒体保存在上述本地目录。配置 `--uploads` 后，执行器启动时及运行期间每 15 分钟清理超过 24 小时的未完成上传；执行器停止时不执行清理，已完成素材不在此清理范围内。
 
 ### 可选：本地语音识别
 

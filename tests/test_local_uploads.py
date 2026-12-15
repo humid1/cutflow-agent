@@ -85,3 +85,18 @@ class LocalUploadsTest(unittest.TestCase):
         self.assertEqual(first, self.store.create(len(self.data), digest, 'request-key'))
         with self.assertRaisesRegex(module.UploadError, 'IDEMPOTENCY_CONFLICT'):
             self.store.create(len(self.data) + 1, digest, 'request-key')
+
+    def test_removed_session_releases_its_request_key_but_completed_session_does_not(self):
+        digest = hashlib.sha256(self.data).hexdigest()
+        expired = self.store.create(len(self.data), digest, 'expired-key')
+        completed = self.store.create(len(self.data), digest, 'complete-key')
+        self.store.append(completed, 0, self.data)
+        self.store.finish(completed)
+        with self.store.connect() as db:
+            db.execute('UPDATE uploads SET expires_at=unixepoch()-1 WHERE id=?', (expired,))
+        self.assertEqual(self.store.cleanup_expired(), 1)
+        self.assertNotEqual(self.store.create(len(self.data), digest, 'expired-key'), expired)
+        self.assertEqual(self.store.create(len(self.data), digest, 'complete-key'), completed)
+        discarded = self.store.create(len(self.data), digest, 'discard-key')
+        self.store.discard(discarded)
+        self.assertNotEqual(self.store.create(len(self.data), digest, 'discard-key'), discarded)

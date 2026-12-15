@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import subprocess
 import signal
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
 from local_jobs import LocalJobs
+from local_uploads import LocalUploads
 from analyze import analyze, AnalysisError
 from revision_render import render_verified
 
@@ -79,15 +81,35 @@ def run_loop(jobs: LocalJobs, stop: threading.Event, poll_seconds: float = 2, ar
             stop.wait(poll_seconds)
 
 
+def cleanup_loop(uploads: LocalUploads, stop: threading.Event, interval: float = 900) -> None:
+    """Clean expired incomplete uploads independently of long-running media jobs."""
+    if interval <= 0:
+        raise ValueError('Cleanup interval must be positive')
+    while not stop.is_set():
+        try:
+            uploads.cleanup_expired()
+        except Exception:
+            logging.exception('Expired upload cleanup failed; will retry')
+        if stop.wait(interval):
+            break
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('database', type=Path)
     parser.add_argument('--watch', action='store_true', help='Keep polling until interrupted')
     parser.add_argument('--poll-seconds', type=float, default=2)
     parser.add_argument('--artifacts', type=Path, help='Private directory for completed previews')
+    parser.add_argument('--uploads', type=Path, help='Upload directory; clean expired incomplete sessions')
+    parser.add_argument('--cleanup-seconds', type=float, default=900, help='Upload cleanup interval in watch mode')
     args = parser.parse_args()
     jobs = LocalJobs(args.database)
+    if args.cleanup_seconds <= 0:
+        parser.error('Cleanup interval must be positive')
+    uploads = LocalUploads(args.uploads) if args.uploads else None
     if not args.watch:
+        if uploads is not None:
+            uploads.cleanup_expired()
         run_one(jobs, artifact_dir=args.artifacts)
         return
     if args.poll_seconds <= 0:
@@ -97,9 +119,15 @@ def main():
         stop.set()
     previous_int = signal.signal(signal.SIGINT, request_stop)
     previous_term = signal.signal(signal.SIGTERM, request_stop)
+    cleaner = threading.Thread(target=cleanup_loop, args=(uploads, stop, args.cleanup_seconds), daemon=True) if uploads else None
     try:
+        if cleaner:
+            cleaner.start()
         run_loop(jobs, stop, args.poll_seconds, args.artifacts)
     finally:
+        stop.set()
+        if cleaner:
+            cleaner.join()
         signal.signal(signal.SIGINT, previous_int)
         signal.signal(signal.SIGTERM, previous_term)
 

@@ -150,6 +150,7 @@ class LocalUploads:
             if row['state'] != 'OPEN':
                 raise UploadError('UPLOAD_CLOSED')
             path.unlink(missing_ok=True)
+            db.execute('DELETE FROM upload_requests WHERE upload_id=?', (upload_id,))
             db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
             return True
 
@@ -172,5 +173,6 @@ class LocalUploads:
             rows = db.execute("SELECT id FROM uploads WHERE state='OPEN' AND expires_at<=unixepoch()").fetchall()
             for row in rows:
                 self._path(row['id']).unlink(missing_ok=True)
+                db.execute('DELETE FROM upload_requests WHERE upload_id=?', (row['id'],))
                 db.execute('DELETE FROM uploads WHERE id=?', (row['id'],))
             return len(rows)

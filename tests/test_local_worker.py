@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import tempfile
 import subprocess
 import threading
@@ -89,6 +90,58 @@ class LocalWorkerTest(unittest.TestCase):
     def test_watch_loop_rejects_invalid_interval(self):
         with self.assertRaises(ValueError):
             worker.run_loop(self.jobs, threading.Event(), 0)
+
+    def test_cleanup_runs_while_worker_is_busy_and_preserves_completed_upload(self):
+        uploads = worker.LocalUploads(Path(self.tmp.name) / 'uploads')
+        data = b'test'
+        expired = uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        uploads.append(expired, 0, data[:2])
+        complete = uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        uploads.append(complete, 0, data)
+        uploads.finish(complete)
+        with uploads.connect() as db:
+            db.execute('UPDATE uploads SET expires_at=unixepoch()-1 WHERE id=?', (expired,))
+        stop, busy, release, cleaned = (threading.Event() for _ in range(4))
+        original_cleanup = uploads.cleanup_expired
+        def cleanup():
+            original_cleanup()
+            cleaned.set()
+        def long_job(*args, **kwargs):
+            busy.set()
+            release.wait(3)
+            return True
+        with patch.object(worker, 'run_one', side_effect=long_job), patch.object(uploads, 'cleanup_expired', side_effect=cleanup):
+            runner = threading.Thread(target=worker.run_loop, args=(self.jobs, stop))
+            cleaner = threading.Thread(target=worker.cleanup_loop, args=(uploads, stop, 60))
+            try:
+                runner.start()
+                self.assertTrue(busy.wait(3))
+                cleaner.start()
+                self.assertTrue(cleaned.wait(3))
+                self.assertFalse(uploads._path(expired).exists())
+                self.assertEqual(uploads.completed_path(complete).read_bytes(), data)
+                self.assertTrue(runner.is_alive())
+            finally:
+                stop.set()
+                release.set()
+                runner.join(3)
+                if cleaner.ident is not None:
+                    cleaner.join(3)
+        self.assertFalse(runner.is_alive())
+        self.assertFalse(cleaner.is_alive())
+
+    def test_cleanup_retries_after_transient_error(self):
+        stop = threading.Event()
+        calls = []
+        def cleanup():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError('temporary failure')
+            stop.set()
+        uploads = worker.LocalUploads(Path(self.tmp.name) / 'uploads')
+        with patch.object(uploads, 'cleanup_expired', side_effect=cleanup), self.assertLogs(level='ERROR'):
+            worker.cleanup_loop(uploads, stop, 0.001)
+        self.assertEqual(len(calls), 2)
 
     def test_preview_published_only_after_success_and_not_after_cancel(self):
         artifacts = Path(self.tmp.name) / 'artifacts'
