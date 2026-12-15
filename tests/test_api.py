@@ -279,6 +279,24 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.uploads = None
 
+    def test_cancel_media_job_fences_running_worker_and_reports_finished_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.jobs = api.LocalJobs(Path(tmp) / 'jobs.sqlite')
+            try:
+                preview = api.app.state.jobs.create('preview', {})
+                claim = api.app.state.jobs.claim(kind='preview')
+                self.assertEqual(self.client.post(f'/api/local/jobs/{preview}/cancel').json()['state'], 'CANCELLED')
+                self.assertFalse(api.app.state.jobs.finish(preview, claim['token'], {'artifact': 'late'}))
+                self.assertEqual(self.client.get(f'/api/local/jobs/{preview}').json()['state'], 'CANCELLED')
+                self.assertEqual(self.client.post(f'/api/local/jobs/{preview}/cancel').status_code, 409)
+                export = api.app.state.jobs.create('export', {})
+                claim = api.app.state.jobs.claim(kind='export')
+                self.assertTrue(api.app.state.jobs.finish(export, claim['token'], {}))
+                self.assertEqual(self.client.post(f'/api/local/jobs/{export}/cancel').status_code, 409)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{export}').json()['state'], 'SUCCEEDED')
+            finally:
+                api.app.state.jobs = None
+
     def test_export_requires_confirmed_current_preview_and_deduplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
