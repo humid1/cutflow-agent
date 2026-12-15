@@ -69,6 +69,22 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(module.project_cues(cues, 1000, 2000),
                          [{'startMs': 0, 'endMs': 100, 'text': 'A'}])
 
+    def test_subtitle_is_visible_only_within_projected_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / 'black.mp4', Path(tmp) / 'clip.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=30:d=4',
+                            '-f', 'lavfi', '-i', 'sine=duration=4', '-c:v', 'libx264', '-c:a', 'aac', str(source)], check=True)
+            module.render(source, output, {'inMs': 1000, 'outMs': 3000,
+                          'cues': [{'startMs': 1500, 'endMs': 2500, 'text': 'Subtitle check'}]}, 'preview')
+            def bright_pixels(second):
+                frame = subprocess.run(['ffmpeg', '-v', 'error', '-ss', str(second), '-i', str(output),
+                                        '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                                       check=True, capture_output=True).stdout
+                return sum(pixel > 100 for pixel in frame)
+            self.assertLess(bright_pixels(0.2), 50)
+            self.assertGreater(bright_pixels(1), 100)
+            self.assertLess(bright_pixels(1.8), 50)
+
     def test_render_both_sizes(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
