@@ -129,3 +129,16 @@ class LocalRevisions:
             row = db.execute('SELECT document FROM revisions WHERE project_id=? AND revision=?',
                              (project_id, revision)).fetchone()
             return json.loads(row['document']) if row else None
+
+    def get_project(self, project_id: str) -> dict | None:
+        with self.connect() as db:
+            db.execute('BEGIN')
+            row = db.execute('SELECT * FROM projects WHERE id=?', (project_id,)).fetchone()
+            if row is None:
+                return None
+            latest = db.execute('SELECT document FROM revisions WHERE project_id=? AND revision=?',
+                                (project_id, row['revision'])).fetchone()
+            return {'id': row['id'], 'intentId': row['intent_id'], 'revision': row['revision'],
+                    'durationMs': row['duration_ms'], 'requiredKeyword': row['keyword'],
+                    'sentences': json.loads(row['transcript']), 'cues': json.loads(row['cues']),
+                    'latestRevision': json.loads(latest['document']) if latest else None}

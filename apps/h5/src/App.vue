@@ -23,10 +23,48 @@ const validating = ref(false)
 const localProject = ref<{ id: string; intentId: string; revision: number } | null>(null)
 const saving = ref(false)
 const saveMessage = ref('')
+const restoreId = ref('')
+const restoreMessage = ref('')
 let pendingSave: { key: string; body: string } | null = null
 let pendingCreate: { key: string; body: string } | null = null
 let inputVersion = 0
 let editVersion = 0
+
+async function restoreProject() {
+  if (!restoreId.value.trim() || saving.value) return
+  saving.value = true
+  restoreMessage.value = ''
+  const snapshot = inputVersion
+  try {
+    const response = await fetch(`/api/local/projects/${encodeURIComponent(restoreId.value.trim())}`)
+    if (!response.ok) throw new Error(response.status === 404 ? '找不到该本地项目。' : '无法读取本地项目，请检查数据库配置。')
+    const project = await response.json()
+    if (snapshot !== inputVersion) {
+      restoreMessage.value = '输入已更改，请再次读取项目。'
+      return
+    }
+    if (project.cues.length !== project.sentences.length || project.cues.some((c: Sentence, i: number) =>
+      c.id !== project.sentences[i].id || c.startMs !== project.sentences[i].startMs || c.endMs !== project.sentences[i].endMs || c.text !== project.sentences[i].text)) {
+      throw new Error('该项目的字幕结构暂不支持在此页面恢复。')
+    }
+    topic.value = ''
+    keyword.value = project.requiredKeyword
+    transcript.value = project.sentences.map((s: Sentence) => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
+    submittedSentences.value = project.sentences
+    candidates.value = []
+    const edit = project.latestRevision?.edit
+    firstId.value = edit?.source.firstSentenceId ?? project.sentences[0].id
+    lastId.value = edit?.source.lastSentenceId ?? project.sentences[project.sentences.length - 1].id
+    layout.value = edit?.layout ?? 'contain'
+    captionEdits.value = Object.fromEntries(project.sentences.map((s: Sentence) => [s.id, s.text]))
+    for (const override of edit?.captionOverrides ?? []) captionEdits.value[override.cueId] = override.text
+    localProject.value = { id: project.id, intentId: project.intentId, revision: project.revision }
+    saveMessage.value = `已恢复第 ${project.revision} 版。转写和字幕使用本地数据库内容。`
+    restoreMessage.value = '项目已恢复。若要重新查找候选，请填写主题。'
+  } catch (e) {
+    restoreMessage.value = e instanceof TypeError ? '无法连接本地服务。' : (e as Error).message
+  } finally { saving.value = false }
+}
 
 watch([topic, keyword, duration, transcript], () => {
   inputVersion++
@@ -193,6 +231,7 @@ async function submit() {
   <main class="shell">
     <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span></header>
     <section class="intro"><p class="eyebrow">从一句话开始</p><h1>找到值得留下的片段</h1><p>告诉剪序你想讲什么，再用原文核对每一个候选。</p></section>
+    <section class="card restore"><label for="restore-id">恢复本地项目</label><div class="row"><input id="restore-id" v-model="restoreId" placeholder="输入本地项目编号"><button type="button" class="secondary" :disabled="saving" @click="restoreProject">读取项目</button></div><p v-if="restoreMessage" role="status" class="hint">{{ restoreMessage }}</p></section>
     <div class="layout"><section class="card"><div class="section-head"><div><span class="step">01</span><h2>描述你的目标</h2></div><p>支持带时间码的逐句转写</p></div>
       <label for="video-file">选择视频 <small>选填，仅在本机播放</small></label><input id="video-file" type="file" accept="video/mp4,video/quicktime" @change="selectVideo"><video v-if="mediaUrl" ref="video" class="player" :src="mediaUrl" controls playsinline preload="metadata" aria-label="原片播放器"></video>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" maxlength="200" placeholder="例如：窗边布光" required>
@@ -206,7 +245,7 @@ async function submit() {
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div><label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
-    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本仅保存在已配置的本地数据库。修改目标或转写后需要创建新项目。</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p></section>
+    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本仅保存在已配置的本地数据库。修改目标或转写后需要创建新项目。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
   </main>
 </template>

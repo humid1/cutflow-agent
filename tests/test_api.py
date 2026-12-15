@@ -69,6 +69,10 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(first.status_code, 200)
                 self.assertEqual(retry.json(), first.json())
                 self.assertEqual(self.client.get(url + '/1').json(), first.json())
+                restored = self.client.get(f"/api/local/projects/{project['id']}")
+                self.assertEqual(restored.status_code, 200)
+                self.assertEqual(restored.json()['latestRevision'], first.json())
+                self.assertEqual(restored.json()['sentences'], self.data['sentences'])
                 body['layout'] = 'cover'
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'request-1'}).status_code, 409)
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'request-2'}).json()['detail']['code'], 'REVISION_CONFLICT')

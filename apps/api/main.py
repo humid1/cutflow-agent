@@ -142,3 +142,11 @@ def get_local_revision(project_id: str, revision: int):
     if result is None:
         raise HTTPException(status_code=404, detail='Revision not found')
     return result
+
+
+@app.get('/api/local/projects/{project_id}')
+def get_local_project(project_id: str):
+    project = revision_store().get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    return project
