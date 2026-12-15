@@ -35,13 +35,33 @@ class LocalWorkerTest(unittest.TestCase):
         self.assertEqual(self.jobs.get(job)['result'], {'stage': 'worker'})
         self.assertEqual(self.jobs.get(job)['state'], 'FAILED')
         job = self.jobs.create('analyze', self.payload)
-        def cancel(*args):
+        def cancel(*args, **kwargs):
             self.jobs.cancel(job)
             return {'candidates': ['late']}
         with patch.object(worker, 'analyze', side_effect=cancel):
             worker.run_one(self.jobs)
         self.assertEqual(self.jobs.get(job)['state'], 'CANCELLED')
         self.assertIsNone(self.jobs.get(job)['result'])
+
+    def test_cancel_is_observed_during_analysis(self):
+        import time
+        job = self.jobs.create('analyze', self.payload)
+        observed = []
+        def analyze(*args, **kwargs):
+            self.jobs.cancel(job)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    kwargs['check_cancel']()
+                except RuntimeError:
+                    observed.append(True)
+                    raise
+                time.sleep(0.02)
+            self.fail('Cancellation was not observed')
+        with patch.object(worker, 'analyze', side_effect=analyze):
+            worker.run_one(self.jobs, lease_seconds=2, heartbeat_seconds=0.05)
+        self.assertEqual(observed, [True])
+        self.assertEqual(self.jobs.get(job)['state'], 'CANCELLED')
 
     def test_timeout_is_requeued(self):
         job = self.jobs.create('analyze', self.payload)

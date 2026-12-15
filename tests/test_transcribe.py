@@ -30,3 +30,17 @@ class TranscriptTest(unittest.TestCase):
     def test_missing_model_is_rejected_before_import(self):
         with self.assertRaises(ValueError):
             transcribe.transcribe(Path('input.mp4'), 10000, Path('missing-model'))
+
+    def test_cancel_checked_before_requesting_next_segment(self):
+        fetched = []
+        def segments():
+            fetched.append(1)
+            yield SimpleNamespace(start=0, end=1, text='第一句')
+            fetched.append(2)
+            yield SimpleNamespace(start=1, end=2, text='第二句')
+        def check():
+            if fetched:
+                raise RuntimeError('cancelled')
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+            transcribe.transcript_from_segments(segments(), 3000, check_cancel=check)
+        self.assertEqual(fetched, [1])

@@ -14,13 +14,20 @@ class Segment(Protocol):
     text: str
 
 
-def transcript_from_segments(segments: Iterable[Segment], duration_ms: int) -> dict:
+def transcript_from_segments(segments: Iterable[Segment], duration_ms: int, check_cancel=None) -> dict:
     """Preserve segment times in the media clock and reject unusable output."""
     if duration_ms <= 0:
         raise ValueError('Media duration must be positive')
     sentences = []
     previous_end = 0
-    for segment in segments:
+    iterator = iter(segments)
+    while True:
+        if check_cancel is not None:
+            check_cancel()
+        try:
+            segment = next(iterator)
+        except StopIteration:
+            break
         if not isinstance(segment.text, str):
             raise ValueError('Transcript text must be a string')
         text = segment.text.strip()
@@ -38,7 +45,7 @@ def transcript_from_segments(segments: Iterable[Segment], duration_ms: int) -> d
     return {'sentences': sentences}
 
 
-def transcribe(path: Path, duration_ms: int, model_dir: Path, device: str = 'cpu') -> dict:
+def transcribe(path: Path, duration_ms: int, model_dir: Path, device: str = 'cpu', check_cancel=None) -> dict:
     """Transcribe audio already normalized to the source clock using local weights."""
     if not model_dir.is_dir():
         raise ValueError('A local faster-whisper model directory is required')
@@ -47,7 +54,7 @@ def transcribe(path: Path, duration_ms: int, model_dir: Path, device: str = 'cpu
     model = WhisperModel(str(model_dir.resolve()), device=device,
                          compute_type='int8' if device == 'cpu' else 'float16', local_files_only=True)
     segments, info = model.transcribe(str(path.resolve()), language='zh', vad_filter=True)
-    result = transcript_from_segments(segments, duration_ms)
+    result = transcript_from_segments(segments, duration_ms, check_cancel)
     result['language'] = info.language
     result['model'] = model_dir.name
     return result

@@ -20,19 +20,26 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
     if job is None:
         return False
     stop = threading.Event()
+    lost = threading.Event()
     def heartbeat():
         while not stop.wait(heartbeat_seconds):
             try:
                 if not jobs.renew(job['id'], job['token'], lease_seconds):
+                    lost.set()
                     break
             except Exception:
+                lost.set()
                 break
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
+    def check_cancel():
+        if lost.is_set():
+            raise RuntimeError('Task cancelled or lease lost')
     try:
         payload = job['payload']
         result = analyze(Path(payload['source']), Path(payload['model']), payload['topic'],
-                         payload.get('targetSec', 45), payload.get('requiredKeyword', ''), payload.get('device', 'cpu'))
+                         payload.get('targetSec', 45), payload.get('requiredKeyword', ''), payload.get('device', 'cpu'),
+                         check_cancel=check_cancel)
         jobs.finish(job['id'], job['token'], result)
     except Exception as exc:
         stage = exc.stage if isinstance(exc, AnalysisError) else 'worker'
