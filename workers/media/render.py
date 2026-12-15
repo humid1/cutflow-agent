@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -25,8 +26,12 @@ def timestamp(ms: int) -> str:
 
 
 def render(source: Path, target: Path, edit: dict, quality: str) -> None:
+    if source.resolve() == target.resolve() or (source.exists() and target.exists() and os.path.samefile(source, target)):
+        raise ValueError('Output must differ from source')
+    if quality not in ('preview', 'export'):
+        raise ValueError('Invalid output quality')
     start, end = edit['inMs'], edit['outMs']
-    if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start:
+    if type(start) is not int or type(end) is not int or start < 0 or end <= start:
         raise ValueError('Invalid edit interval')
     if edit.get('layout', 'contain') not in ('contain', 'cover'):
         raise ValueError('Invalid layout')
@@ -37,7 +42,7 @@ def render(source: Path, target: Path, edit: dict, quality: str) -> None:
         raise ValueError('Edit exceeds source duration')
     cues = project_cues(edit.get('cues', []), start, end)
     for index, cue in enumerate(cues):
-        if not isinstance(cue['text'], str) or '\n' in cue['text'] or len(cue['text']) > 100:
+        if not isinstance(cue['text'], str) or any(c in cue['text'] for c in '\r\n') or len(cue['text']) > 100:
             raise ValueError('Invalid subtitle text')
         if index and cues[index - 1]['endMs'] > cue['startMs']:
             raise ValueError('Overlapping subtitles')

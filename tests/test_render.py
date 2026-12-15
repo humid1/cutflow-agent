@@ -53,6 +53,16 @@ class MediaTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.render(Path('missing.mp4'), Path('out.mp4'), {'inMs': 5, 'outMs': 5}, 'preview')
 
+    def test_refuses_source_overwrite_and_invalid_quality(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'source.mp4'
+            source.write_bytes(b'original')
+            with self.assertRaisesRegex(ValueError, 'differ'):
+                module.render(source, source, {'inMs': 0, 'outMs': 1000}, 'preview')
+            self.assertEqual(source.read_bytes(), b'original')
+            with self.assertRaisesRegex(ValueError, 'quality'):
+                module.render(source, Path(tmp) / 'output.mp4', {'inMs': 0, 'outMs': 1000}, 'other')
+
     def test_cue_intersection(self):
         cues = [{'startMs': 900, 'endMs': 1100, 'text': 'A'},
                 {'startMs': 2000, 'endMs': 2100, 'text': 'B'}]
