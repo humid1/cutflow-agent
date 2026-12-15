@@ -48,6 +48,8 @@ python -m venv .venv
 
 本地开发接口 `POST /api/local/projects/{id}/previews` 可检查项目绑定的素材和当前版本后创建样片任务。启动执行器时指定 `--artifacts` 私有目录可处理样片任务，并通过 `CUTFLOW_ARTIFACT_DIR` 为 API 配置同一目录。成功任务可通过 `/api/local/jobs/{id}/media` 读取样片，H5 可提交任务并播放结果。桌面浏览器已使用合成视频和手工转写验证样片加载，真实语音及手机端仍待验证。崩溃时可能留下孤立文件，接口没有用户身份校验，仅用于本地开发。
 
+本地 `POST /api/local/projects/{id}/exports` 要求用户确认并引用同一当前版本的已完成样片，执行器使用高清配置处理导出。同版活动或成功导出会复用任务。该能力尚未接入 H5，也未完成高清真实素材验收。
+
 `apps/api/local_revisions.py` 提供 SQLite 版本存储原型，使用事务拒绝过期目标和并发版本覆盖。启动 API 前可在当前 PowerShell 会话设置 `$env:CUTFLOW_LOCAL_DB = '本地数据库绝对路径'`，启用 `/api/local/projects` 下的创建、保存和读取接口。保存需提供 `Idempotency-Key`。这些接口只供可信本地测试，尚无身份验证、素材归属、到期删除或正式 PostgreSQL 存储，数据库包含明文转写。
 
 `apps/api/local_uploads.py` 提供单机分片存储原型，支持偏移校验、续传和完成时 SHA-256 校验。设置 `CUTFLOW_UPLOAD_DIR` 后可使用 `/api/local/uploads` 下的开发接口，分片使用 `Upload-Offset` 和 `application/octet-stream`。完成请求会执行格式探测，失败时会话保持未完成，可丢弃后重试。该接口使用内部协议，尚未实现 tus。未完成的会话 24 小时后失效，调用 `cleanup_expired()` 可清理，摘要错误时可调用 `discard()` 后重新创建。清理函数尚未由定时服务调用，已完成素材不在其清理范围内。接口没有账号隔离或项目关联，不能用于正式部署。

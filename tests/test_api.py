@@ -237,6 +237,39 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.jobs = api.app.state.artifact_dir = None
 
+    def test_export_requires_confirmed_current_preview_and_deduplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.revisions = api.LocalRevisions(root / 'revisions.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.artifact_dir = root / 'artifacts'
+            api.app.state.artifact_dir.mkdir()
+            try:
+                data = b'sample'
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+                api.app.state.uploads.append(upload, 0, data)
+                api.app.state.uploads.finish(upload)
+                project = api.app.state.revisions.create(self.data['sentences'], [], 45000, '阴天', upload_id=upload)
+                api.app.state.revisions.save(project['id'], project['intentId'], 0, 's1', 's1', [], 'contain')
+                preview = api.app.state.jobs.create('preview', {})
+                claim = api.app.state.jobs.claim(kind='preview')
+                name = f"{preview}-{claim['token']}.mp4"
+                (api.app.state.artifact_dir / name).write_bytes(b'preview')
+                api.app.state.jobs.finish(preview, claim['token'], {'artifact': name, 'projectId': project['id'], 'revision': 1})
+                url = f"/api/local/projects/{project['id']}/exports"
+                body = {'intentId': project['intentId'], 'revision': 1, 'previewJobId': preview, 'confirmed': False}
+                self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'no'}).status_code, 422)
+                body['confirmed'] = True
+                first = self.client.post(url, json=body, headers={'Idempotency-Key': 'one'})
+                second = self.client.post(url, json=body, headers={'Idempotency-Key': 'two'})
+                self.assertEqual(first.status_code, 202)
+                self.assertEqual(first.json(), second.json())
+                api.app.state.revisions.save(project['id'], project['intentId'], 1, 's1', 's1', [], 'cover')
+                self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'three'}).status_code, 409)
+            finally:
+                api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = api.app.state.artifact_dir = None
+
 
 if __name__ == '__main__':
     unittest.main()

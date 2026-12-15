@@ -2,11 +2,13 @@ import importlib.util
 import tempfile
 import subprocess
 import threading
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'workers/media'))
 spec = importlib.util.spec_from_file_location('local_worker', ROOT / 'workers/media/local_worker.py')
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
@@ -119,3 +121,13 @@ class LocalWorkerTest(unittest.TestCase):
         result = self.jobs.get(job)
         self.assertEqual(result['state'], 'SUCCEEDED')
         self.assertTrue((folder / 'artifacts' / result['result']['artifact']).is_file())
+
+    def test_export_uses_export_profile(self):
+        folder = Path(self.tmp.name)
+        job = self.jobs.create('export', {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1})
+        def render(source, output, document, quality):
+            self.assertEqual(quality, 'export')
+            output.write_bytes(b'export')
+        with patch.object(worker, 'render_verified', side_effect=render):
+            worker.run_one(self.jobs, artifact_dir=folder / 'artifacts')
+        self.assertEqual(self.jobs.get(job)['state'], 'SUCCEEDED')

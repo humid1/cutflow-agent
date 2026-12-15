@@ -21,6 +21,8 @@ class LocalJobs:
                 created INTEGER NOT NULL DEFAULT (unixepoch()))''')
             db.execute('''CREATE TABLE IF NOT EXISTS job_requests (
                 request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, job_id TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS job_deduplication (
+                dedupe_key TEXT PRIMARY KEY, job_id TEXT NOT NULL)''')
             if 'available_at' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute('ALTER TABLE jobs ADD COLUMN available_at INTEGER NOT NULL DEFAULT 0')
 
@@ -34,7 +36,7 @@ class LocalJobs:
         finally:
             db.close()
 
-    def create(self, kind: str, payload: dict, request_key: str | None = None) -> str:
+    def create(self, kind: str, payload: dict, request_key: str | None = None, dedupe_key: str | None = None) -> str:
         if kind not in ('analyze', 'preview', 'export'):
             raise ValueError('Unsupported job type')
         if request_key is not None and (not request_key.strip() or len(request_key) > 128):
@@ -50,10 +52,18 @@ class LocalJobs:
                     if old['request_hash'] != digest:
                         raise ValueError('IDEMPOTENCY_CONFLICT')
                     return old['job_id']
+            if dedupe_key is not None:
+                existing = db.execute('SELECT j.id, j.state FROM job_deduplication d JOIN jobs j ON j.id=d.job_id WHERE d.dedupe_key=?', (dedupe_key,)).fetchone()
+                if existing and existing['state'] in ('QUEUED', 'RUNNING', 'SUCCEEDED'):
+                    if request_key is not None:
+                        db.execute('INSERT INTO job_requests VALUES (?, ?, ?)', (request_key, digest, existing['id']))
+                    return existing['id']
             db.execute('INSERT INTO jobs (id, kind, payload, state) VALUES (?, ?, ?, ?)',
                        (job_id, kind, encoded, 'QUEUED'))
             if request_key is not None:
                 db.execute('INSERT INTO job_requests VALUES (?, ?, ?)', (request_key, digest, job_id))
+            if dedupe_key is not None:
+                db.execute('INSERT OR REPLACE INTO job_deduplication VALUES (?, ?)', (dedupe_key, job_id))
         return job_id
 
     def claim(self, lease_seconds: int = 60, kind: str | None = None) -> dict | None:

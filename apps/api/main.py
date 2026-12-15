@@ -98,6 +98,11 @@ class LocalPreviewRequest(BaseModel):
     revision: int = Field(gt=0)
 
 
+class LocalExportRequest(LocalPreviewRequest):
+    previewJobId: str
+    confirmed: bool
+
+
 def job_store() -> LocalJobs:
     if app.state.jobs is None:
         raise HTTPException(status_code=503, detail='Local job storage is not configured')
@@ -298,7 +303,7 @@ def get_local_job_media(job_id: str):
     if app.state.artifact_dir is None:
         raise HTTPException(status_code=503, detail='Local artifact storage is not configured')
     job = job_store().get(job_id)
-    if not job or job['kind'] != 'preview' or job['state'] != 'SUCCEEDED' or not isinstance(job['result'], dict):
+    if not job or job['kind'] not in ('preview', 'export') or job['state'] != 'SUCCEEDED' or not isinstance(job['result'], dict):
         raise HTTPException(status_code=404, detail='Media not found')
     name = job['result'].get('artifact')
     if not isinstance(name, str) or not re.fullmatch(re.escape(job_id) + r'-[0-9a-f]{32}\.mp4', name):
@@ -326,6 +331,33 @@ def create_local_preview(project_id: str, request: LocalPreviewRequest,
             return job_store().create('preview', {'projectId': project_id, 'intentId': request.intentId,
                                       'revision': request.revision, 'source': str(source), 'document': revision},
                                       idempotency_key)
+        return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job)}
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+
+
+@app.post('/api/local/projects/{project_id}/exports', status_code=202)
+def create_local_export(project_id: str, request: LocalExportRequest,
+                        idempotency_key: str = Header(min_length=1, max_length=128)):
+    if not request.confirmed:
+        raise HTTPException(status_code=422, detail={'code': 'CONFIRMATION_REQUIRED'})
+    try:
+        def create_job(upload_id, revision):
+            preview = job_store().get(request.previewJobId)
+            if (not preview or preview['kind'] != 'preview' or preview['state'] != 'SUCCEEDED'
+                    or not isinstance(preview['result'], dict) or preview['result'].get('projectId') != project_id
+                    or preview['result'].get('revision') != request.revision):
+                raise Conflict('PREVIEW_MISMATCH')
+            # Verify the preview is still registered and readable before confirmation.
+            get_local_job_media(request.previewJobId)
+            source = upload_store().completed_path(upload_id)
+            payload = {'projectId': project_id, 'intentId': request.intentId, 'revision': request.revision,
+                       'source': str(source), 'document': revision}
+            return job_store().create('export', payload, idempotency_key, f'export:{project_id}:{request.revision}:portrait-v1')
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job)}
     except Conflict as exc:
         raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc

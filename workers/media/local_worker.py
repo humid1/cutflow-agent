@@ -21,6 +21,8 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
     job = jobs.claim(lease_seconds, kind='analyze')
     if job is None and artifact_dir is not None:
         job = jobs.claim(lease_seconds, kind='preview')
+    if job is None and artifact_dir is not None:
+        job = jobs.claim(lease_seconds, kind='export')
     if job is None:
         return False
     stop = threading.Event()
@@ -41,12 +43,12 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
             raise RuntimeError('Task cancelled or lease lost')
     try:
         payload = job['payload']
-        if job['kind'] == 'preview':
+        if job['kind'] in ('preview', 'export'):
             assert artifact_dir is not None
             artifact_dir.mkdir(parents=True, exist_ok=True)
             output = artifact_dir / f"{job['id']}-{job['token']}.mp4"
             try:
-                render_verified(Path(payload['source']), output, payload['document'], 'preview')
+                render_verified(Path(payload['source']), output, payload['document'], job['kind'] if job['kind'] == 'export' else 'preview')
                 check_cancel()
                 result = {'artifact': output.name, 'projectId': payload['projectId'], 'revision': payload['revision']}
                 if not jobs.finish(job['id'], job['token'], result):
