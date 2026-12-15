@@ -1,0 +1,69 @@
+"""Convert speech recognition segments into source-timed transcript records."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+from typing import Iterable, Protocol
+
+
+class Segment(Protocol):
+    start: float
+    end: float
+    text: str
+
+
+def transcript_from_segments(segments: Iterable[Segment], duration_ms: int) -> dict:
+    """Preserve segment times in the media clock and reject unusable output."""
+    if duration_ms <= 0:
+        raise ValueError('Media duration must be positive')
+    sentences = []
+    previous_end = 0
+    for segment in segments:
+        if not isinstance(segment.text, str):
+            raise ValueError('Transcript text must be a string')
+        text = segment.text.strip()
+        if not text:
+            continue
+        if not math.isfinite(segment.start) or not math.isfinite(segment.end):
+            raise ValueError('Transcript timestamps must be finite')
+        start, end = round(segment.start * 1000), round(segment.end * 1000)
+        if start < previous_end or end <= start or end > duration_ms:
+            raise ValueError('Transcript timestamps must be ordered and within the source')
+        sentences.append({'id': f's{len(sentences) + 1}', 'startMs': start, 'endMs': end, 'text': text})
+        previous_end = end
+    if not sentences:
+        raise ValueError('No speech detected')
+    return {'sentences': sentences}
+
+
+def transcribe(path: Path, duration_ms: int, model_dir: Path, device: str = 'cpu') -> dict:
+    """Transcribe audio already normalized to the source clock using local weights."""
+    if not model_dir.is_dir():
+        raise ValueError('A local faster-whisper model directory is required')
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel(str(model_dir.resolve()), device=device,
+                         compute_type='int8' if device == 'cpu' else 'float16', local_files_only=True)
+    segments, info = model.transcribe(str(path.resolve()), language='zh', vad_filter=True)
+    result = transcript_from_segments(segments, duration_ms)
+    result['language'] = info.language
+    result['model'] = model_dir.name
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('model', type=Path, help='Local model directory')
+    parser.add_argument('duration_ms', type=int)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--device', choices=['cpu', 'cuda'], default='cpu')
+    args = parser.parse_args()
+    result = transcribe(args.source, args.duration_ms, args.model, args.device)
+    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+if __name__ == '__main__':
+    main()
