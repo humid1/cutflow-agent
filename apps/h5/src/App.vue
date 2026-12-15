@@ -29,7 +29,7 @@ watch([topic, keyword, duration, transcript], () => {
   submittedSentences.value = []
   firstId.value = ''
   validation.value = ''
-})
+}, { flush: 'sync' })
 watch([firstId, lastId, layout, captionEdits], () => {
   editVersion++
   validation.value = ''
@@ -39,6 +39,13 @@ function choose(candidate: Candidate) {
   firstId.value = candidate.firstSentenceId
   lastId.value = candidate.lastSentenceId
   captionEdits.value = Object.fromEntries(submittedSentences.value.map(s => [s.id, s.text]))
+}
+function chooseManually() {
+  const sentences = submittedSentences.value
+  if (!sentences.length) return
+  firstId.value = sentences[0]!.id
+  lastId.value = sentences[sentences.length - 1]!.id
+  captionEdits.value = Object.fromEntries(sentences.map(s => [s.id, s.text]))
 }
 async function validateEdit() {
   if (!firstId.value || validating.value) return
@@ -97,11 +104,13 @@ function clock(ms: number) {
 async function submit() {
   error.value = ''
   candidates.value = null
+  firstId.value = ''
+  submittedSentences.value = []
+  const requestVersion = inputVersion
   try {
     const sentences = parseTranscript(transcript.value)
     if (!topic.value.trim() || !sentences.length) throw new Error('请填写主题并至少输入一句转写。')
     busy.value = true
-    const requestVersion = inputVersion
     const response = await fetch('/api/local/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, sentences }) })
     if (!response.ok) throw new Error(response.status === 422 ? '请检查时间顺序、句子范围和目标时长。' : '服务暂时不可用，请稍后重试。')
     const result = await response.json()
@@ -109,7 +118,7 @@ async function submit() {
     submittedSentences.value = sentences
     candidates.value = result.candidates
   } catch (e) {
-    error.value = e instanceof TypeError ? '无法连接本地服务，请确认 API 已启动。' : (e as Error).message
+    if (requestVersion === inputVersion) error.value = e instanceof TypeError ? '无法连接本地服务，请确认 API 已启动。' : (e as Error).message
   } finally { busy.value = false }
 }
 </script>
@@ -126,9 +135,11 @@ async function submit() {
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
-      <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p>检查主题或必含词是否出现在同一句原文中，也可以调整输入后重试。</p></div>
+      <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p>检查主题或必含词是否出现在同一句原文中，也可以手选句子。必含词仍会按原文校验。</p></div>
       <div v-else class="candidate-list"><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :disabled="!mediaUrl" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!mediaUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
-    </section></div><footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
+      <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
+    </section></div>
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div><label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
+    <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
   </main>
 </template>

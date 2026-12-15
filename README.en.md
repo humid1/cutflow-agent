@@ -8,7 +8,7 @@ CutFlow is an early-stage prototype for finding and reviewing short clips from C
 
 - Select candidate clips from a supplied timestamped transcript using a topic and an optional required phrase.
 - Review candidate text and surrounding sentences in the H5 interface, and seek within a video selected locally in the browser.
-- Adjust sentence boundaries, caption text and layout in the H5 interface, then validate the proposed edit through the local API.
+- Select a candidate or choose sentences manually, adjust boundaries, caption text and layout, then validate the proposed edit through the local API.
 - Probe media, extract speech audio, and render a single clip using FFmpeg. A faster-whisper adapter is available for locally supplied model weights.
 
 Video upload, authentication, persistent projects and revisions, automatic transcription integration, and browser preview and export are still under development. The API has no authentication and must only be used locally with test data. Speech recognition with real model weights and complete audio/video synchronization have not yet been validated.
