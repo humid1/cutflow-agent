@@ -1,15 +1,18 @@
 """Local planning API prototype. Do not expose it to untrusted networks."""
 from pathlib import Path
+import os
 import sys
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
-from planner import Sentence, select
+from planner import Sentence, select, validate_sentences
 from edit import EditError, build_edit
+from apps.api.local_revisions import LocalRevisions, Conflict
 
 app = FastAPI(title='CutFlow local planning prototype')
+app.state.revisions = LocalRevisions(Path(os.environ['CUTFLOW_LOCAL_DB'])) if os.getenv('CUTFLOW_LOCAL_DB') else None
 
 
 class TranscriptSentence(BaseModel):
@@ -49,6 +52,28 @@ class EditRequest(BaseModel):
     captionOverrides: list[CaptionOverride] = Field(default_factory=list, max_length=5000)
 
 
+class LocalProjectRequest(BaseModel):
+    durationMs: int = Field(gt=0)
+    requiredKeyword: str = Field(default='', max_length=200)
+    sentences: list[TranscriptSentence] = Field(min_length=1, max_length=2000)
+    cues: list[Caption] = Field(max_length=5000)
+
+
+class LocalRevisionRequest(BaseModel):
+    intentId: str
+    baseRevision: int = Field(ge=0)
+    firstSentenceId: str
+    lastSentenceId: str
+    layout: str = 'contain'
+    captionOverrides: list[CaptionOverride] = Field(default_factory=list, max_length=5000)
+
+
+def revision_store() -> LocalRevisions:
+    if app.state.revisions is None:
+        raise HTTPException(status_code=503, detail='Local revision storage is not configured')
+    return app.state.revisions
+
+
 @app.get('/health')
 def health():
     return {'status': 'ok'}
@@ -74,3 +99,40 @@ def validate_edit(request: EditRequest):
         raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={'code': 'INVALID_TRANSCRIPT', 'message': str(exc)}) from exc
+
+
+@app.post('/api/local/projects', status_code=201)
+def create_local_project(request: LocalProjectRequest):
+    try:
+        sentences = [Sentence(s.id, s.startMs, s.endMs, s.text) for s in request.sentences]
+        validate_sentences(sentences)
+        if any(s.end_ms > request.durationMs for s in sentences):
+            raise ValueError('Transcript exceeds duration')
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return revision_store().create([s.model_dump() for s in request.sentences],
+                                   [cue.model_dump() for cue in request.cues], request.durationMs, request.requiredKeyword)
+
+
+@app.post('/api/local/projects/{project_id}/revisions')
+def save_local_revision(project_id: str, request: LocalRevisionRequest,
+                        idempotency_key: str = Header(min_length=1, max_length=128)):
+    try:
+        return revision_store().save(project_id, request.intentId, request.baseRevision,
+                                     request.firstSentenceId, request.lastSentenceId,
+                                     [cue.model_dump() for cue in request.captionOverrides], request.layout,
+                                     request_key=idempotency_key)
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+    except EditError as exc:
+        raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get('/api/local/projects/{project_id}/revisions/{revision}')
+def get_local_revision(project_id: str, revision: int):
+    result = revision_store().get(project_id, revision)
+    if result is None:
+        raise HTTPException(status_code=404, detail='Revision not found')
+    return result

@@ -1,5 +1,6 @@
 import importlib.util
 import unittest
+import tempfile
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -51,6 +52,27 @@ class ApiTest(unittest.TestCase):
         response = self.client.post('/api/local/edit/validate', json=request)
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json()['detail']['code'], 'INVALID_CUE')
+
+    def test_local_revision_save_retry_and_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'local.sqlite')
+            try:
+                project = self.client.post('/api/local/projects', json={
+                    'durationMs': 45000, 'requiredKeyword': '阴天', 'sentences': self.data['sentences'],
+                    'cues': [{'id': 'c1', 'startMs': 0, 'endMs': 1000, 'text': '阴天'}]}).json()
+                url = f"/api/local/projects/{project['id']}/revisions"
+                body = {'intentId': project['intentId'], 'baseRevision': 0,
+                        'firstSentenceId': 's1', 'lastSentenceId': 's1'}
+                first = self.client.post(url, json=body, headers={'Idempotency-Key': 'request-1'})
+                retry = self.client.post(url, json=body, headers={'Idempotency-Key': 'request-1'})
+                self.assertEqual(first.status_code, 200)
+                self.assertEqual(retry.json(), first.json())
+                self.assertEqual(self.client.get(url + '/1').json(), first.json())
+                body['layout'] = 'cover'
+                self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'request-1'}).status_code, 409)
+                self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'request-2'}).json()['detail']['code'], 'REVISION_CONFLICT')
+            finally:
+                api.app.state.revisions = None
 
 
 if __name__ == '__main__':
