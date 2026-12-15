@@ -43,6 +43,8 @@ npm run build
 
 The optional transcription adapter requires the dependencies in `workers/media/requirements-asr.txt` and a separately obtained local model directory. Its input audio must already be aligned to the source timeline. Refer to the Chinese README for the current media prototype details.
 
+`workers/media/analyze.py` connects media probing, audio extraction, local transcription and candidate selection in a synchronous command. Its integration test uses synthetic media and a stub transcript. Real model inference and background task integration remain unverified.
+
 ## Project layout
 
 | Path | Purpose |

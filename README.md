@@ -26,6 +26,8 @@ python -m unittest discover -s tests -v
 
 `workers/media/extract_audio.py` 提供转写前的音频提取函数，以容器起始时间为共同零点，输出 16 kHz 单声道 PCM，并为延迟开始的音轨补静音。合成的延迟音频测试已通过，真实素材、复杂时间戳以及成片渲染的音画同步仍需进一步验证。
 
+`workers/media/analyze.py` 将探测、音频提取、本地转写和规则选段串联。安装转写依赖并准备本地模型后，可运行 `.venv/Scripts/python workers/media/analyze.py input.mp4 model-dir 窗边布光 result.json --keyword 阴天`。该命令同步执行并在临时目录处理音频，输出包含完整转写，应妥善保管。集成测试使用真实合成媒体与模拟转写，模型推理尚未实测，也尚未接入任务服务。
+
 `packages/planner/planner.py` 提供独立的规则选段原型，接收带时间码的句子、主题和可选必含词，返回原文证据和最多三个候选。当前主题和关键词要求在单句原文中完整匹配，尚无中文分词、语义相似度、模型重排或自动转写。实际素材可能因为错字、同义表达或跨句表达而没有候选，仍需接入完整逐句手选流程。
 
 ## 本地规划接口
