@@ -87,6 +87,13 @@ class LocalRestoreRequest(BaseModel):
     targetRevision: int = Field(gt=0)
 
 
+class LocalIntentRequest(BaseModel):
+    baseIntentId: str = Field(min_length=1, max_length=128)
+    topic: str = Field(min_length=1, max_length=200)
+    targetSec: int
+    requiredKeyword: str = Field(default='', max_length=200)
+
+
 class LocalUploadRequest(BaseModel):
     size: int = Field(gt=0, le=1024 ** 3)
     sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
@@ -194,6 +201,19 @@ def create_local_project(request: LocalProjectRequest, idempotency_key: str = He
 @app.get('/api/local/projects')
 def list_local_projects(limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0)):
     return revision_store().list_projects(limit, offset)
+
+
+@app.post('/api/local/projects/{project_id}/intent')
+def change_local_intent(project_id: str, request: LocalIntentRequest,
+                        idempotency_key: str = Header(min_length=1, max_length=128)):
+    try:
+        intent = revision_store().change_intent(project_id, request.baseIntentId, request.requiredKeyword,
+                                                request.topic, request.targetSec, idempotency_key)
+        return {'intentId': intent}
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post('/api/local/projects/{project_id}/revisions')

@@ -41,6 +41,11 @@ class LocalRevisions:
                     request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, project_id TEXT NOT NULL,
                     intent_id TEXT NOT NULL, FOREIGN KEY (project_id) REFERENCES projects(id)
                 );
+                CREATE TABLE IF NOT EXISTS intent_requests (
+                    project_id TEXT NOT NULL, request_key TEXT NOT NULL, request_hash TEXT NOT NULL,
+                    intent_id TEXT NOT NULL, PRIMARY KEY (project_id, request_key),
+                    FOREIGN KEY (project_id) REFERENCES projects(id)
+                );
             ''')
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(projects)')}
@@ -95,13 +100,35 @@ class LocalRevisions:
                 db.execute('INSERT INTO project_requests VALUES (?, ?, ?, ?)', (request_key, digest, project_id, intent_id))
         return {'id': project_id, 'intentId': intent_id, 'revision': 0}
 
-    def change_intent(self, project_id: str, base_intent: str, keyword: str) -> str:
+    def change_intent(self, project_id: str, base_intent: str, keyword: str,
+                      topic: str | None = None, target_sec: int | None = None,
+                      request_key: str | None = None) -> str:
+        if request_key is not None and (not request_key.strip() or len(request_key) > 128):
+            raise ValueError('Invalid request key')
+        if topic is not None and (not topic.strip() or len(topic) > 200):
+            raise ValueError('Invalid topic')
+        if target_sec is not None and target_sec not in (30, 45, 60):
+            raise ValueError('Invalid target duration')
+        payload = {'baseIntentId': base_intent, 'keyword': keyword, 'topic': topic, 'targetSec': target_sec}
+        digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                           separators=(',', ':')).encode('utf-8')).hexdigest()
         intent = uuid.uuid4().hex
         with self.connect() as db:
-            changed = db.execute('UPDATE projects SET intent_id=?, keyword=?, updated_at=unixepoch() WHERE id=? AND intent_id=?',
-                                 (intent, keyword, project_id, base_intent)).rowcount
+            db.execute('BEGIN IMMEDIATE')
+            if request_key is not None:
+                previous = db.execute('SELECT request_hash, intent_id FROM intent_requests WHERE project_id=? AND request_key=?',
+                                      (project_id, request_key)).fetchone()
+                if previous:
+                    if previous['request_hash'] != digest:
+                        raise Conflict('IDEMPOTENCY_CONFLICT')
+                    return previous['intent_id']
+            changed = db.execute('UPDATE projects SET intent_id=?, keyword=?, topic=COALESCE(?,topic), '
+                                 'target_sec=COALESCE(?,target_sec), updated_at=unixepoch() WHERE id=? AND intent_id=?',
+                                 (intent, keyword, topic, target_sec, project_id, base_intent)).rowcount
             if changed != 1:
                 raise Conflict('INTENT_CONFLICT')
+            if request_key is not None:
+                db.execute('INSERT INTO intent_requests VALUES (?, ?, ?, ?)', (project_id, request_key, digest, intent))
         return intent
 
     def save(self, project_id: str, intent: str, base_revision: int, first: str, last: str,
@@ -208,14 +235,15 @@ class LocalRevisions:
             row = db.execute('SELECT * FROM projects WHERE id=?', (project_id,)).fetchone()
             if row is None:
                 return None
-            latest = db.execute('SELECT document FROM revisions WHERE project_id=? AND revision=?',
-                                (project_id, row['revision'])).fetchone()
+            latest = db.execute('SELECT document FROM revisions WHERE project_id=? AND revision=? AND intent_id=?',
+                                (project_id, row['revision'], row['intent_id'])).fetchone()
             return {'id': row['id'], 'intentId': row['intent_id'], 'revision': row['revision'],
                     'durationMs': row['duration_ms'], 'requiredKeyword': row['keyword'],
                     'topic': row['topic'], 'targetSec': row['target_sec'],
                     'uploadId': row['upload_id'],
                     'sentences': json.loads(row['transcript']), 'cues': json.loads(row['cues']),
-                    'latestRevision': json.loads(latest['document']) if latest else None}
+                    'latestRevision': json.loads(latest['document']) if latest else None,
+                    'hasCurrentRevision': latest is not None}
 
     def with_current_revision(self, project_id: str, intent: str, revision: int, callback):
         """Hold a write lock while a caller creates a task for the current immutable revision."""

@@ -408,6 +408,33 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.revisions = None
 
+    def test_intent_change_fences_old_save_preview_and_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'revisions.sqlite')
+            try:
+                p = api.app.state.revisions.create(self.data['sentences'], self.data['sentences'], 45000, '阴天')
+                api.app.state.revisions.save(p['id'], p['intentId'], 0, 's1', 's1', [], 'contain')
+                base = f"/api/local/projects/{p['id']}"
+                body = {'baseIntentId': p['intentId'], 'topic': '新主题', 'targetSec': 30, 'requiredKeyword': '晴天'}
+                headers = {'Idempotency-Key': 'change-intent'}
+                changed = self.client.post(base + '/intent', json=body, headers=headers)
+                self.assertEqual(changed.status_code, 200)
+                self.assertEqual(self.client.post(base + '/intent', json=body, headers=headers).json(), changed.json())
+                project = self.client.get(base).json()
+                self.assertFalse(project['hasCurrentRevision'])
+                self.assertIsNone(project['latestRevision'])
+                old_version = {'intentId': p['intentId'], 'revision': 1}
+                self.assertEqual(self.client.post(base + '/previews', json=old_version, headers={'Idempotency-Key': 'preview'}).status_code, 409)
+                export = {**old_version, 'previewJobId': 'old', 'confirmed': True}
+                self.assertEqual(self.client.post(base + '/exports', json=export, headers={'Idempotency-Key': 'export'}).status_code, 409)
+                save = {'intentId': p['intentId'], 'baseRevision': 1, 'firstSentenceId': 's1',
+                        'lastSentenceId': 's1', 'layout': 'contain', 'captionOverrides': []}
+                self.assertEqual(self.client.post(base + '/revisions', json=save, headers={'Idempotency-Key': 'save'}).status_code, 409)
+                save['intentId'] = changed.json()['intentId']
+                self.assertEqual(self.client.post(base + '/revisions', json=save, headers={'Idempotency-Key': 'new-save'}).status_code, 422)
+            finally:
+                api.app.state.revisions = None
+
 
 if __name__ == '__main__':
     unittest.main()

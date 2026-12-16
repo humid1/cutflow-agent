@@ -38,6 +38,38 @@ class LocalRevisionsTest(unittest.TestCase):
             self.store.save(self.project['id'], new_intent, 0, 's1', 's1', [], 'contain')
         self.assertIsNone(self.store.get(self.project['id'], 1))
 
+    def test_intent_change_is_idempotent_and_old_revision_is_not_current(self):
+        p = self.project
+        self.store.save(p['id'], p['intentId'], 0, 's1', 's1', [], 'contain')
+        intent = self.store.change_intent(p['id'], p['intentId'], '晴天', '新主题', 30, 'intent-key')
+        self.assertEqual(self.store.change_intent(p['id'], p['intentId'], '晴天', '新主题', 30, 'intent-key'), intent)
+        with self.assertRaisesRegex(module.Conflict, 'IDEMPOTENCY_CONFLICT'):
+            self.store.change_intent(p['id'], p['intentId'], '', '新主题', 30, 'intent-key')
+        restored = self.store.get_project(p['id'])
+        self.assertEqual((restored['intentId'], restored['topic'], restored['targetSec'], restored['requiredKeyword']),
+                         (intent, '新主题', 30, '晴天'))
+        self.assertFalse(restored['hasCurrentRevision'])
+        self.assertIsNone(restored['latestRevision'])
+        with self.assertRaisesRegex(module.Conflict, 'INTENT_CONFLICT'):
+            self.store.save(p['id'], p['intentId'], 1, 's1', 's1', [], 'contain')
+        with self.assertRaisesRegex(ValueError, '必含词'):
+            self.store.save(p['id'], intent, 1, 's1', 's1', [], 'contain')
+        corrected = self.store.change_intent(p['id'], intent, '阴天', '新主题', 30, 'correct-intent')
+        new_revision = self.store.save(p['id'], corrected, 1, 's1', 's1', [], 'contain')
+        self.assertEqual(new_revision['revision'], 2)
+        self.assertTrue(self.store.get_project(p['id'])['hasCurrentRevision'])
+
+    def test_concurrent_intent_changes_only_one_succeeds(self):
+        p = self.project
+        def change(topic):
+            try:
+                return self.store.change_intent(p['id'], p['intentId'], '', topic, 45, topic)
+            except module.Conflict as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(change, ['主题甲', '主题乙']))
+        self.assertEqual(results.count('INTENT_CONFLICT'), 1)
+
     def test_restore_creates_new_version_with_same_edit_and_idempotency(self):
         p = self.project
         first = self.store.save(p['id'], p['intentId'], 0, 's1', 's1', [{'cueId': 'c1', 'text': '侧光'}], 'contain')
