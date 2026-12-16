@@ -37,7 +37,7 @@ def render_spec(revision: dict) -> dict:
 
 
 def render_verified(source: Path, output: Path, revision: dict, quality: str, on_stage=None,
-                    attempt_id: str | None = None) -> None:
+                    attempt_id: str | None = None, check_cancel=None) -> None:
     if source.resolve() == output.resolve() or (source.exists() and output.exists() and os.path.samefile(source, output)):
         raise ValueError('Output must differ from source')
     spec = render_spec(revision)
@@ -49,10 +49,17 @@ def render_verified(source: Path, output: Path, revision: dict, quality: str, on
         candidate = Path(temp) / 'candidate.mp4'
         if on_stage is not None:
             on_stage('render')
-        render(source, candidate, spec, quality)
+        if check_cancel:
+            render(source, candidate, spec, quality, check_cancel=check_cancel)
+        else:
+            render(source, candidate, spec, quality)
         if on_stage is not None:
             on_stage('verify')
-        check_output(candidate, spec['outMs'] - spec['inMs'], quality)
+        if check_cancel:
+            check_output(candidate, spec['outMs'] - spec['inMs'], quality, check_cancel=check_cancel)
+            check_cancel()
+        else:
+            check_output(candidate, spec['outMs'] - spec['inMs'], quality)
         os.replace(candidate, output)
 
 

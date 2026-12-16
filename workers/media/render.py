@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from cancellable_process import run_cancellable
+
 
 def project_cues(cues: list[dict], start: int, end: int) -> list[dict]:
     result = []
@@ -55,7 +57,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return header + '\n'.join(events) + '\n'
 
 
-def render(source: Path, target: Path, edit: dict, quality: str) -> None:
+def render(source: Path, target: Path, edit: dict, quality: str, check_cancel=None) -> None:
     if source.resolve() == target.resolve() or (source.exists() and target.exists() and os.path.samefile(source, target)):
         raise ValueError('Output must differ from source')
     if quality not in ('preview', 'export'):
@@ -65,8 +67,9 @@ def render(source: Path, target: Path, edit: dict, quality: str) -> None:
         raise ValueError('Invalid edit interval')
     if edit.get('layout', 'contain') not in ('contain', 'cover'):
         raise ValueError('Invalid layout')
-    probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                            '-of', 'json', str(source)], capture_output=True, text=True, check=True)
+    probe_args = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'json', str(source)]
+    probe = (run_cancellable(probe_args, check_cancel=check_cancel, capture_output=True, text=True, timeout=30)
+             if check_cancel else subprocess.run(probe_args, capture_output=True, text=True, check=True, timeout=30))
     duration = float(json.loads(probe.stdout)['format']['duration'])
     if end > round(duration * 1000):
         raise ValueError('Edit exceeds source duration')
@@ -93,10 +96,14 @@ def render(source: Path, target: Path, edit: dict, quality: str) -> None:
         audio = (f'[0:a]atrim=start={start/1000}:end={end/1000},'
                  f'asetpts=PTS-{start/1000}/TB,aresample=48000:async=1:first_pts=0,'
                  f'apad,atrim=duration={(end-start)/1000}[a]')
-        subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source.resolve()),
+        command = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source.resolve()),
                         '-filter_complex', video + ';' + audio, '-map', '[v]', '-map', '[a]',
                         '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
-                        '-c:a', 'aac', '-movflags', '+faststart', str(target.resolve())], cwd=temp, check=True)
+                        '-c:a', 'aac', '-movflags', '+faststart', str(target.resolve())]
+        if check_cancel:
+            run_cancellable(command, check_cancel=check_cancel, cwd=temp)
+        else:
+            subprocess.run(command, cwd=temp, check=True)
 
 
 def main() -> None:

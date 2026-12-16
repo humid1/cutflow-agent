@@ -147,7 +147,7 @@ class LocalWorkerTest(unittest.TestCase):
         artifacts = Path(self.tmp.name) / 'artifacts'
         payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1}
         job = self.jobs.create('preview', payload)
-        def render(source, output, document, quality, on_stage=None, attempt_id=None):
+        def render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
             self.assertEqual(output.stem, attempt_id)
             on_stage('render')
             output.write_bytes(b'preview')
@@ -158,7 +158,7 @@ class LocalWorkerTest(unittest.TestCase):
         self.assertEqual(result['state'], 'SUCCEEDED')
         self.assertEqual((artifacts / result['result']['artifact']).read_bytes(), b'preview')
         other = self.jobs.create('preview', payload)
-        def cancel_render(source, output, document, quality, on_stage=None, attempt_id=None):
+        def cancel_render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
             on_stage('render')
             output.write_bytes(b'late')
             self.jobs.cancel(other)
@@ -167,6 +167,38 @@ class LocalWorkerTest(unittest.TestCase):
             self.assertTrue(worker.run_one(self.jobs, artifact_dir=artifacts))
         self.assertEqual(self.jobs.get(other)['state'], 'CANCELLED')
         self.assertEqual(len(list(artifacts.glob('*.mp4'))), 1)
+
+    def test_cancel_running_preview_stops_child_and_does_not_publish(self):
+        import time
+        from cancellable_process import run_cancellable
+        folder = Path(self.tmp.name)
+        ready = folder / 'ready'
+        artifacts = folder / 'artifacts'
+        payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1}
+        job = self.jobs.create('preview', payload)
+        def render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
+            on_stage('render')
+            run_cancellable([sys.executable, '-c',
+                             'import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)',
+                             str(ready)], check_cancel=check_cancel)
+            output.write_bytes(b'late')
+        with patch.object(worker, 'render_verified', side_effect=render):
+            thread = threading.Thread(target=worker.run_one,
+                                      args=(self.jobs,), kwargs={'lease_seconds': 3, 'heartbeat_seconds': 0.05,
+                                                                 'artifact_dir': artifacts})
+            thread.start()
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            try:
+                self.assertTrue(ready.exists())
+                self.assertTrue(self.jobs.cancel(job))
+            finally:
+                self.jobs.cancel(job)
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.jobs.get(job)['state'], 'CANCELLED')
+        self.assertEqual(list(artifacts.glob('*.mp4')), [])
 
     def test_preview_worker_renders_real_media(self):
         folder = Path(self.tmp.name)
@@ -183,7 +215,7 @@ class LocalWorkerTest(unittest.TestCase):
     def test_export_uses_export_profile(self):
         folder = Path(self.tmp.name)
         job = self.jobs.create('export', {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1})
-        def render(source, output, document, quality, on_stage=None, attempt_id=None):
+        def render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
             on_stage('render')
             self.assertEqual(quality, 'export')
             output.write_bytes(b'export')

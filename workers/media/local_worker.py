@@ -17,7 +17,7 @@ from revision_render import render_verified
 from artifact_cleanup import cleanup_artifacts
 
 
-def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 15,
+def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 2,
             artifact_dir: Path | None = None) -> bool:
     if heartbeat_seconds <= 0 or heartbeat_seconds >= lease_seconds:
         raise ValueError('Heartbeat must be positive and shorter than the lease')
@@ -57,7 +57,7 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
             output = artifact_dir / f"{job['id']}-{job['token']}.mp4"
             try:
                 render_verified(Path(payload['source']), output, payload['document'], job['kind'] if job['kind'] == 'export' else 'preview',
-                                on_stage=set_stage, attempt_id=f"{job['id']}-{job['token']}")
+                                on_stage=set_stage, attempt_id=f"{job['id']}-{job['token']}", check_cancel=check_cancel)
                 check_cancel()
                 result = {'artifact': output.name, 'projectId': payload['projectId'], 'revision': payload['revision']}
                 if not jobs.finish(job['id'], job['token'], result):
