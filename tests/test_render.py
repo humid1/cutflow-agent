@@ -85,6 +85,35 @@ class MediaTest(unittest.TestCase):
             self.assertGreater(bright_pixels(1), 100)
             self.assertLess(bright_pixels(1.8), 50)
 
+    def test_special_subtitle_text_does_not_change_alignment_or_hide_markup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / 'black.mp4', Path(tmp) / 'special.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=30:d=3',
+                            '-f', 'lavfi', '-i', 'sine=duration=3', '-c:v', 'libx264', '-c:a', 'aac', str(source)], check=True)
+            cues = [{'startMs': 0, 'endMs': 1000, 'text': 'X'},
+                    {'startMs': 1000, 'endMs': 2000, 'text': '<i>X</i>'},
+                    {'startMs': 2000, 'endMs': 3000, 'text': r'{\an8}A\NB'}]
+            module.render(source, output, {'inMs': 0, 'outMs': 3000, 'cues': cues}, 'preview')
+            def bounds(second):
+                frame = subprocess.run(['ffmpeg', '-v', 'error', '-ss', str(second), '-i', str(output),
+                                        '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                                       check=True, capture_output=True).stdout
+                points = [(i % 540, i // 540) for i, pixel in enumerate(frame) if pixel > 100]
+                self.assertTrue(points)
+                return min(x for x, _ in points), max(x for x, _ in points), min(y for _, y in points), max(y for _, y in points)
+            plain, html, special = bounds(0.5), bounds(1.5), bounds(2.5)
+            self.assertGreater(html[1] - html[0], (plain[1] - plain[0]) * 2)
+            self.assertGreater(special[2], 400, 'ASS alignment text must not move the subtitle to the top')
+            self.assertLess(special[3] - special[2], 100, 'A literal backslash-N must not create a new line')
+
+    def test_ass_text_escapes_controls_and_preserves_punctuation(self):
+        self.assertEqual(module.ass_text(r'{\an8}<i>A</i>\N'), '\\{\\\u2060an8\\}<i>A</i>\\\u2060N')
+        self.assertEqual(module.ass_timestamp(12345), '0:02:03.45')
+        document = module.ass_document([{'startMs': 1, 'endMs': 11, 'text': 'A'},
+                                        {'startMs': 11, 'endMs': 21, 'text': 'B'}])
+        self.assertIn('0:00:00.00,0:00:00.01', document)
+        self.assertIn('0:00:00.01,0:00:00.02', document)
+
     def test_render_both_sizes(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

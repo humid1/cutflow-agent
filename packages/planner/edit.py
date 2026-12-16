@@ -47,7 +47,7 @@ def build_edit(sentences: list[Sentence], cues: list[dict], duration_ms: int,
         try:
             cue_id, text = override['cueId'], override['text']
             valid = (cue_id in cue_map and cue_id not in replacement and isinstance(text, str)
-                     and bool(text.strip()) and len(text) <= 100 and not any(c in text for c in '\r\n'))
+                     and bool(text.strip()) and len(text) <= 100 and not any(c in text for c in '\x00\r\n'))
         except (KeyError, TypeError):
             valid = False
         if not valid:
@@ -60,8 +60,10 @@ def build_edit(sentences: list[Sentence], cues: list[dict], duration_ms: int,
                   'endMs': min(end, cue['endMs']) - start,
                   'text': replacement.get(cue['id'], cue['text'])}
                  for cue in cues if cue['endMs'] > start and cue['startMs'] < end]
-    if any(len(cue['text']) > 100 or '\r' in cue['text'] or '\n' in cue['text'] for cue in projected):
-        raise EditError('INVALID_CAPTION', '所选字幕不能换行或超过 100 个字符，请修改字幕或按实际语音时间拆分转写。')
+    if any(len(cue['text']) > 100 or any(c in cue['text'] for c in '\x00\r\n') for cue in projected):
+        raise EditError('INVALID_CAPTION', '所选字幕不能包含空字符或换行，也不能超过 100 个字符，请修改字幕或按实际语音时间拆分转写。')
+    if any(cue['endMs'] - cue['startMs'] < 10 for cue in projected):
+        raise EditError('INVALID_CAPTION', '所选字幕裁切后不足 10 毫秒，请调整片段边界或字幕时间。')
     return {'source': {'firstSentenceId': first_id, 'lastSentenceId': last_id, 'inMs': start, 'outMs': end},
             'captionOverrides': [{'cueId': key, 'text': value} for key, value in replacement.items()],
             'layout': layout, 'captions': projected}

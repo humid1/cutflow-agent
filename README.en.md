@@ -75,7 +75,7 @@ It uploads, analyzes, selects, previews and exports using temporary storage, whi
 
 ## Current limitations
 
-The API has no sign-in, account isolation or access control. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication but does not immediately stop a running FFmpeg or model call. Candidate selection uses literal transcript rules rather than semantic understanding; long captions need manual review.
+The API has no sign-in, account isolation or access control. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication but does not immediately stop a running FFmpeg or model call. Candidate selection uses literal transcript rules rather than semantic understanding; long captions need manual review. Internal subtitle timing uses 10 ms precision; captions shorter than 10 ms after clipping are rejected.
 
 | Path | Purpose |
 | --- | --- |

@@ -25,8 +25,8 @@ def render_spec(revision: dict) -> dict:
         previous = 0
         for caption in captions:
             left, right, text = caption['startMs'], caption['endMs'], caption['text']
-            if (type(left) is not int or type(right) is not int or not previous <= left < right <= end - start
-                    or not isinstance(text, str) or len(text) > 100 or '\r' in text or '\n' in text):
+            if (type(left) is not int or type(right) is not int or not previous <= left < right <= end - start or right - left < 10
+                    or not isinstance(text, str) or len(text) > 100 or any(c in text for c in '\x00\r\n')):
                 raise ValueError('Invalid projected caption')
             cues.append({'startMs': start + left, 'endMs': start + right, 'text': text})
             previous = right

@@ -18,11 +18,41 @@ def project_cues(cues: list[dict], start: int, end: int) -> list[dict]:
     return result
 
 
-def timestamp(ms: int) -> str:
-    h, ms = divmod(ms, 3600000)
-    m, ms = divmod(ms, 60000)
-    s, ms = divmod(ms, 1000)
-    return f'{h:02}:{m:02}:{s:02},{ms:03}'
+def ass_timestamp(centiseconds: int) -> str:
+    h, remainder = divmod(centiseconds, 360000)
+    m, remainder = divmod(remainder, 6000)
+    s, cs = divmod(remainder, 100)
+    return f'{h}:{m:02}:{s:02}.{cs:02}'
+
+
+def ass_text(text: str) -> str:
+    """Escape literal text for libass, including braces and ASS backslash sequences."""
+    return text.replace('\\', '\\\u2060').replace('{', r'\{').replace('}', r'\}')
+
+
+def ass_document(cues: list[dict]) -> str:
+    # Match FFmpeg's default SRT-derived style and the previous force_style values.
+    header = '''[Script Info]
+ScriptType: v4.00+
+PlayResX: 384
+PlayResY: 288
+ScaledBorderAndShadow: yes
+YCbCr Matrix: None
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,18,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,35,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+'''
+    events = []
+    for cue in cues:
+        # ASS stores centiseconds; both ends round down so adjacent cues do not overlap.
+        start = cue['startMs'] // 10
+        end = cue['endMs'] // 10
+        events.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Default,,0,0,0,,{ass_text(cue['text'])}")
+    return header + '\n'.join(events) + '\n'
 
 
 def render(source: Path, target: Path, edit: dict, quality: str) -> None:
@@ -42,8 +72,10 @@ def render(source: Path, target: Path, edit: dict, quality: str) -> None:
         raise ValueError('Edit exceeds source duration')
     cues = project_cues(edit.get('cues', []), start, end)
     for index, cue in enumerate(cues):
-        if not isinstance(cue['text'], str) or any(c in cue['text'] for c in '\r\n') or len(cue['text']) > 100:
+        if not isinstance(cue['text'], str) or any(c in cue['text'] for c in '\x00\r\n') or len(cue['text']) > 100:
             raise ValueError('Invalid subtitle text')
+        if cue['endMs'] - cue['startMs'] < 10:
+            raise ValueError('Subtitle duration must be at least 10 ms')
         if index and cues[index - 1]['endMs'] > cue['startMs']:
             raise ValueError('Overlapping subtitles')
     width, height = (540, 960) if quality == 'preview' else (1080, 1920)
@@ -51,13 +83,12 @@ def render(source: Path, target: Path, edit: dict, quality: str) -> None:
     fit = f'scale={width}:{height}:force_original_aspect_ratio={mode}'
     fit += f',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2' if mode == 'decrease' else f',crop={width}:{height}'
     with tempfile.TemporaryDirectory() as temp:
-        subtitle = Path(temp) / 'captions.srt'
-        subtitle.write_text('\n\n'.join(f"{i}\n{timestamp(c['startMs'])} --> {timestamp(c['endMs'])}\n{c['text']}"
-                                       for i, c in enumerate(cues, 1)), encoding='utf-8')
+        subtitle = Path(temp) / 'captions.ass'
+        subtitle.write_text(ass_document(cues), encoding='utf-8')
         # Keep a safe fixed filename and use cwd to avoid FFmpeg filter path escaping.
         video = f'[0:v]trim=start={start/1000}:end={end/1000},setpts=PTS-{start/1000}/TB,{fit},fps=30'
         if cues:
-            video += ",subtitles=captions.srt:force_style='FontName=Arial,FontSize=18,MarginV=35'"
+            video += ',subtitles=captions.ass'
         video += '[v]'
         audio = (f'[0:a]atrim=start={start/1000}:end={end/1000},'
                  f'asetpts=PTS-{start/1000}/TB,aresample=48000:async=1:first_pts=0,'

@@ -43,6 +43,12 @@ class EditTest(unittest.TestCase):
         cues[0]['text'] = '有\n换行'
         with self.assertRaises(EditError):
             build_edit(self.sentences, cues, 60000, 's1', 's2', '', [], 'contain')
+        cues[0]['text'] = '有\x00空字符'
+        with self.assertRaises(EditError):
+            build_edit(self.sentences, cues, 60000, 's1', 's2', '', [], 'contain')
+        cues[0] = {'id': 'c1', 'startMs': 9999, 'endMs': 10001, 'text': '太短'}
+        with self.assertRaises(EditError):
+            build_edit(self.sentences, cues, 60000, 's1', 's2', '', [], 'contain')
 
     def test_rejects_removed_overrides_and_reverse_range(self):
         with self.assertRaises(EditError) as exc:
