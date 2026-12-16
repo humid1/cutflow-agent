@@ -64,7 +64,7 @@ cd apps/h5
 npm run build
 ```
 
-Automated tests cover synthetic media, uploads, jobs and rendering. The transcription integration test uses a stub. A real model was also run once on synthetic Chinese speech and made recognition errors; see the [local verification record](docs/asr-local-verification.md) (Chinese). This does not establish real-world accuracy. Synthetic previews and exports have been checked in a desktop browser; mobile devices, complex media timestamps, full caption presentation and real footage still need the [acceptance plan](docs/07-delivery.md).
+Automated tests cover synthetic media, uploads, jobs and rendering. The transcription integration test uses a stub. A real model was also run once on synthetic Chinese speech and made recognition errors; see the [local verification record](docs/asr-local-verification.md) (Chinese). This does not establish real-world accuracy. Synthetic checks of timing, rotation and variable frame rates are described in the [media verification record](docs/media-sync-verification.md) (Chinese). Mobile devices, other timestamp combinations, full caption presentation and real footage still need the [acceptance plan](docs/07-delivery.md).
 
 With a supported test video and local model, optionally run the real-model end-to-end smoke test:
 

@@ -49,6 +49,92 @@ class MediaTest(unittest.TestCase):
             self.assertLess(max(abs(x) for x in samples[:4800]), 100)
             self.assertGreater(max(abs(x) for x in samples[9600:12800]), 1000)
 
+    def test_nonzero_origin_and_delayed_audio_match_both_output_timelines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / 'offset.mp4'
+            video = "color=c=black:s=320x180:r=30:d=4,drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='between(t,2,2.1)'"
+            audio = r'aevalsrc=if(between(t\,2\,2.1)\,0.6*sin(2*PI*1000*t)\,0):s=48000:d=3.65'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', video,
+                            '-itsoffset', '0.35', '-f', 'lavfi', '-i', audio, '-c:v', 'libx264',
+                            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-output_ts_offset', '5', str(source)], check=True)
+            probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=start_time',
+                                    '-of', 'json', str(source)], check=True, capture_output=True, text=True)
+            self.assertAlmostEqual(float(json.loads(probe.stdout)['format']['start_time']), 5, delta=0.05)
+            events = {}
+            for quality in ('preview', 'export'):
+                output, decoded = folder / f'{quality}.mp4', folder / f'{quality}.wav'
+                module.render(source, output, {'inMs': 1000, 'outMs': 3000,
+                              'cues': [{'startMs': 2500, 'endMs': 2700, 'text': 'SYNC'}]}, quality)
+                subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(output), '-vn', '-ac', '1',
+                                '-ar', '48000', '-c:a', 'pcm_s16le', str(decoded)], check=True)
+                with wave.open(str(decoded), 'rb') as wav:
+                    samples = array('h', wav.readframes(wav.getnframes()))
+                first_audio = next(i / 48000 for i, sample in enumerate(samples) if abs(sample) > 3000)
+                def frames(filter_graph, frame_size, predicate):
+                    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(output), '-vf', filter_graph,
+                                          '-f', 'rawvideo', '-'], check=True, capture_output=True).stdout
+                    return [i / 30 for i in range(len(raw) // frame_size)
+                            if predicate(raw[i * frame_size:(i + 1) * frame_size])]
+                flash = frames('crop=16:16:(iw-16)/2:(ih-16)/2,format=gray', 256,
+                               lambda frame: sum(frame) / len(frame) > 180)
+                caption = frames('crop=iw:ih/4:0:ih*3/4,scale=270:120,format=gray', 270 * 120,
+                                 lambda frame: sum(pixel > 100 for pixel in frame) > 20)
+                self.assertTrue(flash)
+                self.assertTrue(caption)
+                events[quality] = (flash[0], first_audio, caption[0], caption[-1] + 1 / 30)
+                for actual, expected in zip(events[quality], (1.0, 1.35, 1.5, 1.7)):
+                    self.assertAlmostEqual(actual, expected, delta=0.1)
+            for preview, export in zip(events['preview'], events['export']):
+                self.assertAlmostEqual(preview, export, delta=1 / 30)
+
+    def test_rotated_variable_frame_rate_is_upright_at_both_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            original, source = folder / 'vfr.mp4', folder / 'rotated-vfr.mp4'
+            video_filter = "drawbox=x=160:y=0:w=160:h=180:color=green:t=fill,select='not(mod(n,2))+not(mod(n,3))'"
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=30:d=4',
+                            '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4', '-vf', video_filter,
+                            '-fps_mode', 'vfr', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(original)], check=True)
+            help_text = subprocess.run(['ffmpeg', '-hide_banner', '-h', 'full'], check=True, capture_output=True, text=True).stdout
+            if '-display_rotation' in help_text:
+                command = ['ffmpeg', '-v', 'error', '-y', '-display_rotation', '90', '-i', str(original), '-map', '0', '-c', 'copy', str(source)]
+            else:
+                command = ['ffmpeg', '-v', 'error', '-y', '-i', str(original), '-map', '0', '-c', 'copy',
+                           '-metadata:s:v:0', 'rotate=90', str(source)]
+            subprocess.run(command, check=True)
+            result = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_streams',
+                                     '-show_entries', 'frame=best_effort_timestamp_time', '-show_frames', '-of', 'json', str(source)],
+                                    check=True, capture_output=True, text=True)
+            info = json.loads(result.stdout)
+            rotation = next((side.get('rotation') for side in info['streams'][0].get('side_data_list', []) if 'rotation' in side), None)
+            if rotation is None:
+                self.skipTest('This FFmpeg build cannot write rotation metadata for the fixture')
+            self.assertEqual(abs(rotation), 90)
+            times = [float(frame['best_effort_timestamp_time']) for frame in info['frames']]
+            gaps = {round(b - a, 3) for a, b in zip(times, times[1:])}
+            self.assertGreater(len(gaps), 1, 'The fixture must actually have variable frame intervals')
+            colors = {}
+            for quality in ('preview', 'export'):
+                output = folder / f'{quality}.mp4'
+                module.render(source, output, {'inMs': 500, 'outMs': 2500}, quality)
+                stream = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_streams',
+                                         '-show_format', '-of', 'json', str(output)], check=True, capture_output=True, text=True)
+                rendered = json.loads(stream.stdout)
+                self.assertEqual(rendered['streams'][0]['avg_frame_rate'], '30/1')
+                self.assertAlmostEqual(float(rendered['format']['duration']), 2, delta=0.1)
+                samples = []
+                for y in ('ih*0.1', 'ih*0.9'):
+                    crop = f'crop=2:2:(iw-2)/2:{y},scale=1:1,format=rgb24'
+                    sample = subprocess.run(['ffmpeg', '-v', 'error', '-ss', '1', '-i', str(output), '-frames:v', '1',
+                                             '-vf', crop, '-f', 'rawvideo', '-'], check=True, capture_output=True).stdout
+                    samples.append(tuple(sample))
+                self.assertGreater(max(samples[0]), 80)
+                self.assertGreater(max(samples[1]), 80)
+                self.assertNotEqual(samples[0].index(max(samples[0])), samples[1].index(max(samples[1])))
+                colors[quality] = [sample.index(max(sample)) for sample in samples]
+            self.assertEqual(colors['preview'], colors['export'])
+
     def test_invalid_interval_is_rejected_before_running_ffmpeg(self):
         with self.assertRaises(ValueError):
             module.render(Path('missing.mp4'), Path('out.mp4'), {'inMs': 5, 'outMs': 5}, 'preview')
