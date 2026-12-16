@@ -147,7 +147,8 @@ class LocalWorkerTest(unittest.TestCase):
         artifacts = Path(self.tmp.name) / 'artifacts'
         payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1}
         job = self.jobs.create('preview', payload)
-        def render(source, output, document, quality, on_stage=None):
+        def render(source, output, document, quality, on_stage=None, attempt_id=None):
+            self.assertEqual(output.stem, attempt_id)
             on_stage('render')
             output.write_bytes(b'preview')
             on_stage('verify')
@@ -157,7 +158,7 @@ class LocalWorkerTest(unittest.TestCase):
         self.assertEqual(result['state'], 'SUCCEEDED')
         self.assertEqual((artifacts / result['result']['artifact']).read_bytes(), b'preview')
         other = self.jobs.create('preview', payload)
-        def cancel_render(source, output, document, quality, on_stage=None):
+        def cancel_render(source, output, document, quality, on_stage=None, attempt_id=None):
             on_stage('render')
             output.write_bytes(b'late')
             self.jobs.cancel(other)
@@ -182,7 +183,7 @@ class LocalWorkerTest(unittest.TestCase):
     def test_export_uses_export_profile(self):
         folder = Path(self.tmp.name)
         job = self.jobs.create('export', {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1})
-        def render(source, output, document, quality, on_stage=None):
+        def render(source, output, document, quality, on_stage=None, attempt_id=None):
             on_stage('render')
             self.assertEqual(quality, 'export')
             output.write_bytes(b'export')

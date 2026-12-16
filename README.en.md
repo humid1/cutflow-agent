@@ -49,6 +49,8 @@ npm run dev
 
 Open the local address printed by Vite. The API reference is available at `http://127.0.0.1:8000/docs`. After uploading a video and entering a timestamped transcript, you can create a project, save an edit, render a preview and export it. Keep the worker running. Projects and transcripts are stored in SQLite; media is stored under the local directory above. With `--uploads` configured, the worker cleans incomplete uploads older than 24 hours at startup and every 15 minutes while running. It does not clean while stopped, and completed media is excluded.
 
+With `--artifacts`, the worker also removes identifiable stale render files and temporary directories while preserving files protected by an active lease and registered outputs. Unknown files, unmarked temporary directories from older versions, and ambiguous contents are left in place. Files in use are retried on a later sweep. This does not replace project deletion or full data-retention cleanup.
+
 ### Optional: local speech recognition
 
 ```powershell

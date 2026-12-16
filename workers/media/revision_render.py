@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -35,12 +36,16 @@ def render_spec(revision: dict) -> dict:
         raise ValueError('Invalid revision document') from exc
 
 
-def render_verified(source: Path, output: Path, revision: dict, quality: str, on_stage=None) -> None:
+def render_verified(source: Path, output: Path, revision: dict, quality: str, on_stage=None,
+                    attempt_id: str | None = None) -> None:
     if source.resolve() == output.resolve() or (source.exists() and output.exists() and os.path.samefile(source, output)):
         raise ValueError('Output must differ from source')
     spec = render_spec(revision)
+    if attempt_id is not None and not re.fullmatch(r'[0-9a-f]{32}-[0-9a-f]{32}', attempt_id):
+        raise ValueError('Invalid attempt identifier')
+    prefix = f'.cutflow-render-{attempt_id}-' if attempt_id is not None else '.cutflow-render-'
     # Place temporary output beside the final file so replacement is atomic on the same volume.
-    with tempfile.TemporaryDirectory(prefix='.cutflow-render-', dir=output.resolve().parent) as temp:
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=output.resolve().parent) as temp:
         candidate = Path(temp) / 'candidate.mp4'
         if on_stage is not None:
             on_stage('render')

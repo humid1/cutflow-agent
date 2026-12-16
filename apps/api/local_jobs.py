@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -161,6 +162,28 @@ class LocalJobs:
         if data['kind'] == 'analyze':
             data['context'] = {key: payload.get(key) for key in ('uploadId', 'topic', 'targetSec', 'requiredKeyword')}
         return data
+
+    def may_cleanup_artifact(self, job_id: str, token: str, temporary: bool = False) -> bool:
+        """Only a known media task can authorize cleanup of an unprotected attempt."""
+        with self.connect() as db:
+            row = db.execute('SELECT kind, state, token, lease_until, result, unixepoch() AS now FROM jobs WHERE id=?',
+                             (job_id,)).fetchone()
+        if row is None or row['kind'] not in ('preview', 'export'):
+            return False
+        if row['state'] == 'RUNNING' and row['token'] == token and row['lease_until'] and row['lease_until'] > row['now']:
+            return False
+        if row['state'] == 'SUCCEEDED':
+            try:
+                result = json.loads(row['result'])
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(result, dict) or not isinstance(result.get('artifact'), str):
+                return False
+            if not re.fullmatch(re.escape(job_id) + r'-[0-9a-f]{32}\.mp4', result['artifact']):
+                return False
+            if not temporary and result.get('artifact') == f'{job_id}-{token}.mp4':
+                return False
+        return True
 
     def latest_revision_jobs(self, project_id: str, intent_id: str, revision: int) -> dict:
         """Return the latest preview and export for exactly this saved project revision."""

@@ -14,6 +14,7 @@ from local_jobs import LocalJobs
 from local_uploads import LocalUploads
 from analyze import analyze, AnalysisError
 from revision_render import render_verified
+from artifact_cleanup import cleanup_artifacts
 
 
 def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 15,
@@ -56,7 +57,7 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
             output = artifact_dir / f"{job['id']}-{job['token']}.mp4"
             try:
                 render_verified(Path(payload['source']), output, payload['document'], job['kind'] if job['kind'] == 'export' else 'preview',
-                                on_stage=set_stage)
+                                on_stage=set_stage, attempt_id=f"{job['id']}-{job['token']}")
                 check_cancel()
                 result = {'artifact': output.name, 'projectId': payload['projectId'], 'revision': payload['revision']}
                 if not jobs.finish(job['id'], job['token'], result):
@@ -87,15 +88,26 @@ def run_loop(jobs: LocalJobs, stop: threading.Event, poll_seconds: float = 2, ar
             stop.wait(poll_seconds)
 
 
-def cleanup_loop(uploads: LocalUploads, stop: threading.Event, interval: float = 900) -> None:
-    """Clean expired incomplete uploads independently of long-running media jobs."""
-    if interval <= 0:
-        raise ValueError('Cleanup interval must be positive')
-    while not stop.is_set():
+def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_dir: Path | None) -> None:
+    if uploads is not None:
         try:
             uploads.cleanup_expired()
         except Exception:
             logging.exception('Expired upload cleanup failed; will retry')
+    if jobs is not None and artifact_dir is not None:
+        try:
+            cleanup_artifacts(jobs, artifact_dir)
+        except Exception:
+            logging.exception('Media artifact cleanup failed; will retry')
+
+
+def cleanup_loop(uploads: LocalUploads | None, stop: threading.Event, interval: float = 900,
+                 jobs: LocalJobs | None = None, artifact_dir: Path | None = None) -> None:
+    """Clean expired uploads and stale artifacts independently of long-running jobs."""
+    if interval <= 0:
+        raise ValueError('Cleanup interval must be positive')
+    while not stop.is_set():
+        cleanup_once(uploads, jobs, artifact_dir)
         if stop.wait(interval):
             break
 
@@ -107,15 +119,14 @@ def main():
     parser.add_argument('--poll-seconds', type=float, default=2)
     parser.add_argument('--artifacts', type=Path, help='Private directory for completed previews')
     parser.add_argument('--uploads', type=Path, help='Upload directory; clean expired incomplete sessions')
-    parser.add_argument('--cleanup-seconds', type=float, default=900, help='Upload cleanup interval in watch mode')
+    parser.add_argument('--cleanup-seconds', type=float, default=900, help='Cleanup interval in watch mode')
     args = parser.parse_args()
     jobs = LocalJobs(args.database)
     if args.cleanup_seconds <= 0:
         parser.error('Cleanup interval must be positive')
     uploads = LocalUploads(args.uploads) if args.uploads else None
     if not args.watch:
-        if uploads is not None:
-            uploads.cleanup_expired()
+        cleanup_once(uploads, jobs, args.artifacts)
         run_one(jobs, artifact_dir=args.artifacts)
         return
     if args.poll_seconds <= 0:
@@ -125,7 +136,7 @@ def main():
         stop.set()
     previous_int = signal.signal(signal.SIGINT, request_stop)
     previous_term = signal.signal(signal.SIGTERM, request_stop)
-    cleaner = threading.Thread(target=cleanup_loop, args=(uploads, stop, args.cleanup_seconds), daemon=True) if uploads else None
+    cleaner = threading.Thread(target=cleanup_loop, args=(uploads, stop, args.cleanup_seconds, jobs, args.artifacts), daemon=True) if uploads or args.artifacts else None
     try:
         if cleaner:
             cleaner.start()
