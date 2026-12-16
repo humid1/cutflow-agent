@@ -163,6 +163,25 @@ class LocalJobs:
             data['context'] = {key: payload.get(key) for key in ('uploadId', 'topic', 'targetSec', 'requiredKeyword')}
         return data
 
+    def access_scope(self, job_id: str) -> dict | None:
+        """Return private subject identifiers without exposing the stored job payload."""
+        with self.connect() as db:
+            row = db.execute('SELECT payload, result FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row['payload'])
+        result = json.loads(row['result']) if row['result'] else None
+        project_ids = set()
+        for data in (payload, result):
+            if isinstance(data, dict) and data.get('projectId') is not None:
+                if not isinstance(data['projectId'], str) or not data['projectId']:
+                    raise ValueError('Invalid project scope')
+                project_ids.add(data['projectId'])
+        upload_id = payload.get('uploadId') if isinstance(payload, dict) else None
+        if upload_id is not None and (not isinstance(upload_id, str) or not upload_id):
+            raise ValueError('Invalid upload scope')
+        return {'projectIds': sorted(project_ids), 'uploadId': upload_id}
+
     def may_cleanup_artifact(self, job_id: str, token: str, temporary: bool = False) -> bool:
         """Only a known media task can authorize cleanup of an unprotected attempt."""
         with self.connect() as db:

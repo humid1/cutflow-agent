@@ -214,3 +214,33 @@ class LocalRevisionsTest(unittest.TestCase):
             self.assertTrue(deletion.result(timeout=5))
         with self.assertRaisesRegex(module.Conflict, 'PROJECT_UNAVAILABLE'):
             self.store.with_current_revision(p['id'], p['intentId'], 1, lambda *_: self.fail('callback invoked'))
+
+    def test_last_reference_retirement_serializes_with_analysis_creation(self):
+        p = self.store.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}], [], 45000, '', upload_id='upload')
+        inside, release, deleted = threading.Event(), threading.Event(), threading.Event()
+        def analysis():
+            def callback():
+                inside.set()
+                if not release.wait(5):
+                    raise TimeoutError('test did not release callback')
+                return 'analysis-created'
+            return self.store.with_available_upload('upload', callback)
+        def delete():
+            result = self.store.begin_deletion(p['id'])
+            deleted.set()
+            return result
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            task = pool.submit(analysis)
+            self.assertTrue(inside.wait(5))
+            deletion = pool.submit(delete)
+            try:
+                self.assertFalse(deleted.wait(0.1))
+            finally:
+                release.set()
+            self.assertEqual(task.result(timeout=5), 'analysis-created')
+            self.assertTrue(deletion.result(timeout=5))
+        self.assertTrue(self.store.upload_retiring('upload'))
+        with self.assertRaisesRegex(module.Conflict, 'UPLOAD_UNAVAILABLE'):
+            self.store.with_available_upload('upload', lambda: self.fail('callback invoked'))
+        with self.assertRaisesRegex(module.Conflict, 'UPLOAD_UNAVAILABLE'):
+            self.store.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}], [], 45000, '', upload_id='upload')

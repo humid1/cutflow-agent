@@ -49,6 +49,9 @@ class LocalRevisions:
                     intent_id TEXT NOT NULL, PRIMARY KEY (project_id, request_key),
                     FOREIGN KEY (project_id) REFERENCES projects(id)
                 );
+                CREATE TABLE IF NOT EXISTS retiring_uploads (
+                    upload_id TEXT PRIMARY KEY, retired_at INTEGER NOT NULL
+                );
             ''')
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(projects)')}
@@ -73,6 +76,10 @@ class LocalRevisions:
                 db.execute('ALTER TABLE projects ADD COLUMN deleting_at INTEGER')
             db.execute('CREATE INDEX IF NOT EXISTS projects_updated_idx ON projects(updated_at DESC)')
             db.execute('CREATE INDEX IF NOT EXISTS projects_lifecycle_idx ON projects(lifecycle_state, expires_at)')
+            db.execute("INSERT OR IGNORE INTO retiring_uploads (upload_id, retired_at) "
+                       "SELECT DISTINCT p.upload_id, unixepoch() FROM projects p "
+                       "WHERE p.lifecycle_state='DELETING' AND p.upload_id IS NOT NULL "
+                       "AND NOT EXISTS (SELECT 1 FROM projects a WHERE a.upload_id=p.upload_id AND a.lifecycle_state='ACTIVE')")
 
     @contextmanager
     def connect(self):
@@ -108,7 +115,11 @@ class LocalRevisions:
                     state = db.execute('SELECT lifecycle_state FROM projects WHERE id=?', (old['project_id'],)).fetchone()
                     if state is None or state['lifecycle_state'] != 'ACTIVE':
                         raise Conflict('PROJECT_UNAVAILABLE')
+                    if upload_id is not None and db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+                        raise Conflict('UPLOAD_UNAVAILABLE')
                     return {'id': old['project_id'], 'intentId': old['intent_id'], 'revision': 0}
+            if upload_id is not None and db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+                raise Conflict('UPLOAD_UNAVAILABLE')
             db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec, upload_id, created_at, updated_at, expires_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch(), unixepoch()+?)',
                        (project_id, intent_id, json.dumps(sentences, ensure_ascii=False),
                         json.dumps(cues, ensure_ascii=False), duration_ms, keyword, topic, target_sec, upload_id, PROJECT_TTL_SECONDS))
@@ -301,7 +312,27 @@ class LocalRevisions:
             if only_if_expired and (row['expires_at'] is None or row['expires_at'] > row['now']):
                 return False
             db.execute("UPDATE projects SET lifecycle_state='DELETING', deleting_at=unixepoch() WHERE id=?", (project_id,))
+            db.execute("INSERT OR IGNORE INTO retiring_uploads (upload_id, retired_at) "
+                       "SELECT p.upload_id, unixepoch() FROM projects p WHERE p.id=? AND p.upload_id IS NOT NULL "
+                       "AND NOT EXISTS (SELECT 1 FROM projects a WHERE a.upload_id=p.upload_id AND a.lifecycle_state='ACTIVE')",
+                       (project_id,))
             return True
+
+    def project_active(self, project_id: str) -> bool:
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='ACTIVE'", (project_id,)).fetchone() is not None
+
+    def upload_retiring(self, upload_id: str) -> bool:
+        with self.connect() as db:
+            return db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone() is not None
+
+    def with_available_upload(self, upload_id: str, callback):
+        """Serialize new upload references with the last project's retirement."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+                raise Conflict('UPLOAD_UNAVAILABLE')
+            return callback()
 
     def pending_deletions(self, limit: int = 100) -> list[dict]:
         if not 1 <= limit <= 1000:

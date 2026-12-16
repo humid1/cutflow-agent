@@ -141,6 +141,31 @@ def revision_store() -> LocalRevisions:
     return app.state.revisions
 
 
+def require_available_upload(upload_id: str) -> None:
+    if app.state.revisions is not None and app.state.revisions.upload_retiring(upload_id):
+        raise HTTPException(status_code=404, detail='Upload not found')
+
+
+def accessible_job(job_id: str) -> dict:
+    store = job_store()
+    try:
+        scope = store.access_scope(job_id)
+        if scope is None:
+            raise HTTPException(status_code=404, detail='Job not found')
+        if scope['projectIds']:
+            revisions = revision_store()
+            if any(not revisions.project_active(project_id) for project_id in scope['projectIds']):
+                raise HTTPException(status_code=404, detail='Job not found')
+        if scope['uploadId']:
+            require_available_upload(scope['uploadId'])
+        job = store.get(job_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=404, detail='Job not found') from None
+    if job is None:
+        raise HTTPException(status_code=404, detail='Job not found')
+    return job
+
+
 @app.get('/health')
 def health():
     return {'status': 'ok'}
@@ -182,6 +207,7 @@ def create_local_project(request: LocalProjectRequest, idempotency_key: str = He
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         if request.uploadId is not None:
+            require_available_upload(request.uploadId)
             source = upload_store().completed_path(request.uploadId)
             metadata = probe_media(source)
             if request.durationMs > metadata['durationMs']:
@@ -285,6 +311,7 @@ def create_local_upload(request: LocalUploadRequest, idempotency_key: str | None
     try:
         store = upload_store()
         upload_id = store.create(request.size, request.sha256, idempotency_key)
+        require_available_upload(upload_id)
         return {'id': upload_id, 'offset': store.status(upload_id)['offset']}
     except UploadError as exc:
         raise upload_http_error(exc) from exc
@@ -292,6 +319,7 @@ def create_local_upload(request: LocalUploadRequest, idempotency_key: str | None
 
 @app.get('/api/local/uploads/{upload_id}')
 def get_local_upload(upload_id: str):
+    require_available_upload(upload_id)
     try:
         return upload_store().status(upload_id)
     except UploadError as exc:
@@ -300,6 +328,7 @@ def get_local_upload(upload_id: str):
 
 @app.get('/api/local/uploads/{upload_id}/media')
 def get_local_upload_media(upload_id: str):
+    require_available_upload(upload_id)
     try:
         path = upload_store().completed_path(upload_id)
     except UploadError as exc:
@@ -309,6 +338,7 @@ def get_local_upload_media(upload_id: str):
 
 @app.patch('/api/local/uploads/{upload_id}')
 async def append_local_upload(upload_id: str, request: Request, upload_offset: int = Header(ge=0)):
+    require_available_upload(upload_id)
     if request.headers.get('content-type') != 'application/octet-stream':
         raise HTTPException(status_code=415, detail='Expected application/octet-stream')
     chunks = bytearray()
@@ -317,6 +347,7 @@ async def append_local_upload(upload_id: str, request: Request, upload_offset: i
             raise HTTPException(status_code=413, detail='Chunk too large')
         chunks.extend(part)
     try:
+        require_available_upload(upload_id)
         offset = await run_in_threadpool(upload_store().append, upload_id, upload_offset, bytes(chunks))
         return {'offset': offset}
     except UploadError as exc:
@@ -325,6 +356,7 @@ async def append_local_upload(upload_id: str, request: Request, upload_offset: i
 
 @app.post('/api/local/uploads/{upload_id}/finish')
 def finish_local_upload(upload_id: str):
+    require_available_upload(upload_id)
     try:
         media = {}
         def validate(path):
@@ -339,6 +371,7 @@ def finish_local_upload(upload_id: str):
 
 @app.delete('/api/local/uploads/{upload_id}', status_code=204)
 def discard_local_upload(upload_id: str):
+    require_available_upload(upload_id)
     try:
         if not upload_store().discard(upload_id):
             raise HTTPException(status_code=404, detail={'code': 'NOT_FOUND'})
@@ -353,10 +386,13 @@ def create_local_analysis(request: LocalAnalysisRequest, idempotency_key: str = 
     if app.state.model is None or not app.state.model.is_dir():
         raise HTTPException(status_code=503, detail='Local model is not configured')
     try:
-        source = upload_store().completed_path(request.uploadId)
-        job_id = job_store().create('analyze', {'source': str(source), 'model': str(app.state.model), 'uploadId': request.uploadId,
-                                     'topic': request.topic, 'targetSec': request.targetSec,
-                                     'requiredKeyword': request.requiredKeyword}, idempotency_key)
+        def create():
+            source = upload_store().completed_path(request.uploadId)
+            return job_store().create('analyze', {'source': str(source), 'model': str(app.state.model), 'uploadId': request.uploadId,
+                                      'topic': request.topic, 'targetSec': request.targetSec,
+                                      'requiredKeyword': request.requiredKeyword}, idempotency_key)
+        job_id = (app.state.revisions.with_available_upload(request.uploadId, create)
+                  if app.state.revisions is not None else create())
         return {'jobId': job_id}
     except UploadError as exc:
         raise upload_http_error(exc) from exc
@@ -366,10 +402,7 @@ def create_local_analysis(request: LocalAnalysisRequest, idempotency_key: str = 
 
 @app.get('/api/local/jobs/{job_id}')
 def get_local_job(job_id: str):
-    job = job_store().get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail='Job not found')
-    return job
+    return accessible_job(job_id)
 
 
 def local_media_path(job):
@@ -391,7 +424,7 @@ def local_media_path(job):
 def get_local_job_media(job_id: str):
     if app.state.artifact_dir is None:
         raise HTTPException(status_code=503, detail='Local artifact storage is not configured')
-    path = local_media_path(job_store().get(job_id))
+    path = local_media_path(accessible_job(job_id))
     if path is None:
         raise HTTPException(status_code=404, detail='Media not found')
     return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
@@ -399,6 +432,7 @@ def get_local_job_media(job_id: str):
 
 @app.post('/api/local/jobs/{job_id}/cancel')
 def cancel_local_job(job_id: str):
+    accessible_job(job_id)
     if not job_store().cancel(job_id):
         raise HTTPException(status_code=409, detail='Job cannot be cancelled')
     return {'state': 'CANCELLED'}

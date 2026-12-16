@@ -272,6 +272,58 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.jobs = api.app.state.artifact_dir = None
 
+    def test_deleting_projects_fences_jobs_and_retires_only_unshared_upload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.revisions = api.LocalRevisions(root / 'projects.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.artifact_dir = root / 'artifacts'
+            api.app.state.artifact_dir.mkdir()
+            api.app.state.model = root
+            try:
+                data = b'0123456789'
+                digest = hashlib.sha256(data).hexdigest()
+                upload = api.app.state.uploads.create(len(data), digest, request_key='upload-key')
+                api.app.state.uploads.append(upload, 0, data)
+                api.app.state.uploads.finish(upload)
+                first = api.app.state.revisions.create(self.data['sentences'], [], 45000, '', upload_id=upload)
+                second = api.app.state.revisions.create(self.data['sentences'], [], 45000, '', upload_id=upload)
+                jobs = []
+                for project in (first, second):
+                    job_id = api.app.state.jobs.create('preview', {'projectId': project['id']})
+                    claim = api.app.state.jobs.claim(kind='preview')
+                    name = f"{job_id}-{claim['token']}.mp4"
+                    (api.app.state.artifact_dir / name).write_bytes(b'preview')
+                    self.assertTrue(api.app.state.jobs.finish(job_id, claim['token'], {'artifact': name, 'projectId': project['id']}))
+                    jobs.append(job_id)
+                analysis = api.app.state.jobs.create('analyze', {'uploadId': upload, 'topic': '主题'})
+                self.assertTrue(api.app.state.revisions.begin_deletion(first['id']))
+                self.assertEqual(self.client.get(f'/api/local/jobs/{jobs[0]}').status_code, 404)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{jobs[0]}/media').status_code, 404)
+                self.assertEqual(self.client.post(f'/api/local/jobs/{jobs[0]}/cancel').status_code, 404)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{jobs[1]}/media').status_code, 200)
+                self.assertEqual(self.client.get(f'/api/local/uploads/{upload}/media').status_code, 200)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{analysis}').status_code, 200)
+                self.assertTrue(api.app.state.revisions.begin_deletion(second['id']))
+                self.assertEqual(self.client.get(f'/api/local/jobs/{jobs[1]}/media').status_code, 404)
+                self.assertEqual(self.client.get(f'/api/local/uploads/{upload}').status_code, 404)
+                self.assertEqual(self.client.get(f'/api/local/uploads/{upload}/media').status_code, 404)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{analysis}').status_code, 404)
+                self.assertEqual(self.client.post(f'/api/local/jobs/{analysis}/cancel').status_code, 404)
+                self.assertEqual(self.client.post('/api/local/uploads', json={'size': len(data), 'sha256': digest},
+                                                  headers={'Idempotency-Key': 'upload-key'}).status_code, 404)
+                self.assertEqual(self.client.post('/api/local/analyses', json={'uploadId': upload, 'topic': '主题'},
+                                                  headers={'Idempotency-Key': 'new-analysis'}).status_code, 409)
+                body = {'durationMs': 45000, 'sentences': self.data['sentences'], 'cues': [], 'uploadId': upload}
+                with patch.object(api, 'probe_media', return_value={'durationMs': 60000}) as probe:
+                    response = self.client.post('/api/local/projects', json=body, headers={'Idempotency-Key': 'new-project'})
+                probe.assert_not_called()
+                self.assertEqual(response.status_code, 404)
+            finally:
+                api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = None
+                api.app.state.artifact_dir = api.app.state.model = None
+
     def test_original_media_requires_completed_upload_and_supports_range(self):
         with tempfile.TemporaryDirectory() as tmp:
             api.app.state.uploads = api.LocalUploads(Path(tmp) / 'uploads')
