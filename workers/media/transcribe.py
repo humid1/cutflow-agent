@@ -6,6 +6,7 @@ import json
 import math
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Iterable, Protocol
 
@@ -55,19 +56,28 @@ def transcript_from_segments(segments: Iterable[Segment], duration_ms: int, chec
     return {'sentences': sentences}
 
 
-def transcribe(path: Path, duration_ms: int, model_dir: Path, device: str = 'cpu', check_cancel=None) -> dict:
+def transcribe(path: Path, duration_ms: int, model_dir: Path, device: str = 'cpu', check_cancel=None,
+               result_path: Path | None = None) -> dict:
     """Transcribe audio already normalized to the source clock using local weights."""
     if not model_dir.is_dir():
         raise ValueError('A local faster-whisper model directory is required')
+    if result_path is not None and (check_cancel is None or result_path.name != 'transcript.json'
+                                    or result_path.resolve().parent != path.resolve().parent
+                                    or result_path.resolve() == path.resolve() or result_path.exists()):
+        raise ValueError('Invalid transcript output path')
     if check_cancel is not None:
         # Isolate model initialization and inference so a cancelled worker can stop them.
-        with tempfile.TemporaryDirectory(prefix='cutflow-transcript-', dir=path.resolve().parent) as temp:
-            output = Path(temp) / 'transcript.json'
-            run_cancellable([sys.executable, str(Path(__file__).resolve()), str(path.resolve()),
-                             str(model_dir.resolve()), str(duration_ms), str(output), '--device', device],
-                            check_cancel=check_cancel, capture_output=True)
-            check_cancel()
-            return json.loads(output.read_text(encoding='utf-8'))
+        with (nullcontext(None) if result_path else tempfile.TemporaryDirectory(prefix='cutflow-transcript-', dir=path.resolve().parent)) as temp:
+            output = result_path if result_path else Path(temp) / 'transcript.json'
+            try:
+                run_cancellable([sys.executable, str(Path(__file__).resolve()), str(path.resolve()),
+                                 str(model_dir.resolve()), str(duration_ms), str(output), '--device', device],
+                                check_cancel=check_cancel, capture_output=True)
+                check_cancel()
+                return json.loads(output.read_text(encoding='utf-8'))
+            finally:
+                if result_path is not None:
+                    output.unlink(missing_ok=True)
     from faster_whisper import WhisperModel
 
     model = WhisperModel(str(model_dir.resolve()), device=device,

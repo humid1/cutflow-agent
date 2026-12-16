@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 if __package__:
@@ -60,7 +61,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return header + '\n'.join(events) + '\n'
 
 
-def render(source: Path, target: Path, edit: dict, quality: str, check_cancel=None) -> None:
+def render(source: Path, target: Path, edit: dict, quality: str, check_cancel=None, work_dir: Path | None = None) -> None:
     if source.resolve() == target.resolve() or (source.exists() and target.exists() and os.path.samefile(source, target)):
         raise ValueError('Output must differ from source')
     if quality not in ('preview', 'export'):
@@ -88,7 +89,7 @@ def render(source: Path, target: Path, edit: dict, quality: str, check_cancel=No
     mode = 'decrease' if edit.get('layout', 'contain') == 'contain' else 'increase'
     fit = f'scale={width}:{height}:force_original_aspect_ratio={mode}'
     fit += f',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2' if mode == 'decrease' else f',crop={width}:{height}'
-    with tempfile.TemporaryDirectory() as temp:
+    with (nullcontext(str(work_dir)) if work_dir is not None else tempfile.TemporaryDirectory()) as temp:
         subtitle = Path(temp) / 'captions.ass'
         subtitle.write_text(ass_document(cues), encoding='utf-8')
         # Keep a safe fixed filename and use cwd to avoid FFmpeg filter path escaping.

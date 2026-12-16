@@ -185,6 +185,16 @@ class LocalJobs:
                 return False
         return True
 
+    def may_cleanup_analysis(self, job_id: str, token: str) -> bool:
+        """Keep the working directory of a live analysis attempt until its lease ends."""
+        with self.connect() as db:
+            row = db.execute('SELECT kind, state, token, lease_until, unixepoch() AS now FROM jobs WHERE id=?',
+                             (job_id,)).fetchone()
+        if row is None or row['kind'] != 'analyze':
+            return False
+        return not (row['state'] == 'RUNNING' and row['token'] == token and
+                    row['lease_until'] and row['lease_until'] > row['now'])
+
     def latest_revision_jobs(self, project_id: str, intent_id: str, revision: int) -> dict:
         """Return the latest preview and export for exactly this saved project revision."""
         with self.connect() as db:

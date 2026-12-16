@@ -53,7 +53,9 @@ def render_verified(source: Path, output: Path, revision: dict, quality: str, on
         candidate = Path(temp) / 'candidate.mp4'
         if on_stage is not None:
             on_stage('render')
-        if check_cancel:
+        if attempt_id is not None:
+            render(source, candidate, spec, quality, check_cancel=check_cancel, work_dir=candidate.parent)
+        elif check_cancel:
             render(source, candidate, spec, quality, check_cancel=check_cancel)
         else:
             render(source, candidate, spec, quality)

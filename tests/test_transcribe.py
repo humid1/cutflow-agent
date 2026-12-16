@@ -47,6 +47,17 @@ class TranscriptTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             transcribe.transcribe(Path('input.mp4'), 10000, Path('missing-model'))
 
+    def test_existing_transcript_output_is_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            audio = root / 'speech.wav'
+            audio.write_bytes(b'audio')
+            output = root / 'transcript.json'
+            output.write_text('keep')
+            with self.assertRaisesRegex(ValueError, 'output path'):
+                transcribe.transcribe(audio, 1000, root, check_cancel=lambda: None, result_path=output)
+            self.assertEqual(output.read_text(), 'keep')
+
     def test_cancel_checked_before_requesting_next_segment(self):
         fetched = []
         def segments():

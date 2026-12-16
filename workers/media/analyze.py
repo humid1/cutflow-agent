@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -27,7 +28,8 @@ class AnalysisError(Exception):
 
 
 def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
-            required_keyword: str = '', device: str = 'cpu', check_cancel=None, on_stage=None) -> dict:
+            required_keyword: str = '', device: str = 'cpu', check_cancel=None, on_stage=None,
+            work_root: Path | None = None, attempt_id: str | None = None) -> dict:
     """Run analysis synchronously and remove intermediate audio on normal exit or cancellation."""
     def check():
         if check_cancel is not None:
@@ -36,13 +38,18 @@ def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
         check()
         if on_stage is not None:
             on_stage(stage)
+    if (work_root is None) != (attempt_id is None):
+        raise ValueError('A work root and attempt identifier must be supplied together')
+    if attempt_id is not None and not re.fullmatch(r'[0-9a-f]{32}-[0-9a-f]{32}', attempt_id):
+        raise ValueError('Invalid attempt identifier')
     enter('probe')
     try:
         metadata = probe(source, check_cancel=check) if check_cancel is not None else probe(source)
     except Exception as exc:
         raise AnalysisError('probe', exc) from exc
     enter('extract_audio')
-    with tempfile.TemporaryDirectory(prefix='cutflow-analysis-') as work:
+    prefix = f'.cf-a-{attempt_id}-' if attempt_id is not None else 'cutflow-analysis-'
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=work_root) as work:
         audio = Path(work) / 'speech.wav'
         try:
             if check_cancel is not None:
@@ -55,8 +62,11 @@ def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
         try:
             if check_cancel is None:
                 transcript = transcribe(audio, metadata['durationMs'], model, device)
-            else:
+            elif attempt_id is None:
                 transcript = transcribe(audio, metadata['durationMs'], model, device, check_cancel=check)
+            else:
+                transcript = transcribe(audio, metadata['durationMs'], model, device, check_cancel=check,
+                                        result_path=Path(work) / 'transcript.json')
         except Exception as exc:
             raise AnalysisError('transcribe', exc) from exc
     enter('select')

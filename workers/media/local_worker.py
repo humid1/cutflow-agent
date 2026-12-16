@@ -71,9 +71,12 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
                 output.unlink(missing_ok=True)
                 raise
         else:
+            if artifact_dir is not None:
+                artifact_dir.mkdir(parents=True, exist_ok=True)
             result = analyze(Path(payload['source']), Path(payload['model']), payload['topic'],
                              payload.get('targetSec', 45), payload.get('requiredKeyword', ''), payload.get('device', 'cpu'),
-                             check_cancel=check_cancel, on_stage=set_stage)
+                             check_cancel=check_cancel, on_stage=set_stage,
+                             work_root=artifact_dir, attempt_id=f"{job['id']}-{job['token']}" if artifact_dir else None)
             jobs.finish(job['id'], job['token'], result)
     except Exception as exc:
         stage = exc.stage if isinstance(exc, AnalysisError) else 'worker'
