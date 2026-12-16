@@ -75,6 +75,9 @@ class LocalRevisions:
                 # Legacy records with unknown creation dates keep an unknown expiry.
                 db.execute('UPDATE projects SET expires_at=created_at+? WHERE created_at IS NOT NULL',
                            (PROJECT_TTL_SECONDS,))
+            if 'expiry_enabled' not in columns:
+                # Existing prototype projects are not silently enrolled in automatic deletion.
+                db.execute('ALTER TABLE projects ADD COLUMN expiry_enabled INTEGER NOT NULL DEFAULT 0')
             if 'deleting_at' not in columns:
                 db.execute('ALTER TABLE projects ADD COLUMN deleting_at INTEGER')
             if 'scrubbed_at' not in columns:
@@ -100,6 +103,20 @@ class LocalRevisions:
         finally:
             db.close()
 
+    @staticmethod
+    def _live(row) -> bool:
+        return bool(row and row['lifecycle_state'] == 'ACTIVE' and
+                    (not row['expiry_enabled'] or (row['expires_at'] is not None and row['expires_at'] > row['now'])))
+
+    @staticmethod
+    def _upload_unavailable(db, upload_id: str) -> bool:
+        if db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+            return True
+        has_reference = db.execute('SELECT 1 FROM projects WHERE upload_id=? LIMIT 1', (upload_id,)).fetchone()
+        live_reference = db.execute("SELECT 1 FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE' "
+                                    'AND (expiry_enabled=0 OR expires_at>unixepoch()) LIMIT 1', (upload_id,)).fetchone()
+        return bool(has_reference and not live_reference)
+
     def create(self, sentences: list[dict], cues: list[dict], duration_ms: int, keyword: str,
                request_key: str | None = None, topic: str = '', target_sec: int = 45,
                upload_id: str | None = None) -> dict:
@@ -123,15 +140,15 @@ class LocalRevisions:
                 if old:
                     if old['request_hash'] != digest:
                         raise Conflict('IDEMPOTENCY_CONFLICT')
-                    state = db.execute('SELECT lifecycle_state FROM projects WHERE id=?', (old['project_id'],)).fetchone()
-                    if state is None or state['lifecycle_state'] != 'ACTIVE':
+                    state = db.execute('SELECT lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?', (old['project_id'],)).fetchone()
+                    if not self._live(state):
                         raise Conflict('PROJECT_UNAVAILABLE')
-                    if upload_id is not None and db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+                    if upload_id is not None and self._upload_unavailable(db, upload_id):
                         raise Conflict('UPLOAD_UNAVAILABLE')
                     return {'id': old['project_id'], 'intentId': old['intent_id'], 'revision': 0}
-            if upload_id is not None and db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+            if upload_id is not None and self._upload_unavailable(db, upload_id):
                 raise Conflict('UPLOAD_UNAVAILABLE')
-            db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec, upload_id, created_at, updated_at, expires_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch(), unixepoch()+?)',
+            db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec, upload_id, created_at, updated_at, expires_at, expiry_enabled) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch(), unixepoch()+?, 1)',
                        (project_id, intent_id, json.dumps(sentences, ensure_ascii=False),
                         json.dumps(cues, ensure_ascii=False), duration_ms, keyword, topic, target_sec, upload_id, PROJECT_TTL_SECONDS))
             if request_key is not None:
@@ -153,8 +170,8 @@ class LocalRevisions:
         intent = uuid.uuid4().hex
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            state = db.execute('SELECT lifecycle_state FROM projects WHERE id=?', (project_id,)).fetchone()
-            if state is not None and state['lifecycle_state'] != 'ACTIVE':
+            state = db.execute('SELECT lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            if state is not None and not self._live(state):
                 raise Conflict('PROJECT_UNAVAILABLE')
             if request_key is not None:
                 previous = db.execute('SELECT request_hash, intent_id FROM intent_requests WHERE project_id=? AND request_key=?',
@@ -185,8 +202,8 @@ class LocalRevisions:
                                            separators=(',', ':')).encode('utf-8')).hexdigest()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            project = db.execute('SELECT * FROM projects WHERE id=?', (project_id,)).fetchone()
-            if project is not None and project['lifecycle_state'] != 'ACTIVE':
+            project = db.execute('SELECT *, unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            if project is not None and not self._live(project):
                 raise Conflict('PROJECT_UNAVAILABLE')
             if project is None or project['intent_id'] != intent:
                 raise Conflict('INTENT_CONFLICT')
@@ -241,7 +258,8 @@ class LocalRevisions:
             raise ValueError('Invalid pagination')
         with self.connect() as db:
             db.execute('BEGIN')
-            project = db.execute("SELECT intent_id, revision FROM projects WHERE id=? AND lifecycle_state='ACTIVE'", (project_id,)).fetchone()
+            project = db.execute("SELECT intent_id, revision FROM projects WHERE id=? AND lifecycle_state='ACTIVE' "
+                                 'AND (expiry_enabled=0 OR expires_at>unixepoch())', (project_id,)).fetchone()
             if project is None:
                 return None
             rows = db.execute('SELECT revision, intent_id, document FROM revisions WHERE project_id=? '
@@ -259,24 +277,28 @@ class LocalRevisions:
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError('Invalid pagination')
         with self.connect() as db:
-            rows = db.execute("SELECT id, topic, revision, target_sec, updated_at FROM projects WHERE lifecycle_state='ACTIVE' "
+            rows = db.execute("SELECT id, topic, revision, target_sec, updated_at, expires_at, expiry_enabled FROM projects WHERE lifecycle_state='ACTIVE' "
+                              'AND (expiry_enabled=0 OR expires_at>unixepoch()) '
                               'ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?',
                               (limit + 1, offset)).fetchall()
         return {'projects': [{'id': row['id'], 'topic': row['topic'], 'revision': row['revision'],
-                              'targetSec': row['target_sec'], 'updatedAt': row['updated_at']}
+                              'targetSec': row['target_sec'], 'updatedAt': row['updated_at'],
+                              'expiresAt': row['expires_at'] if row['expiry_enabled'] else None}
                              for row in rows[:limit]], 'hasMore': len(rows) > limit}
 
     def get(self, project_id: str, revision: int) -> dict | None:
         with self.connect() as db:
             row = db.execute("SELECT r.document FROM revisions r JOIN projects p ON p.id=r.project_id "
-                             "WHERE r.project_id=? AND r.revision=? AND p.lifecycle_state='ACTIVE'",
+                             "WHERE r.project_id=? AND r.revision=? AND p.lifecycle_state='ACTIVE' "
+                             'AND (p.expiry_enabled=0 OR p.expires_at>unixepoch())',
                              (project_id, revision)).fetchone()
             return json.loads(row['document']) if row else None
 
     def get_project(self, project_id: str) -> dict | None:
         with self.connect() as db:
             db.execute('BEGIN')
-            row = db.execute("SELECT * FROM projects WHERE id=? AND lifecycle_state='ACTIVE'", (project_id,)).fetchone()
+            row = db.execute("SELECT * FROM projects WHERE id=? AND lifecycle_state='ACTIVE' "
+                             'AND (expiry_enabled=0 OR expires_at>unixepoch())', (project_id,)).fetchone()
             if row is None:
                 return None
             latest = db.execute('SELECT document FROM revisions WHERE project_id=? AND revision=? AND intent_id=?',
@@ -284,6 +306,7 @@ class LocalRevisions:
             return {'id': row['id'], 'intentId': row['intent_id'], 'revision': row['revision'],
                     'durationMs': row['duration_ms'], 'requiredKeyword': row['keyword'],
                     'topic': row['topic'], 'targetSec': row['target_sec'],
+                    'expiresAt': row['expires_at'] if row['expiry_enabled'] else None,
                     'uploadId': row['upload_id'],
                     'sentences': json.loads(row['transcript']), 'cues': json.loads(row['cues']),
                     'latestRevision': json.loads(latest['document']) if latest else None,
@@ -293,8 +316,8 @@ class LocalRevisions:
         """Hold a write lock while a caller creates a task for the current immutable revision."""
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            project = db.execute('SELECT intent_id, revision, upload_id, lifecycle_state FROM projects WHERE id=?', (project_id,)).fetchone()
-            if project is not None and project['lifecycle_state'] != 'ACTIVE':
+            project = db.execute('SELECT intent_id, revision, upload_id, lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            if project is not None and not self._live(project):
                 raise Conflict('PROJECT_UNAVAILABLE')
             if project is None or project['intent_id'] != intent:
                 raise Conflict('INTENT_CONFLICT')
@@ -312,7 +335,7 @@ class LocalRevisions:
         """Durably fence project writes before a later cleanup coordinator removes data."""
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT lifecycle_state, expires_at, unixepoch() AS now FROM projects WHERE id=?',
+            row = db.execute('SELECT lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?',
                              (project_id,)).fetchone()
             if row is None:
                 return False
@@ -320,7 +343,7 @@ class LocalRevisions:
                 return True
             if row['lifecycle_state'] != 'ACTIVE':
                 return False
-            if only_if_expired and (row['expires_at'] is None or row['expires_at'] > row['now']):
+            if only_if_expired and (not row['expiry_enabled'] or row['expires_at'] is None or row['expires_at'] > row['now']):
                 return False
             db.execute("UPDATE projects SET lifecycle_state='DELETING', deleting_at=unixepoch() WHERE id=?", (project_id,))
             db.execute("INSERT OR IGNORE INTO retiring_uploads (upload_id, retired_at) "
@@ -331,7 +354,8 @@ class LocalRevisions:
 
     def project_active(self, project_id: str) -> bool:
         with self.connect() as db:
-            return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='ACTIVE'", (project_id,)).fetchone() is not None
+            return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='ACTIVE' "
+                              'AND (expiry_enabled=0 OR expires_at>unixepoch())', (project_id,)).fetchone() is not None
 
     def project_deleting(self, project_id: str) -> bool:
         with self.connect() as db:
@@ -344,7 +368,7 @@ class LocalRevisions:
 
     def upload_retiring(self, upload_id: str) -> bool:
         with self.connect() as db:
-            return db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone() is not None
+            return self._upload_unavailable(db, upload_id)
 
     def retired_upload_status(self, upload_id: str) -> str | None:
         with self.connect() as db:
@@ -397,7 +421,7 @@ class LocalRevisions:
         """Serialize new upload references with the last project's retirement."""
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+            if self._upload_unavailable(db, upload_id):
                 raise Conflict('UPLOAD_UNAVAILABLE')
             return callback()
 
@@ -413,9 +437,25 @@ class LocalRevisions:
         if not 1 <= limit <= 1000:
             raise ValueError('Invalid limit')
         with self.connect() as db:
-            rows = db.execute("SELECT id FROM projects WHERE lifecycle_state='ACTIVE' AND expires_at<=unixepoch() "
+            rows = db.execute("SELECT id FROM projects WHERE lifecycle_state='ACTIVE' AND expiry_enabled=1 AND expires_at<=unixepoch() "
                               'ORDER BY expires_at, rowid LIMIT ?', (limit,)).fetchall()
         return [row['id'] for row in rows]
+
+    def expire_due(self) -> int:
+        """Atomically fence due projects and retire uploads with no remaining live reference."""
+        with self.connect() as db:
+            due = db.execute("SELECT 1 FROM projects WHERE lifecycle_state='ACTIVE' AND expiry_enabled=1 "
+                             'AND expires_at<=unixepoch() LIMIT 1').fetchone()
+            if not due:
+                return 0
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute("UPDATE projects SET lifecycle_state='DELETING', deleting_at=unixepoch() "
+                                 "WHERE lifecycle_state='ACTIVE' AND expiry_enabled=1 AND expires_at<=unixepoch()").rowcount
+            db.execute("INSERT OR IGNORE INTO retiring_uploads (upload_id, retired_at) "
+                       "SELECT DISTINCT p.upload_id, unixepoch() FROM projects p "
+                       "WHERE p.lifecycle_state='DELETING' AND p.upload_id IS NOT NULL "
+                       "AND NOT EXISTS (SELECT 1 FROM projects a WHERE a.upload_id=p.upload_id AND a.lifecycle_state='ACTIVE')")
+            return changed
 
     def deletion_receipts(self, limit: int = 20) -> dict:
         if not 1 <= limit <= 100:

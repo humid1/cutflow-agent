@@ -480,6 +480,53 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.revisions = api.app.state.jobs = api.app.state.uploads = api.app.state.artifact_dir = None
 
+    def test_expiry_fences_requests_even_without_a_running_worker(self):
+        from workers.media.local_worker import cleanup_once
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.revisions = api.LocalRevisions(root / 'projects.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.artifact_dir = root / 'artifacts'
+            api.app.state.artifact_dir.mkdir()
+            try:
+                data = b'private media'
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+                api.app.state.uploads.append(upload, 0, data)
+                source = api.app.state.uploads.finish(upload)
+                p1 = api.app.state.revisions.create(self.data['sentences'], [], 45000, '', upload_id=upload)
+                p2 = api.app.state.revisions.create(self.data['sentences'], [], 45000, '', upload_id=upload)
+                job = api.app.state.jobs.create('preview', {'projectId': p1['id']})
+                analysis = api.app.state.jobs.create('analyze', {'uploadId': upload, 'topic': '主题'})
+                with api.app.state.revisions.connect() as db:
+                    db.execute('UPDATE projects SET expires_at=unixepoch()-1 WHERE id=?', (p1['id'],))
+                self.assertEqual(self.client.get(f"/api/local/projects/{p1['id']}").status_code, 404)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{job}').status_code, 404)
+                self.assertEqual(self.client.get(f"/api/local/projects/{p2['id']}").status_code, 200)
+                self.assertEqual(self.client.get(f'/api/local/uploads/{upload}/media').status_code, 200)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{analysis}').status_code, 200)
+                with api.app.state.revisions.connect() as db:
+                    db.execute('UPDATE projects SET expires_at=unixepoch()-1 WHERE id=?', (p2['id'],))
+                self.assertEqual(self.client.get(f'/api/local/uploads/{upload}/media').status_code, 404)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{analysis}').status_code, 404)
+                self.assertTrue(source.exists())  # Access is blocked before a worker cleans the bytes.
+                cleanup_once(api.app.state.uploads, api.app.state.jobs, api.app.state.artifact_dir, api.app.state.revisions)
+                self.assertFalse(source.exists())
+                receipts = self.client.get('/api/local/deletions').json()['deletions']
+                self.assertEqual({item['state'] for item in receipts}, {'RESIDUAL_REVIEW'})
+            finally:
+                api.app.state.revisions = api.app.state.jobs = api.app.state.uploads = api.app.state.artifact_dir = None
+
+    def test_lifecycle_failure_blocks_local_api_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'projects.sqlite')
+            try:
+                with patch.object(api.app.state.revisions, 'expire_due', side_effect=OSError('unavailable')):
+                    self.assertEqual(self.client.get('/api/local/projects').status_code, 503)
+                    self.assertEqual(self.client.get('/health').status_code, 200)
+            finally:
+                api.app.state.revisions = None
+
     def test_restore_history_creates_new_revision_and_rejects_stale_base(self):
         with tempfile.TemporaryDirectory() as tmp:
             api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'revisions.sqlite')

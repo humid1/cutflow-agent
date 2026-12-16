@@ -118,6 +118,11 @@ def run_loop(jobs: LocalJobs, stop: threading.Event, poll_seconds: float = 2, ar
 
 def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_dir: Path | None,
                  revisions: LocalRevisions | None = None) -> None:
+    if revisions is not None:
+        try:
+            revisions.expire_due()
+        except Exception:
+            logging.exception('Project expiry scan failed; will retry')
     if uploads is not None:
         try:
             uploads.cleanup_expired()

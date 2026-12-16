@@ -5,7 +5,7 @@ type Sentence = { id: string; startMs: number; endMs: number; text: string }
 type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
 type Diagnostics = { code: string; suggestions: { sentenceId: string; startMs: number; endMs: number; text: string }[]; scanTruncated: boolean }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
-type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null }
+type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null; expiresAt: number | null }
 type DeletionReceipt = { id: string; startedAt: number; state: 'CLEANING' | 'RESIDUAL_REVIEW' }
 type RevisionSummary = { revision: number; inMs: number; outMs: number; layout: string; restorable: boolean; restoredFromRevision: number | null }
 const topic = ref('')
@@ -284,6 +284,10 @@ async function confirmDeletion() {
 
 function updatedLabel(updatedAt: number | null) {
   return updatedAt ? new Date(updatedAt * 1000).toLocaleString() : '更新时间未知'
+}
+
+function expiryLabel(expiresAt: number | null) {
+  return expiresAt ? `到期：${new Date(expiresAt * 1000).toLocaleString()}` : '旧项目未启用自动到期'
 }
 
 async function restoreProject() {
@@ -1105,12 +1109,12 @@ async function submit() {
     <section class="card restore">
       <details>
         <summary>本地项目（{{ projects.length }}{{ projectsMore ? '+' : '' }}）</summary>
-        <p class="hint">项目保存在当前本地服务的数据库中。</p>
+        <p class="hint">新项目创建 7 天后撤销访问并进入清理；执行器需保持运行，历史残留仍需核验。旧项目不会自动启用此策略。</p>
         <p v-if="projectsMessage" class="warning" role="status">{{ projectsMessage }}</p>
         <p v-else-if="!projects.length && !projectsLoading" class="hint">还没有保存的项目。</p>
         <ul v-if="projects.length" class="project-list">
           <li v-for="project in projects" :key="project.id">
-            <div><strong>{{ project.topic || '未命名项目' }}</strong><p class="hint">第 {{ project.revision }} 版 · {{ updatedLabel(project.updatedAt) }}</p></div>
+            <div><strong>{{ project.topic || '未命名项目' }}</strong><p class="hint">第 {{ project.revision }} 版 · {{ updatedLabel(project.updatedAt) }}</p><p class="hint">{{ expiryLabel(project.expiresAt) }}</p></div>
             <div class="project-actions"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy || deleteBusy" @click="openProject(project.id)">打开</button>
               <button type="button" class="secondary danger" :disabled="saving || uploadBusy || analysisBusy || deleteBusy || projectsLoading" :aria-label="`清理项目 ${project.topic || project.id}`" @click="deleteTarget = project; deletionMessage = ''">清理</button></div>
           </li>
@@ -1151,7 +1155,7 @@ async function submit() {
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>
       <div class="range-summary" aria-live="polite"><p v-if="selectedRange.startMs !== undefined && selectedRange.endMs !== undefined && selectedRange.durationMs !== undefined">{{ preciseClock(selectedRange.startMs) }} — {{ preciseClock(selectedRange.endMs) }} · {{ secondsText(selectedRange.durationMs) }} 秒</p><p v-if="selectedRange.message" :class="selectedRange.valid ? 'warning' : 'error'">{{ selectedRange.message }}</p><p v-if="selectedRange.outsideEdits" class="warning">{{ selectedRange.outsideEdits }} 条已修改字幕在片段范围外，本次保存不会包含。</p></div>
       <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，可能遮挡画面。请在样片中检查，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
-    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !selectedRange.valid" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
+    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。新项目将在创建 7 天后撤销访问并进入清理。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !selectedRange.valid" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
       <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
     </section>
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>

@@ -14,6 +14,7 @@ CutFlow helps creators find a continuous clip in a Chinese spoken video, review 
 - Browse local project history, or restore a project or analysis task according to the most recent explicit action; click a candidate's timestamp to review its source audio. Switching projects or leaving unsaved content prompts a warning. A recovered analysis result is applied only when the user chooses to load it. Unsaved input is not restored on reload, and resuming an upload still requires selecting the original file again.
 - View processing stages and cancel analysis, preview and export tasks. Stages can be restored after a reload, and late results from cancelled jobs cannot be published.
 - Confirm a local project cleanup in two steps and view its pending or residual-review status. This does not establish that all copies have been erased.
+- New projects become inaccessible and enter cleanup seven days after creation; the list shows their expiry. Projects created before this upgrade are not automatically enrolled.
 
 Inputs must be MP4/MOV with one H.264 video track and one AAC audio track, 1–20 minutes long, at most 1 GiB and no larger than 1920×1080 in either orientation. Flagged HDR is unsupported. Only process media you have permission to use.
 
@@ -53,6 +54,8 @@ Open the local address printed by Vite. The API reference is available at `http:
 With `--artifacts`, new jobs keep analysis intermediates, render subtitles and outputs in that private directory. At startup and periodically while running, the worker removes identifiable stale task files while preserving files protected by an active lease and registered outputs. Unknown files, unmarked temporary directories from older versions, and ambiguous contents are left in place. Files in use are retried on a later sweep. This does not replace project deletion or full data-retention cleanup.
 
 With the same `--projects`, `--uploads` and `--artifacts` locations as the API, the worker processes internally pending-deletion projects: it waits for related executions to stop, removes identifiable job artifacts and database contents, and removes the original upload and related analyses when no active project references it. Unconfirmed exits, locked files or ambiguous ownership remain pending. The full deletion flow is not yet exposed because legacy temporary files, database journals and backups have not all been verified.
+
+The seven-day period for new projects starts at creation. New requests are denied after expiry, and the worker advances cleanup at startup and on its periodic scan. No files are processed while the worker is stopped, and responses that have already started are not interrupted. Projects created before this upgrade are not automatically expired; the project list shows this and they can be submitted for cleanup manually.
 
 ### Optional: local speech recognition
 

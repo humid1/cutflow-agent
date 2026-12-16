@@ -6,7 +6,7 @@ import sys
 
 from fastapi import FastAPI, HTTPException, Header, Request, Query
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import FileResponse
+from starlette.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
@@ -23,6 +23,16 @@ app.state.uploads = LocalUploads(Path(os.environ['CUTFLOW_UPLOAD_DIR'])) if os.g
 app.state.jobs = LocalJobs(Path(os.environ['CUTFLOW_JOBS_DB'])) if os.getenv('CUTFLOW_JOBS_DB') else None
 app.state.model = Path(os.environ['CUTFLOW_MODEL_DIR']).resolve() if os.getenv('CUTFLOW_MODEL_DIR') else None
 app.state.artifact_dir = Path(os.environ['CUTFLOW_ARTIFACT_DIR']).resolve() if os.getenv('CUTFLOW_ARTIFACT_DIR') else None
+
+
+@app.middleware('http')
+async def fence_expired_projects(request: Request, call_next):
+    if request.url.path.startswith('/api/local/') and app.state.revisions is not None:
+        try:
+            await run_in_threadpool(app.state.revisions.expire_due)
+        except Exception:
+            return JSONResponse(status_code=503, content={'detail': 'Project lifecycle storage unavailable'})
+    return await call_next(request)
 
 
 class TranscriptSentence(BaseModel):

@@ -294,6 +294,7 @@ class ProjectScrubTest(unittest.TestCase):
         pending = [{'id': str(index), 'uploadId': None} for index in range(151)]
         seen = []
         revisions = SimpleNamespace(
+            expire_due=lambda: 0,
             pending_deletions=lambda limit, offset: pending[offset:offset + limit],
             project_needs_scrub=lambda project_id: any(item['id'] == project_id for item in pending))
         uploads = SimpleNamespace(cleanup_expired=lambda: 0)
@@ -305,3 +306,12 @@ class ProjectScrubTest(unittest.TestCase):
             local_worker.cleanup_once(uploads, self.jobs, self.artifacts, revisions)
         self.assertEqual(len(seen), 151)
         self.assertEqual(len(set(seen)), 151)
+
+    def test_worker_expires_project_without_api_and_preserves_shared_source(self):
+        with self.revisions.connect() as db:
+            db.execute('UPDATE projects SET expires_at=unixepoch()-1 WHERE id=?', (self.first['id'],))
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        self.assertTrue(self.revisions.project_deleting(self.first['id']))
+        self.assertFalse(self.revisions.project_needs_scrub(self.first['id']))
+        self.assertTrue(self.revisions.project_active(self.second['id']))
+        self.assertTrue(self.source.exists())

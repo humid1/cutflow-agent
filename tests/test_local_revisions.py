@@ -244,3 +244,43 @@ class LocalRevisionsTest(unittest.TestCase):
             self.store.with_available_upload('upload', lambda: self.fail('callback invoked'))
         with self.assertRaisesRegex(module.Conflict, 'UPLOAD_UNAVAILABLE'):
             self.store.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}], [], 45000, '', upload_id='upload')
+
+    def test_expiry_fences_access_before_background_scan_and_preserves_shared_upload(self):
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}]
+        p1 = self.store.create(sentences, [], 45000, '', upload_id='asset')
+        p2 = self.store.create(sentences, [], 45000, '', upload_id='asset')
+        self.store.save(p1['id'], p1['intentId'], 0, 's1', 's1', [], 'contain')
+        with self.store.connect() as db:
+            db.execute('UPDATE projects SET expires_at=unixepoch()-1 WHERE id=?', (p1['id'],))
+        self.assertFalse(self.store.project_active(p1['id']))
+        self.assertIsNone(self.store.get_project(p1['id']))
+        self.assertIsNone(self.store.get(p1['id'], 1))
+        self.assertFalse(self.store.upload_retiring('asset'))
+        with self.assertRaisesRegex(module.Conflict, 'PROJECT_UNAVAILABLE'):
+            self.store.with_current_revision(p1['id'], p1['intentId'], 1, lambda *_: self.fail('callback invoked'))
+        self.assertEqual(self.store.expire_due(), 1)
+        self.assertFalse(self.store.upload_retiring('asset'))
+        with self.store.connect() as db:
+            db.execute('UPDATE projects SET expires_at=unixepoch()-1 WHERE id=?', (p2['id'],))
+        self.assertTrue(self.store.upload_retiring('asset'))
+        with self.assertRaisesRegex(module.Conflict, 'UPLOAD_UNAVAILABLE'):
+            self.store.with_available_upload('asset', lambda: self.fail('callback invoked'))
+        with self.assertRaisesRegex(module.Conflict, 'UPLOAD_UNAVAILABLE'):
+            self.store.create(sentences, [], 45000, '', upload_id='asset')
+        self.assertEqual(self.store.expire_due(), 1)
+        self.assertEqual(self.store.expire_due(), 0)
+        self.assertEqual(self.store.retired_upload_status('asset'), 'PENDING')
+
+    def test_existing_projects_are_not_silently_enrolled_on_upgrade(self):
+        path = Path(self.tmp.name) / 'pre-expiry.sqlite'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE projects (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, '
+                       'transcript TEXT NOT NULL, cues TEXT NOT NULL, duration_ms INTEGER NOT NULL, keyword TEXT NOT NULL, '
+                       'created_at INTEGER, expires_at INTEGER)')
+            db.execute("INSERT INTO projects VALUES ('old', 'intent', 0, '[]', '[]', 45000, '', 1, 2)")
+        db.close()
+        migrated = module.LocalRevisions(path)
+        self.assertEqual(migrated.expire_due(), 0)
+        self.assertTrue(migrated.project_active('old'))
+        self.assertIsNone(migrated.get_project('old')['expiresAt'])
+        self.assertFalse(migrated.begin_deletion('old', only_if_expired=True))
