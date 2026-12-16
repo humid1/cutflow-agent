@@ -20,6 +20,8 @@
 2. [第二轮 · 技术和异常路径](audits/02-technical.md)
 3. [第三轮 · 交付和一致性](audits/03-release.md)
 
+实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
+
 ## 立项时优先验证
 
 | 当前假设 | 需要的证据 | 推翻后的选择 |

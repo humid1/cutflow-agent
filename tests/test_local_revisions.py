@@ -1,6 +1,7 @@
 import importlib.util
 import tempfile
 import sqlite3
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -148,3 +149,68 @@ class LocalRevisionsTest(unittest.TestCase):
         self.assertFalse(self.store.list_projects(limit=1, offset=1)['hasMore'])
         self.store.save(self.project['id'], self.project['intentId'], 0, 's1', 's1', [], 'contain')
         self.assertEqual(self.store.list_projects(limit=1)['projects'][0]['id'], self.project['id'])
+
+    def test_deletion_fences_project_reads_writes_and_idempotent_retries(self):
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}]
+        p = self.store.create(sentences, [], 45000, '', request_key='create-key', upload_id='upload')
+        revision = self.store.save(p['id'], p['intentId'], 0, 's1', 's1', [], 'contain', request_key='save-key')
+        self.assertTrue(self.store.begin_deletion(p['id']))
+        self.assertTrue(self.store.begin_deletion(p['id']))
+        self.assertIsNone(self.store.get_project(p['id']))
+        self.assertIsNone(self.store.get(p['id'], revision['revision']))
+        self.assertIsNone(self.store.list_revisions(p['id']))
+        self.assertNotIn(p['id'], [item['id'] for item in self.store.list_projects()['projects']])
+        with self.assertRaisesRegex(module.Conflict, 'PROJECT_UNAVAILABLE'):
+            self.store.create(sentences, [], 45000, '', request_key='create-key', upload_id='upload')
+        with self.assertRaisesRegex(module.Conflict, 'PROJECT_UNAVAILABLE'):
+            self.store.save(p['id'], p['intentId'], 0, 's1', 's1', [], 'contain', request_key='save-key')
+        with self.assertRaisesRegex(module.Conflict, 'PROJECT_UNAVAILABLE'):
+            self.store.change_intent(p['id'], p['intentId'], '', request_key='intent-key')
+        with self.assertRaisesRegex(module.Conflict, 'PROJECT_UNAVAILABLE'):
+            self.store.with_current_revision(p['id'], p['intentId'], 1, lambda *_: self.fail('callback invoked'))
+        pending = self.store.pending_deletions()
+        self.assertEqual([(item['id'], item['uploadId']) for item in pending], [(p['id'], 'upload')])
+        self.assertIsNotNone(pending[0]['deletingAt'])
+        self.assertEqual(module.LocalRevisions(self.store.database).pending_deletions(), pending)
+
+    def test_expiry_is_recorded_and_transition_rechecks_deadline(self):
+        p = self.project
+        with self.store.connect() as db:
+            row = db.execute('SELECT created_at, expires_at FROM projects WHERE id=?', (p['id'],)).fetchone()
+        self.assertEqual(row['expires_at'] - row['created_at'], module.PROJECT_TTL_SECONDS)
+        self.assertNotIn(p['id'], self.store.expired_project_ids())
+        self.assertFalse(self.store.begin_deletion(p['id'], only_if_expired=True))
+        with self.store.connect() as db:
+            db.execute('UPDATE projects SET expires_at=unixepoch()-1 WHERE id=?', (p['id'],))
+        self.assertIn(p['id'], self.store.expired_project_ids())
+        self.assertTrue(self.store.begin_deletion(p['id'], only_if_expired=True))
+        self.assertNotIn(p['id'], self.store.expired_project_ids())
+        self.assertFalse(self.store.begin_deletion('not-found'))
+
+    def test_deletion_serializes_with_task_creation(self):
+        p = self.store.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}], [], 45000, '', upload_id='upload')
+        self.store.save(p['id'], p['intentId'], 0, 's1', 's1', [], 'contain')
+        inside, release, deleted = threading.Event(), threading.Event(), threading.Event()
+        def create_task():
+            def callback(*args):
+                inside.set()
+                if not release.wait(5):
+                    raise TimeoutError('test did not release callback')
+                return 'task-created'
+            return self.store.with_current_revision(p['id'], p['intentId'], 1, callback)
+        def delete():
+            result = self.store.begin_deletion(p['id'])
+            deleted.set()
+            return result
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            task = pool.submit(create_task)
+            self.assertTrue(inside.wait(5))
+            deletion = pool.submit(delete)
+            try:
+                self.assertFalse(deleted.wait(0.1))
+            finally:
+                release.set()
+            self.assertEqual(task.result(timeout=5), 'task-created')
+            self.assertTrue(deletion.result(timeout=5))
+        with self.assertRaisesRegex(module.Conflict, 'PROJECT_UNAVAILABLE'):
+            self.store.with_current_revision(p['id'], p['intentId'], 1, lambda *_: self.fail('callback invoked'))
