@@ -13,6 +13,7 @@ CutFlow helps creators find a continuous clip in a Chinese spoken video, review 
 - Change sentence boundaries, caption text and framing and see the clip duration immediately. Saving warns when edited captions fall outside the selected range. Restore an earlier revision for the same intent as a new revision, render a 540×960 preview and confirm a 1080×1920, 30 fps MP4 export.
 - Browse local project history, or restore a project or analysis task according to the most recent explicit action; click a candidate's timestamp to review its source audio. Switching projects or leaving unsaved content prompts a warning. A recovered analysis result is applied only when the user chooses to load it. Unsaved input is not restored on reload, and resuming an upload still requires selecting the original file again.
 - View processing stages and cancel analysis, preview and export tasks. Stages can be restored after a reload, and late results from cancelled jobs cannot be published.
+- Confirm a local project cleanup in two steps and view its pending or residual-review status. This does not establish that all copies have been erased.
 
 Inputs must be MP4/MOV with one H.264 video track and one AAC audio track, 1–20 minutes long, at most 1 GiB and no larger than 1920×1080 in either orientation. Flagged HDR is unsupported. Only process media you have permission to use.
 

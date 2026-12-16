@@ -416,3 +416,13 @@ class LocalRevisions:
             rows = db.execute("SELECT id FROM projects WHERE lifecycle_state='ACTIVE' AND expires_at<=unixepoch() "
                               'ORDER BY expires_at, rowid LIMIT ?', (limit,)).fetchall()
         return [row['id'] for row in rows]
+
+    def deletion_receipts(self, limit: int = 20) -> dict:
+        if not 1 <= limit <= 100:
+            raise ValueError('Invalid limit')
+        with self.connect() as db:
+            rows = db.execute("SELECT id, deleting_at, scrubbed_at FROM projects WHERE lifecycle_state='DELETING' "
+                              'ORDER BY deleting_at DESC, rowid DESC LIMIT ?', (limit + 1,)).fetchall()
+        return {'deletions': [{'id': row['id'], 'startedAt': row['deleting_at'],
+                               'state': 'RESIDUAL_REVIEW' if row['scrubbed_at'] is not None else 'CLEANING'}
+                              for row in rows[:limit]], 'hasMore': len(rows) > limit}

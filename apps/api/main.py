@@ -230,6 +230,25 @@ def list_local_projects(limit: int = Query(default=20, ge=1, le=100), offset: in
     return revision_store().list_projects(limit, offset)
 
 
+@app.get('/api/local/deletions')
+def list_local_deletions(limit: int = Query(default=20, ge=1, le=100)):
+    return revision_store().deletion_receipts(limit)
+
+
+@app.delete('/api/local/projects/{project_id}', status_code=202)
+def request_local_project_deletion(project_id: str, x_cutflow_confirm: str = Header(default='')):
+    if x_cutflow_confirm != 'delete':
+        raise HTTPException(status_code=422, detail={'code': 'CONFIRMATION_REQUIRED'})
+    revisions = revision_store()
+    job_store()
+    upload_store()
+    if app.state.artifact_dir is None:
+        raise HTTPException(status_code=503, detail='Local artifact storage is not configured')
+    if not revisions.begin_deletion(project_id):
+        raise HTTPException(status_code=404, detail='Project not found')
+    return {'id': project_id, 'state': 'DELETING'}
+
+
 @app.post('/api/local/projects/{project_id}/intent')
 def change_local_intent(project_id: str, request: LocalIntentRequest,
                         idempotency_key: str = Header(min_length=1, max_length=128)):

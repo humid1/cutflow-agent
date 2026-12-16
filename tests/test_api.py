@@ -449,6 +449,37 @@ class ApiTest(unittest.TestCase):
             finally:
                 api.app.state.revisions = None
 
+    def test_delete_requires_confirmation_and_reports_incomplete_cleanup(self):
+        from workers.media.local_worker import cleanup_once
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.revisions = api.LocalRevisions(root / 'projects.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.artifact_dir = None
+            try:
+                project = api.app.state.revisions.create(self.data['sentences'], [], 45000, '', topic='隐私主题')
+                url = f"/api/local/projects/{project['id']}"
+                self.assertEqual(self.client.delete(url).status_code, 422)
+                self.assertEqual(self.client.delete(url, headers={'X-Cutflow-Confirm': 'delete'}).status_code, 503)
+                self.assertEqual(self.client.get(url).status_code, 200)
+                api.app.state.artifact_dir = root / 'artifacts'
+                api.app.state.artifact_dir.mkdir()
+                accepted = self.client.delete(url, headers={'X-Cutflow-Confirm': 'delete'})
+                self.assertEqual(accepted.status_code, 202)
+                self.assertEqual(accepted.json()['state'], 'DELETING')
+                self.assertEqual(self.client.delete(url, headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+                self.assertEqual(self.client.get(url).status_code, 404)
+                receipt = self.client.get('/api/local/deletions').json()['deletions'][0]
+                self.assertEqual(receipt['state'], 'CLEANING')
+                self.assertNotIn('隐私主题', str(receipt))
+                cleanup_once(api.app.state.uploads, api.app.state.jobs, api.app.state.artifact_dir, api.app.state.revisions)
+                receipt = self.client.get('/api/local/deletions').json()['deletions'][0]
+                self.assertEqual(receipt['state'], 'RESIDUAL_REVIEW')
+                self.assertEqual(self.client.delete('/api/local/projects/missing', headers={'X-Cutflow-Confirm': 'delete'}).status_code, 404)
+            finally:
+                api.app.state.revisions = api.app.state.jobs = api.app.state.uploads = api.app.state.artifact_dir = None
+
     def test_restore_history_creates_new_revision_and_rejects_stale_base(self):
         with tempfile.TemporaryDirectory() as tmp:
             api.app.state.revisions = api.LocalRevisions(Path(tmp) / 'revisions.sqlite')

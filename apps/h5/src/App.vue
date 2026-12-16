@@ -6,6 +6,7 @@ type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number
 type Diagnostics = { code: string; suggestions: { sentenceId: string; startMs: number; endMs: number; text: string }[]; scanTruncated: boolean }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
 type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null }
+type DeletionReceipt = { id: string; startedAt: number; state: 'CLEANING' | 'RESIDUAL_REVIEW' }
 type RevisionSummary = { revision: number; inMs: number; outMs: number; layout: string; restorable: boolean; restoredFromRevision: number | null }
 const topic = ref('')
 const keyword = ref('')
@@ -75,6 +76,12 @@ const projects = ref<ProjectSummary[]>([])
 const projectsLoading = ref(false)
 const projectsMore = ref(false)
 const projectsMessage = ref('')
+const deletions = ref<DeletionReceipt[]>([])
+const deletionsMore = ref(false)
+const deletionsLoading = ref(false)
+const deletionMessage = ref('')
+const deleteTarget = ref<ProjectSummary | null>(null)
+const deleteBusy = ref(false)
 const history = ref<RevisionSummary[]>([])
 const historyLoading = ref(false)
 const historyMore = ref(false)
@@ -146,6 +153,7 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
 onMounted(() => {
   window.addEventListener('beforeunload', warnBeforeUnload)
   void loadProjects()
+  void loadDeletions()
   try {
     const projectId = localStorage.getItem(recentProjectKey)
     const analysisId = localStorage.getItem(recentAnalysisKey)
@@ -186,7 +194,7 @@ async function loadProjects(append = false) {
 }
 
 function openProject(id: string) {
-  if (saving.value || uploadBusy.value || analysisBusy.value || !id.trim()) return
+  if (saving.value || uploadBusy.value || analysisBusy.value || deleteBusy.value || !id.trim()) return
   const hasContent = !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value || uploadedId.value || localProject.value)
   if (hasContent && !window.confirm('读取项目会替换当前页面内容，未保存的修改将丢失。继续吗？')) return
   analysisGeneration++
@@ -197,6 +205,81 @@ function openProject(id: string) {
   }
   restoreId.value = id.trim()
   void restoreProject()
+}
+
+async function loadDeletions() {
+  if (deletionsLoading.value) return
+  deletionsLoading.value = true
+  try {
+    const response = await fetch('/api/local/deletions?limit=20')
+    if (!response.ok) throw new Error('无法读取清理状态。')
+    const result = await response.json()
+    deletions.value = result.deletions
+    deletionsMore.value = result.hasMore
+  } catch {
+    deletionMessage.value = '无法读取清理状态，请检查本地服务。'
+  } finally { deletionsLoading.value = false }
+}
+
+function forgetDeletedProject(id: string, inputSnapshot: number, editSnapshot: number, wasCurrent: boolean, sourceAtStart: string) {
+  if (localProject.value?.id === id) {
+    const unchanged = inputSnapshot === inputVersion && editSnapshot === editVersion
+    localProject.value = null
+    previewGeneration++; exportGeneration++; analysisGeneration++
+    window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); window.clearTimeout(analysisTimer)
+    previewJob.value = ''; previewReady.value = false; previewState.value = ''; pendingPreview = null
+    exportJob.value = ''; exportReady.value = false; exportState.value = ''; pendingExport = null
+    uploadedId.value = ''; recoveredAnalysis.value = null
+    if (unchanged) {
+      topic.value = ''; keyword.value = ''; duration.value = 45; transcript.value = ''
+      submittedSentences.value = []; candidates.value = null; diagnostics.value = null
+      firstId.value = ''; lastId.value = ''; captionEdits.value = {}
+      analysisJob.value = ''; analysisState.value = ''; restoreJobId.value = ''
+      selectedFile.value = null
+      if (videoFileInput.value) videoFileInput.value.value = ''
+      if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
+      mediaUrl.value = ''
+    } else {
+      saveMessage.value = '项目已进入清理；页面中后来修改的内容未保存。'
+    }
+    rememberUnsavedInput()
+  } else if (wasCurrent && !localProject.value && inputSnapshot !== inputVersion) {
+    if (uploadedId.value === sourceAtStart) uploadedId.value = ''
+    saveMessage.value = '项目已进入清理；页面中后来修改的内容未保存。'
+    rememberUnsavedInput()
+  }
+  if (restoreId.value.trim() === id) { restoreId.value = ''; restoreMessage.value = '' }
+  try {
+    if (localStorage.getItem(recentProjectKey) === id) localStorage.removeItem(recentProjectKey)
+    const stored = localStorage.getItem(recentActivityKey)
+    const activity = stored ? JSON.parse(stored) : null
+    if (activity?.type === 'project' && activity.id === id) rememberUnsavedInput()
+  } catch { /* Storage may be disabled or contain invalid data. */ }
+}
+
+async function confirmDeletion() {
+  const target = deleteTarget.value
+  if (!target || deleteBusy.value || saving.value || uploadBusy.value || analysisBusy.value) return
+  const inputSnapshot = inputVersion
+  const editSnapshot = editVersion
+  const wasCurrent = localProject.value?.id === target.id
+  const sourceAtStart = uploadedId.value
+  deleteBusy.value = true
+  deletionMessage.value = ''
+  try {
+    const response = await fetch(`/api/local/projects/${encodeURIComponent(target.id)}`, {
+      method: 'DELETE', headers: { 'X-Cutflow-Confirm': 'delete' }
+    })
+    if (!response.ok) throw new Error(response.status === 503 ? '清理存储未配置，请检查本地服务。' : '无法提交清理请求。')
+    forgetDeletedProject(target.id, inputSnapshot, editSnapshot, wasCurrent, sourceAtStart)
+    projects.value = projects.value.filter(project => project.id !== target.id)
+    deleteTarget.value = null
+    deletionMessage.value = '已撤销项目访问并提交清理；请保持执行器运行。'
+    await loadDeletions()
+    void loadProjects()
+  } catch (e) {
+    deletionMessage.value = e instanceof TypeError ? '请求结果未知，可再次确认提交并刷新清理状态。' : (e as Error).message
+  } finally { deleteBusy.value = false }
 }
 
 function updatedLabel(updatedAt: number | null) {
@@ -1019,7 +1102,38 @@ async function submit() {
   <main class="shell">
     <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span></header>
     <section class="intro"><p class="eyebrow">从一句话开始</p><h1>找到值得留下的片段</h1><p>告诉剪序你想讲什么，再用原文核对每一个候选。</p></section>
-    <section class="card restore"><details><summary>本地项目（{{ projects.length }}{{ projectsMore ? '+' : '' }}）</summary><p class="hint">项目保存在当前本地服务的数据库中。</p><p v-if="projectsMessage" class="warning" role="status">{{ projectsMessage }}</p><p v-else-if="!projects.length && !projectsLoading" class="hint">还没有保存的项目。</p><ul v-if="projects.length" class="project-list"><li v-for="project in projects" :key="project.id"><div><strong>{{ project.topic || '未命名项目' }}</strong><p class="hint">第 {{ project.revision }} 版 · {{ updatedLabel(project.updatedAt) }}</p></div><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="openProject(project.id)">打开</button></li></ul><button type="button" class="secondary" :disabled="projectsLoading" @click="loadProjects()">刷新列表</button> <button v-if="projectsMore" type="button" class="secondary" :disabled="projectsLoading" @click="loadProjects(true)">加载更多</button></details><label for="restore-id">按编号恢复项目</label><div class="row"><input id="restore-id" v-model="restoreId" placeholder="输入本地项目编号"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="openProject(restoreId)">读取项目</button></div><p v-if="restoreMessage" role="status" class="hint">{{ restoreMessage }}</p></section>
+    <section class="card restore">
+      <details>
+        <summary>本地项目（{{ projects.length }}{{ projectsMore ? '+' : '' }}）</summary>
+        <p class="hint">项目保存在当前本地服务的数据库中。</p>
+        <p v-if="projectsMessage" class="warning" role="status">{{ projectsMessage }}</p>
+        <p v-else-if="!projects.length && !projectsLoading" class="hint">还没有保存的项目。</p>
+        <ul v-if="projects.length" class="project-list">
+          <li v-for="project in projects" :key="project.id">
+            <div><strong>{{ project.topic || '未命名项目' }}</strong><p class="hint">第 {{ project.revision }} 版 · {{ updatedLabel(project.updatedAt) }}</p></div>
+            <div class="project-actions"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy || deleteBusy" @click="openProject(project.id)">打开</button>
+              <button type="button" class="secondary danger" :disabled="saving || uploadBusy || analysisBusy || deleteBusy || projectsLoading" :aria-label="`清理项目 ${project.topic || project.id}`" @click="deleteTarget = project; deletionMessage = ''">清理</button></div>
+          </li>
+        </ul>
+        <div v-if="deleteTarget" class="deletion-confirm" role="group" aria-labelledby="delete-title">
+          <strong id="delete-title">确认清理“{{ deleteTarget.topic || '未命名项目' }}”？</strong>
+          <p class="hint">确认后立即撤销访问；执行器会停止相关任务并清理已知数据。共享原片在其他活动项目使用时保留。旧版临时文件、日志和备份仍待核验，不能保证完全清除；已下载副本不会受影响。</p>
+          <button type="button" class="secondary danger" :disabled="deleteBusy" @click="confirmDeletion">{{ deleteBusy ? '提交中…' : '确认撤销访问并清理' }}</button>
+          <button type="button" class="secondary" :disabled="deleteBusy" @click="deleteTarget = null">取消</button>
+        </div>
+        <button type="button" class="secondary" :disabled="projectsLoading || deleteBusy" @click="loadProjects()">刷新列表</button>
+        <button v-if="projectsMore" type="button" class="secondary" :disabled="projectsLoading || deleteBusy" @click="loadProjects(true)">加载更多</button>
+      </details>
+      <details>
+        <summary>清理状态（{{ deletions.length }}{{ deletionsMore ? '+' : '' }}）</summary>
+        <p class="hint">执行器需保持运行。只显示最近 20 条记录，不代表完全删除。</p>
+        <ul v-if="deletions.length" class="deletion-list"><li v-for="item in deletions" :key="item.id"><span>项目 {{ item.id }}</span><strong>{{ item.state === 'CLEANING' ? '清理中' : '已处理已知数据，残留待核验' }}</strong></li></ul>
+        <p v-else-if="!deletionsLoading" class="hint">暂无清理记录。</p>
+        <button type="button" class="secondary" :disabled="deletionsLoading" @click="loadDeletions()">刷新清理状态</button>
+      </details>
+      <p v-if="deletionMessage" class="warning" role="status">{{ deletionMessage }}</p>
+      <label for="restore-id">按编号恢复项目</label><div class="row"><input id="restore-id" v-model="restoreId" placeholder="输入本地项目编号"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy || deleteBusy" @click="openProject(restoreId)">读取项目</button></div><p v-if="restoreMessage" role="status" class="hint">{{ restoreMessage }}</p>
+    </section>
     <div class="layout"><section class="card"><div class="section-head"><div><span class="step">01</span><h2>描述你的目标</h2></div><p>支持带时间码的逐句转写</p></div>
       <label for="video-file">选择视频 <small>选填</small></label><input id="video-file" ref="videoFileInput" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy" @change="selectVideo"><video v-if="sourceUrl" ref="video" class="player" :src="sourceUrl" controls playsinline preload="metadata" aria-label="原片播放器" @error="sourceError = '原片无法播放，请检查素材是否存在及浏览器是否支持该格式。'" @loadedmetadata="sourceError = ''"></video><p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p><label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label><button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button><progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" :readonly="!!localProject" maxlength="200" placeholder="例如：窗边布光" required>
