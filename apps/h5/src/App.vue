@@ -39,6 +39,23 @@ const firstId = ref('')
 const lastId = ref('')
 const layout = ref('contain')
 const captionEdits = ref<Record<string, string>>({})
+const selectedRange = computed(() => {
+  const sentences = submittedSentences.value
+  const first = sentences.findIndex(s => s.id === firstId.value)
+  const last = sentences.findIndex(s => s.id === lastId.value)
+  if (first < 0 || last < 0 || first > last) return { valid: false, message: '请选择顺序正确的首尾句。', outsideEdits: 0 }
+  const startMs = sentences[first]!.startMs
+  const endMs = sentences[last]!.endMs
+  const durationMs = endMs - startMs
+  const outsideEdits = sentences.filter((s, i) => (i < first || i > last) &&
+    captionEdits.value[s.id] !== undefined && captionEdits.value[s.id] !== s.text).length
+  if (durationMs < 20000 || durationMs > 75000) {
+    return { valid: false, startMs, endMs, durationMs, outsideEdits, message: '片段时长需在 20 至 75 秒之间。' }
+  }
+  const differenceMs = durationMs - duration.value * 1000
+  return { valid: true, startMs, endMs, durationMs, outsideEdits,
+    message: Math.abs(differenceMs) > 5000 ? `与目标相差 ${secondsText(Math.abs(differenceMs))} 秒，请检查切点。` : '' }
+})
 const validation = ref('')
 const validationError = ref('')
 const validating = ref(false)
@@ -364,8 +381,9 @@ async function createProject() {
 }
 async function saveRevision() {
   const project = localProject.value
-  if (!project || !firstId.value || saving.value) return
+  if (!project || !firstId.value || saving.value || !selectedRange.value.valid) return
   if (pendingRestore?.projectId === project.id) { saveMessage.value = '上次还原结果未知，请先重试还原。'; return }
+  if (selectedRange.value.outsideEdits && !window.confirm(`有 ${selectedRange.value.outsideEdits} 条已修改的字幕不在所选范围内，本次保存不会包含这些修改。继续吗？`)) return
   const sentences = submittedSentences.value
   const first = sentences.findIndex(s => s.id === firstId.value)
   const last = sentences.findIndex(s => s.id === lastId.value)
@@ -405,7 +423,7 @@ async function saveRevision() {
   } finally { saving.value = false }
 }
 async function validateEdit() {
-  if (!firstId.value || validating.value) return
+  if (!firstId.value || validating.value || !selectedRange.value.valid) return
   validating.value = true
   validationError.value = ''
   validation.value = ''
@@ -794,6 +812,15 @@ function clock(ms: number) {
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
 }
 
+function secondsText(ms: number) {
+  return (ms / 1000).toFixed(3).replace(/\.?0+$/, '')
+}
+
+function preciseClock(ms: number) {
+  const remainder = ms % 1000
+  return clock(ms) + (remainder ? `.${String(remainder).padStart(3, '0')}` : '')
+}
+
 async function submit() {
   error.value = ''
   candidates.value = null
@@ -834,8 +861,10 @@ async function submit() {
       <div v-else class="candidate-list"><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>
-    <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div><label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，可能遮挡画面。请在样片中检查，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
-    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本仅保存在已配置的本地数据库。修改目标或转写后需要创建新项目。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
+    <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>
+      <div class="range-summary" aria-live="polite"><p v-if="selectedRange.startMs !== undefined && selectedRange.endMs !== undefined && selectedRange.durationMs !== undefined">{{ preciseClock(selectedRange.startMs) }} — {{ preciseClock(selectedRange.endMs) }} · {{ secondsText(selectedRange.durationMs) }} 秒</p><p v-if="selectedRange.message" :class="selectedRange.valid ? 'warning' : 'error'">{{ selectedRange.message }}</p><p v-if="selectedRange.outsideEdits" class="warning">{{ selectedRange.outsideEdits }} 条已修改字幕在片段范围外，本次保存不会包含。</p></div>
+      <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，可能遮挡画面。请在样片中检查，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
+    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本仅保存在已配置的本地数据库。修改目标或转写后需要创建新项目。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !selectedRange.valid" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
       <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
     </section>
     <section v-if="localProject && localProject.revision > 0" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>

@@ -6,3 +6,4 @@
 :root .consent{display:flex;align-items:center;gap:8px;font-weight:400}.consent input{width:18px;height:18px;accent-color:#176b50}
 :root .download{display:inline-block;text-decoration:none}
 .restore summary{cursor:pointer;font-size:15px;font-weight:700;color:#176b50}.project-list{list-style:none;margin:8px 0 16px;padding:0}.project-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid #e4eae4}.project-list strong{font-size:14px;overflow-wrap:anywhere}.project-list p{margin:4px 0 0}.project-list button{flex-shrink:0}
+.range-summary{margin-top:16px;padding:12px 14px;background:#f4faf6;border-radius:10px;font-size:14px;color:#176b50}.range-summary p{margin:0;line-height:1.6}.range-summary p+p{margin-top:6px}
