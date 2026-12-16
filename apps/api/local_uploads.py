@@ -9,6 +9,10 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
+if __package__:
+    from .owner_scope import key_hash, require_owner_or_legacy, scoped_key, valid_owner
+else:
+    from owner_scope import key_hash, require_owner_or_legacy, scoped_key, valid_owner
 
 MAX_SIZE = 1024 ** 3
 MAX_CHUNK = 8 * 1024 * 1024
@@ -36,6 +40,9 @@ class LocalUploads:
             if 'expires_at' not in {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}:
                 db.execute('ALTER TABLE uploads ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0')
                 db.execute('UPDATE uploads SET expires_at=unixepoch()+? WHERE expires_at=0', (UPLOAD_TTL_SECONDS,))
+            if 'owner_id' not in {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}:
+                db.execute('ALTER TABLE uploads ADD COLUMN owner_id TEXT')
+            db.execute('CREATE INDEX IF NOT EXISTS uploads_owner_idx ON uploads(owner_id, id)')
 
     @contextmanager
     def connect(self):
@@ -53,28 +60,40 @@ class LocalUploads:
             raise UploadError('NOT_FOUND')
         return self.root / (upload_id + '.bin')
 
-    def create(self, size: int, digest: str, request_key: str | None = None) -> str:
+    def create(self, size: int, digest: str, request_key: str | None = None, owner_id: str | None = None) -> str:
         if type(size) is not int or not 0 < size <= MAX_SIZE or not re.fullmatch(r'[0-9a-f]{64}', digest):
             raise UploadError('INVALID_METADATA')
-        if request_key is not None and (not request_key.strip() or len(request_key) > 128):
-            raise UploadError('INVALID_METADATA')
+        try:
+            require_owner_or_legacy(owner_id)
+            request_key = scoped_key(request_key, owner_id, 'upload-request')
+        except ValueError as exc:
+            raise UploadError('INVALID_METADATA') from exc
         upload_id = uuid.uuid4().hex
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if request_key is not None:
-                key_hash = hashlib.sha256(request_key.encode('utf-8')).hexdigest()
-                if db.execute('SELECT 1 FROM retired_upload_request_keys WHERE key_hash=?', (key_hash,)).fetchone():
+                request_hash = key_hash(request_key)
+                if db.execute('SELECT 1 FROM retired_upload_request_keys WHERE key_hash=?', (request_hash,)).fetchone():
                     raise UploadError('UPLOAD_CLOSED')
                 old = db.execute('SELECT * FROM upload_requests WHERE request_key=?', (request_key,)).fetchone()
                 if old:
                     if old['size'] != size or old['digest'] != digest:
                         raise UploadError('IDEMPOTENCY_CONFLICT')
+                    existing = db.execute('SELECT owner_id FROM uploads WHERE id=?', (old['upload_id'],)).fetchone()
+                    if existing is None or existing['owner_id'] != owner_id:
+                        raise UploadError('IDEMPOTENCY_CONFLICT')
                     return old['upload_id']
-            db.execute('INSERT INTO uploads (id,size,digest,expires_at) VALUES (?,?,?,unixepoch()+?)',
-                       (upload_id, size, digest, UPLOAD_TTL_SECONDS))
+            db.execute('INSERT INTO uploads (id,size,digest,expires_at,owner_id) VALUES (?,?,?,unixepoch()+?,?)',
+                       (upload_id, size, digest, UPLOAD_TTL_SECONDS, owner_id))
             if request_key is not None:
                 db.execute('INSERT INTO upload_requests VALUES (?,?,?,?)', (request_key, size, digest, upload_id))
         return upload_id
+
+    def owned_by(self, upload_id: str, owner_id: str) -> bool:
+        if not valid_owner(upload_id) or not valid_owner(owner_id):
+            return False
+        with self.connect() as db:
+            return db.execute('SELECT 1 FROM uploads WHERE id=? AND owner_id=?', (upload_id, owner_id)).fetchone() is not None
 
     def status(self, upload_id: str) -> dict:
         self._path(upload_id)
@@ -191,9 +210,9 @@ class LocalUploads:
                     return False
                 path.unlink()
             for request in db.execute('SELECT request_key FROM upload_requests WHERE upload_id=?', (upload_id,)).fetchall():
-                key_hash = hashlib.sha256(request['request_key'].encode('utf-8')).hexdigest()
+                request_hash = key_hash(request['request_key'])
                 db.execute('INSERT OR IGNORE INTO retired_upload_request_keys (key_hash, retired_at) VALUES (?, unixepoch())',
-                           (key_hash,))
+                           (request_hash,))
             db.execute('DELETE FROM upload_requests WHERE upload_id=?', (upload_id,))
             db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
             return True

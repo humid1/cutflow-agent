@@ -8,6 +8,10 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+if __package__:
+    from .owner_scope import require_owner_or_legacy, scoped_key, valid_owner
+else:
+    from owner_scope import require_owner_or_legacy, scoped_key, valid_owner
 
 
 class LocalJobs:
@@ -36,6 +40,9 @@ class LocalJobs:
                 db.execute("ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'queued'")
                 db.execute("UPDATE jobs SET stage=CASE state WHEN 'RUNNING' THEN 'starting' WHEN 'SUCCEEDED' THEN 'completed' "
                            "WHEN 'FAILED' THEN 'failed' WHEN 'CANCELLED' THEN 'cancelled' ELSE 'queued' END")
+            if 'owner_id' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
+                db.execute('ALTER TABLE jobs ADD COLUMN owner_id TEXT')
+            db.execute('CREATE INDEX IF NOT EXISTS jobs_owner_idx ON jobs(owner_id, id)')
 
     @contextmanager
     def connect(self):
@@ -49,11 +56,14 @@ class LocalJobs:
             db.close()
 
     def create(self, kind: str, payload: dict, request_key: str | None = None, dedupe_key: str | None = None,
-               reusable=None) -> str:
+               reusable=None, owner_id: str | None = None) -> str:
         if kind not in ('analyze', 'preview', 'export'):
             raise ValueError('Unsupported job type')
-        if request_key is not None and (not request_key.strip() or len(request_key) > 128):
-            raise ValueError('Invalid request key')
+        require_owner_or_legacy(owner_id)
+        project_scope = payload.get('projectId') if kind in ('preview', 'export') and isinstance(payload, dict) else None
+        suffix = ':' + project_scope if valid_owner(project_scope) else ''
+        request_key = scoped_key(request_key, owner_id, 'job-request:' + kind + suffix)
+        dedupe_key = scoped_key(dedupe_key, owner_id, 'job-deduplication:' + kind + suffix)
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         digest = hashlib.sha256((kind + '\n' + encoded).encode('utf-8')).hexdigest()
         job_id = uuid.uuid4().hex
@@ -73,21 +83,32 @@ class LocalJobs:
                 if old:
                     if old['request_hash'] != digest:
                         raise ValueError('IDEMPOTENCY_CONFLICT')
-                    check_reusable(db.execute('SELECT * FROM jobs WHERE id=?', (old['job_id'],)).fetchone())
+                    previous = db.execute('SELECT * FROM jobs WHERE id=?', (old['job_id'],)).fetchone()
+                    if previous is None or previous['owner_id'] != owner_id:
+                        raise ValueError('IDEMPOTENCY_CONFLICT')
+                    check_reusable(previous)
                     return old['job_id']
             if dedupe_key is not None:
                 existing = db.execute('SELECT j.* FROM job_deduplication d JOIN jobs j ON j.id=d.job_id WHERE d.dedupe_key=?', (dedupe_key,)).fetchone()
+                if existing is not None and existing['owner_id'] != owner_id:
+                    raise ValueError('IDEMPOTENCY_CONFLICT')
                 if check_reusable(existing):
                     if request_key is not None:
                         db.execute('INSERT INTO job_requests VALUES (?, ?, ?)', (request_key, digest, existing['id']))
                     return existing['id']
-            db.execute('INSERT INTO jobs (id, kind, payload, state) VALUES (?, ?, ?, ?)',
-                       (job_id, kind, encoded, 'QUEUED'))
+            db.execute('INSERT INTO jobs (id, kind, payload, state, owner_id) VALUES (?, ?, ?, ?, ?)',
+                       (job_id, kind, encoded, 'QUEUED', owner_id))
             if request_key is not None:
                 db.execute('INSERT INTO job_requests VALUES (?, ?, ?)', (request_key, digest, job_id))
             if dedupe_key is not None:
                 db.execute('INSERT OR REPLACE INTO job_deduplication VALUES (?, ?)', (dedupe_key, job_id))
         return job_id
+
+    def owned_by(self, job_id: str, owner_id: str) -> bool:
+        if not valid_owner(job_id) or not valid_owner(owner_id):
+            return False
+        with self.connect() as db:
+            return db.execute('SELECT 1 FROM jobs WHERE id=? AND owner_id=?', (job_id, owner_id)).fetchone() is not None
 
     def claim(self, lease_seconds: int = 60, kind: str | None = None) -> dict | None:
         if lease_seconds <= 0:
@@ -103,8 +124,11 @@ class LocalJobs:
             db.execute("UPDATE jobs SET state='RUNNING', stage='starting', result=NULL, attempt=attempt+1, token=?, lease_until=unixepoch()+? WHERE id=?",
                        (token, lease_seconds, row['id']))
             db.execute('INSERT INTO job_executions (job_id, token) VALUES (?, ?)', (row['id'], token))
-            return {'id': row['id'], 'kind': row['kind'], 'payload': json.loads(row['payload']),
-                    'attempt': row['attempt'] + 1, 'token': token}
+            claim = {'id': row['id'], 'kind': row['kind'], 'payload': json.loads(row['payload']),
+                     'attempt': row['attempt'] + 1, 'token': token}
+            if row['owner_id'] is not None:
+                claim['ownerId'] = row['owner_id']
+            return claim
 
     @staticmethod
     def _reap(db: sqlite3.Connection) -> int:

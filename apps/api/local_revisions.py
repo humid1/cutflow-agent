@@ -12,6 +12,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
 from edit import build_edit
 from planner import Sentence
+if __package__:
+    from .owner_scope import key_hash, require_owner_or_legacy, scoped_key, valid_owner
+else:
+    from owner_scope import key_hash, require_owner_or_legacy, scoped_key, valid_owner
 
 
 class Conflict(ValueError):
@@ -82,10 +86,13 @@ class LocalRevisions:
                 db.execute('ALTER TABLE projects ADD COLUMN deleting_at INTEGER')
             if 'scrubbed_at' not in columns:
                 db.execute('ALTER TABLE projects ADD COLUMN scrubbed_at INTEGER')
+            if 'owner_id' not in columns:
+                db.execute('ALTER TABLE projects ADD COLUMN owner_id TEXT')
             if 'cleaned_at' not in {row['name'] for row in db.execute('PRAGMA table_info(retiring_uploads)')}:
                 db.execute('ALTER TABLE retiring_uploads ADD COLUMN cleaned_at INTEGER')
             db.execute('CREATE INDEX IF NOT EXISTS projects_updated_idx ON projects(updated_at DESC)')
             db.execute('CREATE INDEX IF NOT EXISTS projects_lifecycle_idx ON projects(lifecycle_state, expires_at)')
+            db.execute('CREATE INDEX IF NOT EXISTS projects_owner_idx ON projects(owner_id, id)')
             db.execute("INSERT OR IGNORE INTO retiring_uploads (upload_id, retired_at) "
                        "SELECT DISTINCT p.upload_id, unixepoch() FROM projects p "
                        "WHERE p.lifecycle_state='DELETING' AND p.upload_id IS NOT NULL "
@@ -119,9 +126,9 @@ class LocalRevisions:
 
     def create(self, sentences: list[dict], cues: list[dict], duration_ms: int, keyword: str,
                request_key: str | None = None, topic: str = '', target_sec: int = 45,
-               upload_id: str | None = None) -> dict:
-        if request_key is not None and (not request_key.strip() or len(request_key) > 128):
-            raise ValueError('Invalid request key')
+               upload_id: str | None = None, owner_id: str | None = None) -> dict:
+        require_owner_or_legacy(owner_id)
+        request_key = scoped_key(request_key, owner_id, 'project-request')
         payload = {'sentences': sentences, 'cues': cues, 'durationMs': duration_ms, 'keyword': keyword}
         if topic or target_sec != 45:
             payload.update({'topic': topic, 'targetSec': target_sec})
@@ -133,27 +140,35 @@ class LocalRevisions:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if request_key is not None:
-                key_hash = hashlib.sha256(request_key.encode('utf-8')).hexdigest()
-                if db.execute('SELECT 1 FROM deleted_project_request_keys WHERE key_hash=?', (key_hash,)).fetchone():
+                request_hash = key_hash(request_key)
+                if db.execute('SELECT 1 FROM deleted_project_request_keys WHERE key_hash=?', (request_hash,)).fetchone():
                     raise Conflict('IDEMPOTENCY_EXPIRED')
                 old = db.execute('SELECT * FROM project_requests WHERE request_key=?', (request_key,)).fetchone()
                 if old:
                     if old['request_hash'] != digest:
                         raise Conflict('IDEMPOTENCY_CONFLICT')
-                    state = db.execute('SELECT lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?', (old['project_id'],)).fetchone()
+                    state = db.execute('SELECT lifecycle_state, expiry_enabled, expires_at, owner_id, unixepoch() AS now FROM projects WHERE id=?', (old['project_id'],)).fetchone()
                     if not self._live(state):
                         raise Conflict('PROJECT_UNAVAILABLE')
+                    if state['owner_id'] != owner_id:
+                        raise Conflict('IDEMPOTENCY_CONFLICT')
                     if upload_id is not None and self._upload_unavailable(db, upload_id):
                         raise Conflict('UPLOAD_UNAVAILABLE')
                     return {'id': old['project_id'], 'intentId': old['intent_id'], 'revision': 0}
             if upload_id is not None and self._upload_unavailable(db, upload_id):
                 raise Conflict('UPLOAD_UNAVAILABLE')
-            db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec, upload_id, created_at, updated_at, expires_at, expiry_enabled) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch(), unixepoch()+?, 1)',
+            db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec, upload_id, created_at, updated_at, expires_at, expiry_enabled, owner_id) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch(), unixepoch()+?, 1, ?)',
                        (project_id, intent_id, json.dumps(sentences, ensure_ascii=False),
-                        json.dumps(cues, ensure_ascii=False), duration_ms, keyword, topic, target_sec, upload_id, PROJECT_TTL_SECONDS))
+                        json.dumps(cues, ensure_ascii=False), duration_ms, keyword, topic, target_sec, upload_id, PROJECT_TTL_SECONDS, owner_id))
             if request_key is not None:
                 db.execute('INSERT INTO project_requests VALUES (?, ?, ?, ?)', (request_key, digest, project_id, intent_id))
         return {'id': project_id, 'intentId': intent_id, 'revision': 0}
+
+    def owned_by(self, project_id: str, owner_id: str) -> bool:
+        if not valid_owner(project_id) or not valid_owner(owner_id):
+            return False
+        with self.connect() as db:
+            return db.execute('SELECT 1 FROM projects WHERE id=? AND owner_id=?', (project_id, owner_id)).fetchone() is not None
 
     def change_intent(self, project_id: str, base_intent: str, keyword: str,
                       topic: str | None = None, target_sec: int | None = None,
@@ -407,9 +422,9 @@ class LocalRevisions:
                                                       (upload_id,)).fetchone():
                     return False
             for row in db.execute('SELECT request_key FROM project_requests WHERE project_id=?', (project_id,)).fetchall():
-                key_hash = hashlib.sha256(row['request_key'].encode('utf-8')).hexdigest()
+                request_hash = key_hash(row['request_key'])
                 db.execute('INSERT OR IGNORE INTO deleted_project_request_keys (key_hash, deleted_at) VALUES (?, unixepoch())',
-                           (key_hash,))
+                           (request_hash,))
             for table in ('revision_requests', 'intent_requests', 'revisions', 'project_requests'):
                 db.execute(f'DELETE FROM {table} WHERE project_id=?', (project_id,))
             db.execute("UPDATE projects SET scrubbed_at=unixepoch(), intent_id='', revision=0, "
