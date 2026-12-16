@@ -32,6 +32,8 @@ $env:CUTFLOW_LOCAL_DB = Join-Path $work 'projects.sqlite'
 $env:CUTFLOW_JOBS_DB = Join-Path $work 'jobs.sqlite'
 $env:CUTFLOW_UPLOAD_DIR = Join-Path $work 'uploads'
 $env:CUTFLOW_ARTIFACT_DIR = Join-Path $work 'artifacts'
+# Optional: enable invitation sessions and owner-filtered resources; omit for unauthenticated local mode
+$env:CUTFLOW_AUTH_DB = Join-Path $work 'auth.sqlite'
 .venv/Scripts/python -m uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -97,7 +99,7 @@ It uploads, analyzes, selects, previews and exports using temporary storage, whi
 
 ## Current limitations
 
-The API has no sign-in, account isolation or access control. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication; analysis, rendering and verification subprocesses stop after the worker observes cancellation or a lost lease. Analysis jobs without `--artifacts` and older versions can leave system temporary files after forced termination; automatic cleanup only runs while the worker is running. Candidate selection uses literal transcript rules rather than semantic understanding. Similarity clues cover normalized alphanumeric phrases of 2–24 characters and scan at most 50,000 characters; they may be irrelevant or incomplete. Long captions need manual review. Internal subtitle timing uses 10 ms precision; captions shorter than 10 ms after clipping are rejected.
+Without `CUTFLOW_AUTH_DB` the API has no sign-in, account isolation or access control. Setting it enables invitation sessions, CSRF and same-origin checks, and per-account resource filtering, but invitations can only be created through internal storage primitives: there is no issuance/revocation endpoint, rate limiting, audit log, HTTPS deployment configuration or cross-database atomic transaction yet. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication; analysis, rendering and verification subprocesses stop after the worker observes cancellation or a lost lease. Analysis jobs without `--artifacts` and older versions can leave system temporary files after forced termination; automatic cleanup only runs while the worker is running. Candidate selection uses literal transcript rules rather than semantic understanding. Similarity clues cover normalized alphanumeric phrases of 2–24 characters and scan at most 50,000 characters; they may be irrelevant or incomplete. Long captions need manual review. Internal subtitle timing uses 10 ms precision; captions shorter than 10 ms after clipping are rejected.
 
 | Path | Purpose |
 | --- | --- |

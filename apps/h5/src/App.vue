@@ -123,6 +123,64 @@ let editVersion = 0
 const recentProjectKey = 'cutflow.local.recentProject'
 const recentAnalysisKey = 'cutflow.local.recentAnalysis'
 const recentActivityKey = 'cutflow.local.recentActivity'
+const authRequired = ref(false)
+const authenticated = ref(false)
+const authBusy = ref(false)
+const invitation = ref('')
+const authMessage = ref('')
+
+function csrfToken() {
+  const match = document.cookie.match(/(?:^|; )cutflow_csrf=([^;]+)/)
+  return match ? decodeURIComponent(match[1]) : ''
+}
+
+async function apiFetch(input: RequestInfo | URL, init?: RequestInit) {
+  const method = (init?.method || 'GET').toUpperCase()
+  const headers = new Headers(init?.headers)
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const token = csrfToken()
+    if (token) headers.set('X-Cutflow-CSRF', token)
+  }
+  const response = await fetch(input, { ...init, headers, credentials: 'same-origin' })
+  if (response.status === 401) {
+    authRequired.value = true
+    authenticated.value = false
+  }
+  return response
+}
+
+async function checkSession() {
+  try {
+    const response = await fetch('/api/local/session', { credentials: 'same-origin' })
+    if (response.ok) {
+      const session = await response.json()
+      authRequired.value = session.authRequired === true
+      authenticated.value = session.authenticated === true
+    }
+  } catch { /* Local mode continues without session discovery. */ }
+}
+
+async function submitInvitation() {
+  if (authBusy.value || !invitation.value.trim()) { authMessage.value = '请输入邀请码。'; return }
+  authBusy.value = true
+  authMessage.value = ''
+  try {
+    const response = await fetch('/api/local/session', { method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invitation: invitation.value.trim() }) })
+    if (!response.ok) throw new Error('邀请码无效、已使用或已过期。')
+    invitation.value = ''
+    authenticated.value = true
+    await startWorkspace()
+  } catch (e) {
+    authMessage.value = e instanceof TypeError ? '无法连接本地服务。' : (e as Error).message
+  } finally { authBusy.value = false }
+}
+
+async function logout() {
+  try { await apiFetch('/api/local/session', { method: 'DELETE' }) } catch { /* Local session may already be gone. */ }
+  authenticated.value = false
+  authMessage.value = ''
+}
 
 function rememberProject(id: string) {
   try {
@@ -154,11 +212,8 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
   }
 }
 
-onMounted(() => {
-  window.addEventListener('beforeunload', warnBeforeUnload)
-  void loadProjects()
-  void loadDeletions()
-  void loadCapabilities()
+async function startWorkspace() {
+  await Promise.all([loadProjects(), loadDeletions(), loadCapabilities()])
   try {
     const projectId = localStorage.getItem(recentProjectKey)
     const analysisId = localStorage.getItem(recentAnalysisKey)
@@ -180,11 +235,17 @@ onMounted(() => {
     }
     if (!restoreJobId.value && analysisId && /^[a-f0-9]{32}$/.test(analysisId)) restoreJobId.value = analysisId
   } catch { /* Manual project recovery remains available. */ }
+}
+
+onMounted(async () => {
+  window.addEventListener('beforeunload', warnBeforeUnload)
+  await checkSession()
+  if (!authRequired.value || authenticated.value) await startWorkspace()
 })
 
 async function loadCapabilities() {
   try {
-    const response = await fetch('/api/local/capabilities')
+    const response = await apiFetch('/api/local/capabilities')
     if (response.ok) rerankConfigured.value = (await response.json()).rerankConfigured === true
   } catch { /* Rules remain available when capability discovery fails. */ }
 }
@@ -208,7 +269,7 @@ async function loadProjects(append = false) {
   projectsMessage.value = ''
   try {
     const offset = append ? projects.value.length : 0
-    const response = await fetch(`/api/local/projects?limit=20&offset=${offset}`)
+    const response = await apiFetch(`/api/local/projects?limit=20&offset=${offset}`)
     if (!response.ok) throw new Error('无法读取项目列表，请检查本地数据库配置。')
     const result = await response.json()
     projects.value = append ? [...projects.value, ...result.projects] : result.projects
@@ -236,7 +297,7 @@ async function loadDeletions() {
   if (deletionsLoading.value) return
   deletionsLoading.value = true
   try {
-    const response = await fetch('/api/local/deletions?limit=20')
+    const response = await apiFetch('/api/local/deletions?limit=20')
     if (!response.ok) throw new Error('无法读取清理状态。')
     const result = await response.json()
     deletions.value = result.deletions
@@ -292,7 +353,7 @@ async function confirmDeletion() {
   deleteBusy.value = true
   deletionMessage.value = ''
   try {
-    const response = await fetch(`/api/local/projects/${encodeURIComponent(target.id)}`, {
+    const response = await apiFetch(`/api/local/projects/${encodeURIComponent(target.id)}`, {
       method: 'DELETE', headers: { 'X-Cutflow-Confirm': 'delete' }
     })
     if (!response.ok) throw new Error(response.status === 503 ? '清理存储未配置，请检查本地服务。' : '无法提交清理请求。')
@@ -324,7 +385,7 @@ async function restoreProject() {
   const analysisSnapshot = analysisGeneration
   const requestedId = restoreId.value.trim()
   try {
-    const response = await fetch(`/api/local/projects/${encodeURIComponent(requestedId)}`)
+    const response = await apiFetch(`/api/local/projects/${encodeURIComponent(requestedId)}`)
     if (!response.ok) throw new Error(response.status === 404 ? '找不到该本地项目。' : '无法读取本地项目，请检查数据库配置。')
     const project = await response.json()
     if (snapshot !== inputVersion || editSnapshot !== editVersion || analysisSnapshot !== analysisGeneration ||
@@ -389,7 +450,7 @@ async function restoreProject() {
 
 async function restoreProjectJobs(id: string, intentId: string, revision: number, editSnapshot: number) {
   try {
-    const response = await fetch(`/api/local/projects/${encodeURIComponent(id)}/jobs`)
+    const response = await apiFetch(`/api/local/projects/${encodeURIComponent(id)}/jobs`)
     if (!response.ok) return
     const result = await response.json()
     if (localProject.value?.id !== id || localProject.value.intentId !== intentId ||
@@ -424,7 +485,7 @@ async function loadHistory(append = false) {
   historyLoading.value = true
   try {
     const offset = append ? history.value.length : 0
-    const response = await fetch(`/api/local/projects/${encodeURIComponent(project.id)}/revisions?limit=20&offset=${offset}`)
+    const response = await apiFetch(`/api/local/projects/${encodeURIComponent(project.id)}/revisions?limit=20&offset=${offset}`)
     if (!response.ok) throw new Error('无法读取版本历史。')
     const result = await response.json()
     if (generation !== historyGeneration) return
@@ -458,7 +519,7 @@ async function restoreHistory() {
   saving.value = true
   historyMessage.value = ''
   try {
-    const response = await fetch(`/api/local/projects/${encodeURIComponent(project.id)}/revisions/restore`, {
+    const response = await apiFetch(`/api/local/projects/${encodeURIComponent(project.id)}/revisions/restore`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingRestore.key }, body: pendingRestore.body })
     const result = await response.json()
     if (!response.ok) {
@@ -573,7 +634,7 @@ async function updateProjectIntent() {
   saving.value = true
   intentMessage.value = ''
   try {
-    const response = await fetch(`/api/local/projects/${encodeURIComponent(projectId)}/intent`, {
+    const response = await apiFetch(`/api/local/projects/${encodeURIComponent(projectId)}/intent`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingIntent.key }, body: pendingIntent.body })
     if (response.status >= 500) { intentMessage.value = '更新结果未知，请保持原目标并重试。'; return }
     if (!response.ok) {
@@ -616,7 +677,7 @@ async function createProject() {
     const body = JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value, topic: topic.value, targetSec: duration.value,
       uploadId: uploadedId.value || null, sentences, cues: sentences })
     pendingCreate ??= { key: crypto.randomUUID(), body }
-    const response = await fetch('/api/local/projects', { method: 'POST',
+    const response = await apiFetch('/api/local/projects', { method: 'POST',
       body: pendingCreate.body, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingCreate.key } })
     if (!response.ok) throw new Error(response.status === 503 ? '本地版本存储尚未配置。' : '创建失败，请检查转写。')
     const project = await response.json()
@@ -652,7 +713,7 @@ async function saveRevision() {
   const snapshot = inputVersion
   const editSnapshot = editVersion
   try {
-    const response = await fetch(`/api/local/projects/${project.id}/revisions`, { method: 'POST',
+    const response = await apiFetch(`/api/local/projects/${project.id}/revisions`, { method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingSave.key }, body: pendingSave.body })
     const result = await response.json()
     if (snapshot !== inputVersion) return
@@ -687,7 +748,7 @@ async function validateEdit() {
   const overrides = sentences.filter((s, i) => i >= first && i <= last && captionEdits.value[s.id] !== s.text)
     .map(s => ({ cueId: s.id, text: captionEdits.value[s.id] }))
   try {
-    const response = await fetch('/api/local/edit/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const response = await apiFetch('/api/local/edit/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), firstSentenceId: firstId.value, lastSentenceId: lastId.value,
         requiredKeyword: keyword.value, layout: layout.value, sentences, cues: sentences.map(s => ({ ...s })), captionOverrides: overrides }) })
     const result = await response.json()
@@ -753,7 +814,7 @@ async function uploadVideo() {
     let id = session.id ?? null
     let offset = 0
     if (id) {
-      const status = await fetch(`/api/local/uploads/${id}`)
+      const status = await apiFetch(`/api/local/uploads/${id}`)
       if (status.status === 404 || status.status === 410) { localStorage.removeItem(key); id = null; session = { key: crypto.randomUUID() } }
       else if (!status.ok) throw new Error('无法读取上传进度。')
       else {
@@ -765,7 +826,7 @@ async function uploadVideo() {
     }
     if (!id) {
       localStorage.setItem(key, JSON.stringify(session))
-      const response = await fetch('/api/local/uploads', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': session.key },
+      const response = await apiFetch('/api/local/uploads', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': session.key },
         body: JSON.stringify({ size: file.size, sha256: digest }) })
       if (response.status === 404 || response.status === 410) { localStorage.removeItem(key); throw new Error('上传会话已失效，请重试重新开始。') }
       if (!response.ok) throw new Error(response.status === 503 ? '本地上传存储尚未配置。' : '创建上传会话失败。')
@@ -778,18 +839,18 @@ async function uploadVideo() {
     while (offset < file.size) {
       uploadMessage.value = `正在上传 ${Math.round(offset / file.size * 100)}%`
       uploadProgress.value = Math.round(offset / file.size * 100)
-      const response = await fetch(`/api/local/uploads/${id}`, { method: 'PATCH',
+      const response = await apiFetch(`/api/local/uploads/${id}`, { method: 'PATCH',
         headers: { 'Content-Type': 'application/octet-stream', 'Upload-Offset': String(offset) }, body: file.slice(offset, offset + 4 * 1024 * 1024) })
       if (!response.ok) throw new Error(response.status === 409 ? '上传偏移已变化，请重试以恢复进度。' : '上传中断，请重试以恢复进度。')
       offset = (await response.json()).offset
     }
     uploadProgress.value = 100
     uploadMessage.value = '正在检查媒体格式…'
-    const finish = await fetch(`/api/local/uploads/${id}/finish`, { method: 'POST' })
+    const finish = await apiFetch(`/api/local/uploads/${id}/finish`, { method: 'POST' })
     if (!finish.ok) {
       const result = await finish.json()
       if (finish.status === 422) {
-        const discarded = await fetch(`/api/local/uploads/${id}`, { method: 'DELETE' })
+        const discarded = await apiFetch(`/api/local/uploads/${id}`, { method: 'DELETE' })
         if (discarded.ok || discarded.status === 404) localStorage.removeItem(key)
       }
       throw new Error(result.detail?.message || '素材检查失败，请确认文件格式。')
@@ -813,13 +874,13 @@ function taskStage(stage: string, kind: 'analyze' | 'preview' | 'export') {
 async function pollExport(jobId: string, generation: number, revision: number) {
   window.clearTimeout(exportTimer)
   try {
-    const response = await fetch(`/api/local/jobs/${jobId}`)
+    const response = await apiFetch(`/api/local/jobs/${jobId}`)
     if (!response.ok) throw new Error('无法读取导出状态。')
     const job = await response.json()
     if (generation !== exportGeneration) return
     exportJobStatus.value = job.state
     if (job.state === 'SUCCEEDED') {
-      const media = await fetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
+      const media = await apiFetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
       if (generation !== exportGeneration) return
       if (!media.ok) { exportState.value = '成片文件无法读取，请重新导出。'; return }
       exportReady.value = true; exportState.value = `第 ${revision} 版导出完成。`; return
@@ -849,7 +910,7 @@ async function requestExport() {
   const revision = project.revision
   window.clearTimeout(exportTimer)
   try {
-    const response = await fetch(`/api/local/projects/${project.id}/exports`, { method: 'POST',
+    const response = await apiFetch(`/api/local/projects/${project.id}/exports`, { method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingExport.key }, body: pendingExport.body })
     const result = await response.json()
     if (generation !== exportGeneration) return
@@ -872,13 +933,13 @@ async function pollPreview(jobId: string, generation: number, revision: number) 
   window.clearTimeout(previewTimer)
   if (savedEditVersion !== editVersion) { previewState.value = '请先保存当前编辑内容。'; return }
   try {
-    const response = await fetch(`/api/local/jobs/${jobId}`)
+    const response = await apiFetch(`/api/local/jobs/${jobId}`)
     if (!response.ok) throw new Error('无法读取样片任务。')
     const job = await response.json()
     if (generation !== previewGeneration || localProject.value?.revision !== revision || savedEditVersion !== editVersion) return
     previewJobStatus.value = job.state
     if (job.state === 'SUCCEEDED') {
-      const media = await fetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
+      const media = await apiFetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
       if (generation !== previewGeneration || localProject.value?.revision !== revision || savedEditVersion !== editVersion) return
       if (!media.ok) { previewState.value = '样片文件无法读取，请重新生成。'; return }
       previewReady.value = true; previewState.value = `第 ${revision} 版样片已就绪。`; return
@@ -904,7 +965,7 @@ async function requestPreview() {
   window.clearTimeout(previewTimer)
   previewReady.value = false
   try {
-    const response = await fetch(`/api/local/projects/${project.id}/previews`, { method: 'POST',
+    const response = await apiFetch(`/api/local/projects/${project.id}/previews`, { method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingPreview.key }, body })
     const result = await response.json()
     if (generation !== previewGeneration) return
@@ -936,10 +997,10 @@ async function cancelMediaJob(kind: 'preview' | 'export') {
     ? generation === previewGeneration && previewJob.value === jobId
     : generation === exportGeneration && exportJob.value === jobId
   try {
-    const response = await fetch(`/api/local/jobs/${jobId}/cancel`, { method: 'POST' })
+    const response = await apiFetch(`/api/local/jobs/${jobId}/cancel`, { method: 'POST' })
     if (!isCurrent()) return
     if (response.status === 409) {
-      const latestResponse = await fetch(`/api/local/jobs/${jobId}`)
+      const latestResponse = await apiFetch(`/api/local/jobs/${jobId}`)
       if (!latestResponse.ok) throw new Error('无法读取任务状态。')
       const latest = await latestResponse.json()
       if (!isCurrent()) return
@@ -963,7 +1024,7 @@ async function cancelMediaJob(kind: 'preview' | 'export') {
 async function pollAnalysis(jobId: string, generation: number, inputSnapshot: number, recovered = false) {
   window.clearTimeout(analysisTimer)
   try {
-    const response = await fetch(`/api/local/jobs/${jobId}`)
+    const response = await apiFetch(`/api/local/jobs/${jobId}`)
     if (!response.ok) throw new Error('任务状态读取失败。')
     const job = await response.json()
     if (generation !== analysisGeneration) return
@@ -1047,7 +1108,7 @@ async function startAnalysis() {
   const inputSnapshot = inputVersion
   window.clearTimeout(analysisTimer)
   try {
-    const response = await fetch('/api/local/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingAnalysis.key }, body })
+    const response = await apiFetch('/api/local/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingAnalysis.key }, body })
     if (!response.ok) { pendingAnalysis = null; throw new Error(response.status === 503 ? '请先配置本地任务数据库和模型。' : '无法提交分析任务。') }
     const result = await response.json()
     if (generation !== analysisGeneration) return
@@ -1065,7 +1126,7 @@ async function startAnalysis() {
 async function cancelAnalysis() {
   if (!analysisJob.value) return
   const generation = analysisGeneration
-  const response = await fetch(`/api/local/jobs/${analysisJob.value}/cancel`, { method: 'POST' }).catch(() => null)
+  const response = await apiFetch(`/api/local/jobs/${analysisJob.value}/cancel`, { method: 'POST' }).catch(() => null)
   if (generation !== analysisGeneration) return
   if (!response?.ok) { analysisState.value = '取消失败，请刷新状态。'; return }
   analysisGeneration++
@@ -1118,7 +1179,7 @@ async function submit() {
     const sentences = parseTranscript(transcript.value)
     if (!topic.value.trim() || !sentences.length) throw new Error('请填写主题并至少输入一句转写。')
     busy.value = true
-    const response = await fetch('/api/local/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, sentences, useLocalModel: useLocalModel.value }) })
+    const response = await apiFetch('/api/local/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, sentences, useLocalModel: useLocalModel.value }) })
     if (!response.ok) throw new Error(response.status === 422 ? '请检查时间顺序、句子范围和目标时长。' : '服务暂时不可用，请稍后重试。')
     const result = await response.json()
     if (requestVersion !== inputVersion) return
@@ -1134,7 +1195,18 @@ async function submit() {
 
 <template>
   <main class="shell">
-    <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span></header>
+    <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span><button v-if="authRequired && authenticated" type="button" class="secondary logout" @click="logout">退出登录</button></header>
+    <section v-if="authRequired && !authenticated" class="card login" aria-labelledby="login-title">
+      <h2 id="login-title">使用邀请码登录</h2>
+      <p class="hint">当前服务已启用账号会话。请输入管理员发放的一次性邀请码；邀请码只用于本次兑换，不会保存在浏览器中。</p>
+      <form @submit.prevent="submitInvitation">
+        <label for="invitation">邀请码</label>
+        <input id="invitation" v-model="invitation" type="password" autocomplete="off" maxlength="200" placeholder="粘贴邀请码">
+        <p v-if="authMessage" class="error" role="alert">{{ authMessage }}</p>
+        <button class="primary" :disabled="authBusy">{{ authBusy ? '正在验证…' : '登录' }}</button>
+      </form>
+    </section>
+    <template v-else>
     <section class="intro"><p class="eyebrow">从一句话开始</p><h1>找到值得留下的片段</h1><p>告诉剪序你想讲什么，再用原文核对每一个候选。</p></section>
     <section class="card restore">
       <details>
@@ -1192,5 +1264,6 @@ async function submit() {
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob && !exportReady" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><a v-if="exportReady" class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
+    </template>
   </main>
 </template>

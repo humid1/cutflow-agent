@@ -1,10 +1,11 @@
 """Local planning API prototype. Do not expose it to untrusted networks."""
 from pathlib import Path
+from urllib.parse import urlsplit
 import os
 import re
 import sys
 
-from fastapi import FastAPI, HTTPException, Header, Request, Query
+from fastapi import FastAPI, HTTPException, Header, Request, Query, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -13,17 +14,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'plann
 from planner import Sentence, select, validate_sentences, diagnose_empty
 from local_reranker import configured as configured_reranker
 from edit import EditError, build_edit
+from apps.api.auth_store import AuthStore
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 from apps.api.local_jobs import LocalJobs
 from workers.media.probe import probe as probe_media, MediaError
 
+SESSION_COOKIE = 'cutflow_session'
+CSRF_COOKIE = 'cutflow_csrf'
+
 app = FastAPI(title='CutFlow local planning prototype')
 app.state.revisions = LocalRevisions(Path(os.environ['CUTFLOW_LOCAL_DB'])) if os.getenv('CUTFLOW_LOCAL_DB') else None
 app.state.uploads = LocalUploads(Path(os.environ['CUTFLOW_UPLOAD_DIR'])) if os.getenv('CUTFLOW_UPLOAD_DIR') else None
 app.state.jobs = LocalJobs(Path(os.environ['CUTFLOW_JOBS_DB'])) if os.getenv('CUTFLOW_JOBS_DB') else None
+app.state.auth = AuthStore(Path(os.environ['CUTFLOW_AUTH_DB'])) if os.getenv('CUTFLOW_AUTH_DB') else None
 app.state.model = Path(os.environ['CUTFLOW_MODEL_DIR']).resolve() if os.getenv('CUTFLOW_MODEL_DIR') else None
 app.state.artifact_dir = Path(os.environ['CUTFLOW_ARTIFACT_DIR']).resolve() if os.getenv('CUTFLOW_ARTIFACT_DIR') else None
+COOKIE_SECURE = os.getenv('CUTFLOW_COOKIE_SECURE', '').lower() in ('1', 'true', 'yes')
 
 
 @app.middleware('http')
@@ -33,6 +40,30 @@ async def fence_expired_projects(request: Request, call_next):
             await run_in_threadpool(app.state.revisions.expire_due)
         except Exception:
             return JSONResponse(status_code=503, content={'detail': 'Project lifecycle storage unavailable'})
+    return await call_next(request)
+
+
+@app.middleware('http')
+async def authenticate_local_requests(request: Request, call_next):
+    """Require an active session cookie and CSRF header when auth storage is configured."""
+    path = request.url.path
+    if app.state.auth is None or not path.startswith('/api/local/') or (path == '/api/local/session' and request.method in ('GET', 'POST')):
+        return await call_next(request)
+    token = request.cookies.get(SESSION_COOKIE)
+    account = await run_in_threadpool(app.state.auth.authenticate, token) if token else None
+    if account is None:
+        return JSONResponse(status_code=401, content={'detail': {'code': 'UNAUTHENTICATED'}})
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        origin = request.headers.get('origin')
+        if origin:
+            host = request.headers.get('host', '')
+            if urlsplit(origin).netloc != host:
+                return JSONResponse(status_code=403, content={'detail': {'code': 'ORIGIN_MISMATCH'}})
+        csrf = request.headers.get('x-cutflow-csrf', '')
+        verified = await run_in_threadpool(app.state.auth.authenticate, token, csrf, True)
+        if verified is None:
+            return JSONResponse(status_code=403, content={'detail': {'code': 'CSRF_FAILED'}})
+    request.state.account_id = account
     return await call_next(request)
 
 
@@ -141,6 +172,12 @@ def upload_store() -> LocalUploads:
     return app.state.uploads
 
 
+def conflict_http_error(exc: Conflict) -> HTTPException:
+    code = str(exc)
+    status = 404 if code in ('PROJECT_NOT_FOUND', 'REVISION_NOT_FOUND') else 409
+    return HTTPException(status_code=status, detail={'code': code})
+
+
 def upload_http_error(exc: UploadError) -> HTTPException:
     code = str(exc)
     status = {'NOT_FOUND': 404, 'EXPIRED': 410, 'OFFSET_CONFLICT': 409, 'UPLOAD_CLOSED': 409, 'IDEMPOTENCY_CONFLICT': 409,
@@ -154,24 +191,76 @@ def revision_store() -> LocalRevisions:
     return app.state.revisions
 
 
+def auth_store() -> AuthStore:
+    if app.state.auth is None:
+        raise HTTPException(status_code=503, detail='Local auth storage is not configured')
+    return app.state.auth
+
+
+def owner_of(request: Request) -> str | None:
+    """Account id from the verified session, or None for the legacy local mode."""
+    return getattr(request.state, 'account_id', None)
+
+
+class LocalSessionRequest(BaseModel):
+    invitation: str = Field(min_length=1, max_length=200)
+
+
+@app.get('/api/local/session')
+def get_local_session(request: Request):
+    if app.state.auth is None:
+        return {'authRequired': False, 'authenticated': False}
+    token = request.cookies.get(SESSION_COOKIE)
+    account = app.state.auth.authenticate(token) if token else None
+    return {'authRequired': True, 'authenticated': account is not None}
+
+
+@app.post('/api/local/session')
+def create_local_session(request: LocalSessionRequest, response: Response):
+    store = auth_store()
+    session = store.redeem_invitation(request.invitation)
+    if session is None:
+        raise HTTPException(status_code=401, detail={'code': 'INVALID_INVITATION'})
+    max_age = 7 * 24 * 60 * 60
+    response.set_cookie(SESSION_COOKIE, session['sessionToken'], max_age=max_age,
+                        httponly=True, samesite='strict', secure=COOKIE_SECURE, path='/')
+    # Readable by same-origin scripts only; verified against the session's stored hash.
+    response.set_cookie(CSRF_COOKIE, session['csrfToken'], max_age=max_age,
+                        httponly=False, samesite='strict', secure=COOKIE_SECURE, path='/')
+    return {'accountId': session['accountId'], 'csrfToken': session['csrfToken'], 'expiresAt': session['expiresAt']}
+
+
+@app.delete('/api/local/session', status_code=204)
+def delete_local_session(request: Request):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token and app.state.auth is not None:
+        app.state.auth.revoke_session(token)
+    response = Response(status_code=204)
+    response.delete_cookie(SESSION_COOKIE, path='/')
+    response.delete_cookie(CSRF_COOKIE, path='/')
+    return response
+
+
 def require_available_upload(upload_id: str) -> None:
     if app.state.revisions is not None and app.state.revisions.upload_retiring(upload_id):
         raise HTTPException(status_code=404, detail='Upload not found')
 
 
-def accessible_job(job_id: str) -> dict:
+def accessible_job(job_id: str, owner_id: str | None = None) -> dict:
     store = job_store()
     try:
-        scope = store.access_scope(job_id)
+        scope = store.access_scope(job_id, owner_id)
         if scope is None:
             raise HTTPException(status_code=404, detail='Job not found')
         if scope['projectIds']:
             revisions = revision_store()
-            if any(not revisions.project_active(project_id) for project_id in scope['projectIds']):
+            if any(not revisions.project_active(project_id, owner_id) for project_id in scope['projectIds']):
                 raise HTTPException(status_code=404, detail='Job not found')
         if scope['uploadId']:
             require_available_upload(scope['uploadId'])
-        job = store.get(job_id)
+            if owner_id is not None and not upload_store().owned_by(scope['uploadId'], owner_id):
+                raise HTTPException(status_code=404, detail='Job not found')
+        job = store.get(job_id, owner_id)
     except (TypeError, ValueError):
         raise HTTPException(status_code=404, detail='Job not found') from None
     if job is None:
@@ -217,7 +306,7 @@ def validate_edit(request: EditRequest):
 
 
 @app.post('/api/local/projects', status_code=201)
-def create_local_project(request: LocalProjectRequest, idempotency_key: str = Header(min_length=1, max_length=128)):
+def create_local_project(http_request: Request, request: LocalProjectRequest, idempotency_key: str = Header(min_length=1, max_length=128)):
     try:
         if request.targetSec not in (30, 45, 60):
             raise ValueError('Unsupported target duration')
@@ -228,37 +317,38 @@ def create_local_project(request: LocalProjectRequest, idempotency_key: str = He
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
+        owner = owner_of(http_request)
         if request.uploadId is not None:
             require_available_upload(request.uploadId)
-            source = upload_store().completed_path(request.uploadId)
+            source = upload_store().completed_path(request.uploadId, owner)
             metadata = probe_media(source)
             if request.durationMs > metadata['durationMs']:
                 raise ValueError('Transcript duration exceeds uploaded media')
         return revision_store().create([s.model_dump() for s in request.sentences],
                                        [cue.model_dump() for cue in request.cues], request.durationMs,
-                                       request.requiredKeyword, idempotency_key, request.topic, request.targetSec, request.uploadId)
+                                       request.requiredKeyword, idempotency_key, request.topic, request.targetSec, request.uploadId, owner)
     except UploadError as exc:
         raise upload_http_error(exc) from exc
     except MediaError as exc:
         raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
     except Conflict as exc:
-        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+        raise conflict_http_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.get('/api/local/projects')
-def list_local_projects(limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0)):
-    return revision_store().list_projects(limit, offset)
+def list_local_projects(http_request: Request, limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0)):
+    return revision_store().list_projects(limit, offset, owner_of(http_request))
 
 
 @app.get('/api/local/deletions')
-def list_local_deletions(limit: int = Query(default=20, ge=1, le=100)):
-    return revision_store().deletion_receipts(limit)
+def list_local_deletions(http_request: Request, limit: int = Query(default=20, ge=1, le=100)):
+    return revision_store().deletion_receipts(limit, owner_of(http_request))
 
 
 @app.delete('/api/local/projects/{project_id}', status_code=202)
-def request_local_project_deletion(project_id: str, x_cutflow_confirm: str = Header(default='')):
+def request_local_project_deletion(project_id: str, http_request: Request, x_cutflow_confirm: str = Header(default='')):
     if x_cutflow_confirm != 'delete':
         raise HTTPException(status_code=422, detail={'code': 'CONFIRMATION_REQUIRED'})
     revisions = revision_store()
@@ -266,34 +356,34 @@ def request_local_project_deletion(project_id: str, x_cutflow_confirm: str = Hea
     upload_store()
     if app.state.artifact_dir is None:
         raise HTTPException(status_code=503, detail='Local artifact storage is not configured')
-    if not revisions.begin_deletion(project_id):
+    if not revisions.begin_deletion(project_id, owner_id=owner_of(http_request)):
         raise HTTPException(status_code=404, detail='Project not found')
     return {'id': project_id, 'state': 'DELETING'}
 
 
 @app.post('/api/local/projects/{project_id}/intent')
-def change_local_intent(project_id: str, request: LocalIntentRequest,
+def change_local_intent(project_id: str, request: LocalIntentRequest, http_request: Request,
                         idempotency_key: str = Header(min_length=1, max_length=128)):
     try:
         intent = revision_store().change_intent(project_id, request.baseIntentId, request.requiredKeyword,
-                                                request.topic, request.targetSec, idempotency_key)
+                                                request.topic, request.targetSec, idempotency_key, owner_id=owner_of(http_request))
         return {'intentId': intent}
     except Conflict as exc:
-        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+        raise conflict_http_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post('/api/local/projects/{project_id}/revisions')
-def save_local_revision(project_id: str, request: LocalRevisionRequest,
+def save_local_revision(project_id: str, request: LocalRevisionRequest, http_request: Request,
                         idempotency_key: str = Header(min_length=1, max_length=128)):
     try:
         return revision_store().save(project_id, request.intentId, request.baseRevision,
                                      request.firstSentenceId, request.lastSentenceId,
                                      [cue.model_dump() for cue in request.captionOverrides], request.layout,
-                                     request_key=idempotency_key)
+                                     request_key=idempotency_key, owner_id=owner_of(http_request))
     except Conflict as exc:
-        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+        raise conflict_http_error(exc) from exc
     except EditError as exc:
         raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
     except ValueError as exc:
@@ -301,21 +391,21 @@ def save_local_revision(project_id: str, request: LocalRevisionRequest,
 
 
 @app.get('/api/local/projects/{project_id}/revisions')
-def list_local_revisions(project_id: str, limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0)):
-    result = revision_store().list_revisions(project_id, limit, offset)
+def list_local_revisions(project_id: str, http_request: Request, limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0)):
+    result = revision_store().list_revisions(project_id, limit, offset, owner_of(http_request))
     if result is None:
         raise HTTPException(status_code=404, detail='Project not found')
     return result
 
 
 @app.post('/api/local/projects/{project_id}/revisions/restore')
-def restore_local_revision(project_id: str, request: LocalRestoreRequest,
+def restore_local_revision(project_id: str, request: LocalRestoreRequest, http_request: Request,
                            idempotency_key: str = Header(min_length=1, max_length=128)):
     try:
         return revision_store().restore(project_id, request.intentId, request.baseRevision,
-                                        request.targetRevision, request_key=idempotency_key)
+                                        request.targetRevision, request_key=idempotency_key, owner_id=owner_of(http_request))
     except Conflict as exc:
-        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+        raise conflict_http_error(exc) from exc
     except EditError as exc:
         raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
     except ValueError as exc:
@@ -323,55 +413,57 @@ def restore_local_revision(project_id: str, request: LocalRestoreRequest,
 
 
 @app.get('/api/local/projects/{project_id}/revisions/{revision}')
-def get_local_revision(project_id: str, revision: int):
-    result = revision_store().get(project_id, revision)
+def get_local_revision(project_id: str, revision: int, http_request: Request):
+    result = revision_store().get(project_id, revision, owner_of(http_request))
     if result is None:
         raise HTTPException(status_code=404, detail='Revision not found')
     return result
 
 
 @app.get('/api/local/projects/{project_id}')
-def get_local_project(project_id: str):
-    project = revision_store().get_project(project_id)
+def get_local_project(project_id: str, http_request: Request):
+    project = revision_store().get_project(project_id, owner_of(http_request))
     if project is None:
         raise HTTPException(status_code=404, detail='Project not found')
     return project
 
 
 @app.get('/api/local/projects/{project_id}/jobs')
-def get_local_project_jobs(project_id: str):
-    project = revision_store().get_project(project_id)
+def get_local_project_jobs(project_id: str, http_request: Request):
+    owner = owner_of(http_request)
+    project = revision_store().get_project(project_id, owner)
     if project is None:
         raise HTTPException(status_code=404, detail='Project not found')
     return {'revision': project['revision'], 'intentId': project['intentId'],
-            'jobs': job_store().latest_revision_jobs(project_id, project['intentId'], project['revision'])}
+            'jobs': job_store().latest_revision_jobs(project_id, project['intentId'], project['revision'], owner)}
 
 
 @app.post('/api/local/uploads', status_code=201)
-def create_local_upload(request: LocalUploadRequest, idempotency_key: str | None = Header(default=None, min_length=1, max_length=128)):
+def create_local_upload(request: LocalUploadRequest, http_request: Request, idempotency_key: str | None = Header(default=None, min_length=1, max_length=128)):
     try:
         store = upload_store()
-        upload_id = store.create(request.size, request.sha256, idempotency_key)
+        owner = owner_of(http_request)
+        upload_id = store.create(request.size, request.sha256, idempotency_key, owner)
         require_available_upload(upload_id)
-        return {'id': upload_id, 'offset': store.status(upload_id)['offset']}
+        return {'id': upload_id, 'offset': store.status(upload_id, owner)['offset']}
     except UploadError as exc:
         raise upload_http_error(exc) from exc
 
 
 @app.get('/api/local/uploads/{upload_id}')
-def get_local_upload(upload_id: str):
+def get_local_upload(upload_id: str, http_request: Request):
     require_available_upload(upload_id)
     try:
-        return upload_store().status(upload_id)
+        return upload_store().status(upload_id, owner_of(http_request))
     except UploadError as exc:
         raise upload_http_error(exc) from exc
 
 
 @app.get('/api/local/uploads/{upload_id}/media')
-def get_local_upload_media(upload_id: str):
+def get_local_upload_media(upload_id: str, http_request: Request):
     require_available_upload(upload_id)
     try:
-        path = upload_store().completed_path(upload_id)
+        path = upload_store().completed_path(upload_id, owner_of(http_request))
     except UploadError as exc:
         raise HTTPException(status_code=404, detail='Media not found') from exc
     return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
@@ -389,20 +481,20 @@ async def append_local_upload(upload_id: str, request: Request, upload_offset: i
         chunks.extend(part)
     try:
         require_available_upload(upload_id)
-        offset = await run_in_threadpool(upload_store().append, upload_id, upload_offset, bytes(chunks))
+        offset = await run_in_threadpool(upload_store().append, upload_id, upload_offset, bytes(chunks), owner_of(request))
         return {'offset': offset}
     except UploadError as exc:
         raise upload_http_error(exc) from exc
 
 
 @app.post('/api/local/uploads/{upload_id}/finish')
-def finish_local_upload(upload_id: str):
+def finish_local_upload(upload_id: str, http_request: Request):
     require_available_upload(upload_id)
     try:
         media = {}
         def validate(path):
             media.update(probe_media(path))
-        upload_store().finish(upload_id, validate=validate)
+        upload_store().finish(upload_id, validate=validate, owner_id=owner_of(http_request))
         return {'id': upload_id, 'state': 'COMPLETE', 'media': media}
     except UploadError as exc:
         raise upload_http_error(exc) from exc
@@ -411,29 +503,30 @@ def finish_local_upload(upload_id: str):
 
 
 @app.delete('/api/local/uploads/{upload_id}', status_code=204)
-def discard_local_upload(upload_id: str):
+def discard_local_upload(upload_id: str, http_request: Request):
     require_available_upload(upload_id)
     try:
-        if not upload_store().discard(upload_id):
+        if not upload_store().discard(upload_id, owner_of(http_request)):
             raise HTTPException(status_code=404, detail={'code': 'NOT_FOUND'})
     except UploadError as exc:
         raise upload_http_error(exc) from exc
 
 
 @app.post('/api/local/analyses', status_code=202)
-def create_local_analysis(request: LocalAnalysisRequest, idempotency_key: str = Header(min_length=1, max_length=128)):
+def create_local_analysis(request: LocalAnalysisRequest, http_request: Request, idempotency_key: str = Header(min_length=1, max_length=128)):
     if not request.topic.strip() or request.targetSec not in (30, 45, 60):
         raise HTTPException(status_code=422, detail='Invalid analysis target')
     if app.state.model is None or not app.state.model.is_dir():
         raise HTTPException(status_code=503, detail='Local model is not configured')
+    owner = owner_of(http_request)
     try:
         def create():
-            source = upload_store().completed_path(request.uploadId)
+            source = upload_store().completed_path(request.uploadId, owner)
             payload = {'source': str(source), 'model': str(app.state.model), 'uploadId': request.uploadId,
                        'topic': request.topic, 'targetSec': request.targetSec, 'requiredKeyword': request.requiredKeyword}
             if request.useLocalModel:
                 payload['useLocalModel'] = True
-            return job_store().create('analyze', payload, idempotency_key)
+            return job_store().create('analyze', payload, idempotency_key, owner_id=owner)
         job_id = (app.state.revisions.with_available_upload(request.uploadId, create)
                   if app.state.revisions is not None else create())
         return {'jobId': job_id}
@@ -444,8 +537,8 @@ def create_local_analysis(request: LocalAnalysisRequest, idempotency_key: str = 
 
 
 @app.get('/api/local/jobs/{job_id}')
-def get_local_job(job_id: str):
-    return accessible_job(job_id)
+def get_local_job(job_id: str, http_request: Request):
+    return accessible_job(job_id, owner_of(http_request))
 
 
 def local_media_path(job):
@@ -464,35 +557,37 @@ def local_media_path(job):
 
 
 @app.get('/api/local/jobs/{job_id}/media')
-def get_local_job_media(job_id: str):
+def get_local_job_media(job_id: str, http_request: Request):
     if app.state.artifact_dir is None:
         raise HTTPException(status_code=503, detail='Local artifact storage is not configured')
-    path = local_media_path(accessible_job(job_id))
+    path = local_media_path(accessible_job(job_id, owner_of(http_request)))
     if path is None:
         raise HTTPException(status_code=404, detail='Media not found')
     return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
 
 @app.post('/api/local/jobs/{job_id}/cancel')
-def cancel_local_job(job_id: str):
-    accessible_job(job_id)
-    if not job_store().cancel(job_id):
+def cancel_local_job(job_id: str, http_request: Request):
+    owner = owner_of(http_request)
+    accessible_job(job_id, owner)
+    if not job_store().cancel(job_id, owner):
         raise HTTPException(status_code=409, detail='Job cannot be cancelled')
     return {'state': 'CANCELLED'}
 
 
 @app.post('/api/local/projects/{project_id}/previews', status_code=202)
-def create_local_preview(project_id: str, request: LocalPreviewRequest,
+def create_local_preview(project_id: str, request: LocalPreviewRequest, http_request: Request,
                          idempotency_key: str = Header(min_length=1, max_length=128)):
+    owner = owner_of(http_request)
     try:
         def create_job(upload_id, revision):
-            source = upload_store().completed_path(upload_id)
+            source = upload_store().completed_path(upload_id, owner)
             return job_store().create('preview', {'projectId': project_id, 'intentId': request.intentId,
                                       'revision': request.revision, 'source': str(source), 'document': revision},
-                                      idempotency_key)
-        return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job)}
+                                      idempotency_key, owner_id=owner)
+        return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
-        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+        raise conflict_http_error(exc) from exc
     except UploadError as exc:
         raise upload_http_error(exc) from exc
     except ValueError as exc:
@@ -500,27 +595,28 @@ def create_local_preview(project_id: str, request: LocalPreviewRequest,
 
 
 @app.post('/api/local/projects/{project_id}/exports', status_code=202)
-def create_local_export(project_id: str, request: LocalExportRequest,
+def create_local_export(project_id: str, request: LocalExportRequest, http_request: Request,
                         idempotency_key: str = Header(min_length=1, max_length=128)):
     if not request.confirmed:
         raise HTTPException(status_code=422, detail={'code': 'CONFIRMATION_REQUIRED'})
+    owner = owner_of(http_request)
     try:
         def create_job(upload_id, revision):
-            preview = job_store().get(request.previewJobId)
+            preview = job_store().get(request.previewJobId, owner)
             if (not preview or preview['kind'] != 'preview' or preview['state'] != 'SUCCEEDED'
                     or not isinstance(preview['result'], dict) or preview['result'].get('projectId') != project_id
                     or preview['result'].get('revision') != request.revision):
                 raise Conflict('PREVIEW_MISMATCH')
             # Verify the preview is still registered and readable before confirmation.
-            get_local_job_media(request.previewJobId)
-            source = upload_store().completed_path(upload_id)
+            get_local_job_media(request.previewJobId, http_request)
+            source = upload_store().completed_path(upload_id, owner)
             payload = {'projectId': project_id, 'intentId': request.intentId, 'revision': request.revision,
                        'source': str(source), 'document': revision}
             return job_store().create('export', payload, idempotency_key, f'export:{project_id}:{request.revision}:portrait-v1',
-                                      reusable=lambda job: local_media_path(job) is not None)
-        return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job)}
+                                      reusable=lambda job: local_media_path(job) is not None, owner_id=owner)
+        return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
-        raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
+        raise conflict_http_error(exc) from exc
     except UploadError as exc:
         raise upload_http_error(exc) from exc
     except ValueError as exc:
