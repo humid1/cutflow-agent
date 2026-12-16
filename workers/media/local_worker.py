@@ -12,14 +12,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
 from local_jobs import LocalJobs
 from local_uploads import LocalUploads
+from local_revisions import LocalRevisions
 if __package__:
     from .analyze import analyze, AnalysisError
     from .revision_render import render_verified
     from .artifact_cleanup import cleanup_artifacts
+    from .project_cleanup import cleanup_project_jobs
+    from .cancellable_process import ChildStillRunning
 else:
     from analyze import analyze, AnalysisError
     from revision_render import render_verified
     from artifact_cleanup import cleanup_artifacts
+    from project_cleanup import cleanup_project_jobs
+    from cancellable_process import ChildStillRunning
 
 
 def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 2,
@@ -54,6 +59,7 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
         if not jobs.set_stage(job['id'], job['token'], stage):
             lost.set()
             raise RuntimeError('Task cancelled or lease lost')
+    can_acknowledge = True
     try:
         payload = job['payload']
         if job['kind'] in ('preview', 'export'):
@@ -81,10 +87,24 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
     except Exception as exc:
         stage = exc.stage if isinstance(exc, AnalysisError) else 'worker'
         cause = exc.cause if isinstance(exc, AnalysisError) else exc
+        pending, visited = [exc, cause], set()
+        while pending:
+            current = pending.pop()
+            if current is None or id(current) in visited:
+                continue
+            visited.add(id(current))
+            if isinstance(current, ChildStillRunning):
+                can_acknowledge = False
+            pending.extend((current.__cause__, current.__context__))
         jobs.fail(job['id'], job['token'], stage, retryable=isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)))
     finally:
         stop.set()
         thread.join()
+        if can_acknowledge:
+            try:
+                jobs.acknowledge_stopped(job['id'], job['token'])
+            except Exception:
+                logging.exception('Could not record task shutdown; cleanup will wait')
     return True
 
 
@@ -96,7 +116,8 @@ def run_loop(jobs: LocalJobs, stop: threading.Event, poll_seconds: float = 2, ar
             stop.wait(poll_seconds)
 
 
-def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_dir: Path | None) -> None:
+def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_dir: Path | None,
+                 revisions: LocalRevisions | None = None) -> None:
     if uploads is not None:
         try:
             uploads.cleanup_expired()
@@ -107,15 +128,31 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
             cleanup_artifacts(jobs, artifact_dir)
         except Exception:
             logging.exception('Media artifact cleanup failed; will retry')
+    if revisions is not None and jobs is not None and artifact_dir is not None:
+        try:
+            offset = 0
+            while True:
+                batch = revisions.pending_deletions(limit=100, offset=offset)
+                for project in batch:
+                    try:
+                        cleanup_project_jobs(revisions, jobs, project['id'], artifact_dir)
+                    except Exception:
+                        logging.exception('Project job cleanup failed; will retry')
+                if len(batch) < 100:
+                    break
+                offset += len(batch)
+        except Exception:
+            logging.exception('Could not list pending deletions; will retry')
 
 
 def cleanup_loop(uploads: LocalUploads | None, stop: threading.Event, interval: float = 900,
-                 jobs: LocalJobs | None = None, artifact_dir: Path | None = None) -> None:
+                 jobs: LocalJobs | None = None, artifact_dir: Path | None = None,
+                 revisions: LocalRevisions | None = None) -> None:
     """Clean expired uploads and stale artifacts independently of long-running jobs."""
     if interval <= 0:
         raise ValueError('Cleanup interval must be positive')
     while not stop.is_set():
-        cleanup_once(uploads, jobs, artifact_dir)
+        cleanup_once(uploads, jobs, artifact_dir, revisions)
         if stop.wait(interval):
             break
 
@@ -127,14 +164,22 @@ def main():
     parser.add_argument('--poll-seconds', type=float, default=2)
     parser.add_argument('--artifacts', type=Path, help='Private directory for completed previews')
     parser.add_argument('--uploads', type=Path, help='Upload directory; clean expired incomplete sessions')
+    parser.add_argument('--projects', type=Path, help='Project database; clean quiescent pending-deletion jobs')
     parser.add_argument('--cleanup-seconds', type=float, default=900, help='Cleanup interval in watch mode')
     args = parser.parse_args()
+    if args.projects and not args.artifacts:
+        parser.error('--projects requires the configured --artifacts directory')
+    if args.projects and not args.projects.is_file():
+        parser.error('Project database must already exist')
+    if args.artifacts:
+        args.artifacts.mkdir(parents=True, exist_ok=True)
     jobs = LocalJobs(args.database)
     if args.cleanup_seconds <= 0:
         parser.error('Cleanup interval must be positive')
     uploads = LocalUploads(args.uploads) if args.uploads else None
+    revisions = LocalRevisions(args.projects) if args.projects else None
     if not args.watch:
-        cleanup_once(uploads, jobs, args.artifacts)
+        cleanup_once(uploads, jobs, args.artifacts, revisions)
         run_one(jobs, artifact_dir=args.artifacts)
         return
     if args.poll_seconds <= 0:
@@ -144,7 +189,7 @@ def main():
         stop.set()
     previous_int = signal.signal(signal.SIGINT, request_stop)
     previous_term = signal.signal(signal.SIGTERM, request_stop)
-    cleaner = threading.Thread(target=cleanup_loop, args=(uploads, stop, args.cleanup_seconds, jobs, args.artifacts), daemon=True) if uploads or args.artifacts else None
+    cleaner = threading.Thread(target=cleanup_loop, args=(uploads, stop, args.cleanup_seconds, jobs, args.artifacts, revisions), daemon=True) if uploads or args.artifacts else None
     try:
         if cleaner:
             cleaner.start()

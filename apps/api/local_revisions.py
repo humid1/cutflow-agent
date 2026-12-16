@@ -322,6 +322,10 @@ class LocalRevisions:
         with self.connect() as db:
             return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='ACTIVE'", (project_id,)).fetchone() is not None
 
+    def project_deleting(self, project_id: str) -> bool:
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='DELETING'", (project_id,)).fetchone() is not None
+
     def upload_retiring(self, upload_id: str) -> bool:
         with self.connect() as db:
             return db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone() is not None
@@ -334,12 +338,12 @@ class LocalRevisions:
                 raise Conflict('UPLOAD_UNAVAILABLE')
             return callback()
 
-    def pending_deletions(self, limit: int = 100) -> list[dict]:
-        if not 1 <= limit <= 1000:
+    def pending_deletions(self, limit: int = 100, offset: int = 0) -> list[dict]:
+        if not 1 <= limit <= 1000 or offset < 0:
             raise ValueError('Invalid limit')
         with self.connect() as db:
             rows = db.execute("SELECT id, upload_id, deleting_at FROM projects WHERE lifecycle_state='DELETING' "
-                              'ORDER BY deleting_at, rowid LIMIT ?', (limit,)).fetchall()
+                              'ORDER BY deleting_at, rowid LIMIT ? OFFSET ?', (limit, offset)).fetchall()
         return [{'id': row['id'], 'uploadId': row['upload_id'], 'deletingAt': row['deleting_at']} for row in rows]
 
     def expired_project_ids(self, limit: int = 100) -> list[str]:

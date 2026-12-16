@@ -31,7 +31,7 @@ def remove_analysis_directory(path: Path) -> bool:
     return True
 
 
-def cleanup_artifacts(jobs, artifact_dir: Path) -> int:
+def cleanup_artifacts(jobs, artifact_dir: Path, only_job_ids: set[str] | None = None) -> int:
     root = artifact_dir.resolve()
     if not root.is_dir():
         return 0
@@ -40,6 +40,8 @@ def cleanup_artifacts(jobs, artifact_dir: Path) -> int:
         final, temporary, analysis = FINAL.fullmatch(path.name), TEMP.fullmatch(path.name), ANALYSIS.fullmatch(path.name)
         match = final or temporary or analysis
         if not match:
+            continue
+        if only_job_ids is not None and match[1] not in only_job_ids:
             continue
         try:
             # Never traverse links or junctions, including a link to another child of root.

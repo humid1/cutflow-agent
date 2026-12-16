@@ -24,6 +24,12 @@ class LocalJobs:
                 request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, job_id TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS job_deduplication (
                 dedupe_key TEXT PRIMARY KEY, job_id TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS job_executions (
+                job_id TEXT NOT NULL, token TEXT NOT NULL, stopped_at INTEGER,
+                PRIMARY KEY (job_id, token))''')
+            # A previously running worker has not acknowledged stopping, even if its lease expires.
+            db.execute("INSERT OR IGNORE INTO job_executions (job_id, token) "
+                       "SELECT id, COALESCE(token, 'legacy-unknown-' || id) FROM jobs WHERE state='RUNNING'")
             if 'available_at' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute('ALTER TABLE jobs ADD COLUMN available_at INTEGER NOT NULL DEFAULT 0')
             if 'stage' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
@@ -95,6 +101,7 @@ class LocalJobs:
             token = uuid.uuid4().hex
             db.execute("UPDATE jobs SET state='RUNNING', stage='starting', result=NULL, attempt=attempt+1, token=?, lease_until=unixepoch()+? WHERE id=?",
                        (token, lease_seconds, row['id']))
+            db.execute('INSERT INTO job_executions (job_id, token) VALUES (?, ?)', (row['id'], token))
             return {'id': row['id'], 'kind': row['kind'], 'payload': json.loads(row['payload']),
                     'attempt': row['attempt'] + 1, 'token': token}
 
@@ -142,6 +149,69 @@ class LocalJobs:
             return db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL "
                               "WHERE id=? AND state IN ('QUEUED','RUNNING')", (job_id,)).rowcount == 1
 
+    def acknowledge_stopped(self, job_id: str, token: str) -> bool:
+        with self.connect() as db:
+            return db.execute('UPDATE job_executions SET stopped_at=unixepoch() '
+                              'WHERE job_id=? AND token=? AND stopped_at IS NULL', (job_id, token)).rowcount == 1
+
+    @staticmethod
+    def _project_jobs(db, project_id: str):
+        return db.execute("SELECT id, kind, payload, result FROM jobs WHERE "
+                          "json_extract(payload, '$.projectId')=? OR "
+                          "(json_valid(result) AND json_extract(result, '$.projectId')=?) ORDER BY id",
+                          (project_id, project_id)).fetchall()
+
+    def prepare_project_cleanup(self, project_id: str) -> tuple[list[dict], bool]:
+        """Fence pending work and report whether every execution has stopped."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = self._project_jobs(db, project_id)
+            for row in rows:
+                payload = json.loads(row['payload'])
+                result = json.loads(row['result']) if row['result'] else None
+                if not isinstance(payload, dict) or (result is not None and not isinstance(result, dict)):
+                    raise ValueError('Ambiguous project job')
+                subjects = [value for value in (payload.get('projectId'), (result or {}).get('projectId')) if value is not None]
+                if not subjects or any(value != project_id for value in subjects):
+                    raise ValueError('Ambiguous project job')
+            for row in rows:
+                db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL "
+                           "WHERE id=? AND state IN ('QUEUED','RUNNING')", (row['id'],))
+            active = any(db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
+                                    (row['id'],)).fetchone() for row in rows)
+            return [dict(row) for row in rows], not active
+
+    def mark_project_outputs_for_cleanup(self, project_id: str, expected_ids: list[str]) -> bool:
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = self._project_jobs(db, project_id)
+            if [row['id'] for row in rows] != expected_ids:
+                return False
+            for row in rows:
+                if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
+                              (row['id'],)).fetchone():
+                    return False
+            for row in rows:
+                db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL WHERE id=?", (row['id'],))
+            return True
+
+    def purge_project_jobs(self, project_id: str, expected_ids: list[str]) -> bool:
+        """Remove only the previously verified, quiescent project jobs."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = self._project_jobs(db, project_id)
+            if [row['id'] for row in rows] != expected_ids:
+                return False
+            for row in rows:
+                if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
+                              (row['id'],)).fetchone():
+                    return False
+            for row in rows:
+                for table in ('job_requests', 'job_deduplication', 'job_executions'):
+                    db.execute(f'DELETE FROM {table} WHERE job_id=?', (row['id'],))
+                db.execute('DELETE FROM jobs WHERE id=?', (row['id'],))
+            return True
+
     def fail(self, job_id: str, token: str, stage: str, retryable: bool = False) -> bool:
         with self.connect() as db:
             return db.execute("UPDATE jobs SET state=CASE WHEN ? AND attempt<3 THEN 'QUEUED' ELSE 'FAILED' END, "
@@ -185,10 +255,20 @@ class LocalJobs:
     def may_cleanup_artifact(self, job_id: str, token: str, temporary: bool = False) -> bool:
         """Only a known media task can authorize cleanup of an unprotected attempt."""
         with self.connect() as db:
-            row = db.execute('SELECT kind, state, token, lease_until, result, unixepoch() AS now FROM jobs WHERE id=?',
+            row = db.execute('SELECT kind, state, token, lease_until, payload, result, unixepoch() AS now FROM jobs WHERE id=?',
                              (job_id,)).fetchone()
+            unconfirmed = db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND token=? AND stopped_at IS NULL',
+                                     (job_id, token)).fetchone()
         if row is None or row['kind'] not in ('preview', 'export'):
             return False
+        if unconfirmed:
+            try:
+                payload = json.loads(row['payload'])
+                result_scope = json.loads(row['result']) if row['result'] else None
+            except (TypeError, ValueError):
+                return False
+            if any(isinstance(value, dict) and value.get('projectId') is not None for value in (payload, result_scope)):
+                return False
         if row['state'] == 'RUNNING' and row['token'] == token and row['lease_until'] and row['lease_until'] > row['now']:
             return False
         if row['state'] == 'SUCCEEDED':

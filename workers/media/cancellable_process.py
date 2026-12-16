@@ -5,6 +5,10 @@ import subprocess
 import time
 
 
+class ChildStillRunning(RuntimeError):
+    """A child could not be reaped; callers must not attest that the attempt stopped."""
+
+
 def run_cancellable(args, *, check_cancel, timeout=None, capture_output=False, text=False, cwd=None,
                     encoding=None, errors=None):
     check_cancel()
@@ -28,17 +32,22 @@ def run_cancellable(args, *, check_cancel, timeout=None, capture_output=False, t
             raise subprocess.CalledProcessError(process.returncode, args, output=stdout, stderr=stderr)
         return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
     except BaseException:
-        if process.poll() is None:
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
         try:
-            process.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
             try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            process.communicate()
+                process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+        except (OSError, subprocess.SubprocessError) as exc:
+            if process.poll() is None:
+                raise ChildStillRunning('Could not stop child process') from exc
+            raise
         raise

@@ -36,7 +36,7 @@ $env:CUTFLOW_ARTIFACT_DIR = Join-Path $work 'artifacts'
 
 ```powershell
 $work = Join-Path $env:LOCALAPPDATA 'CutFlowDev'
-.venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts') --uploads (Join-Path $work 'uploads')
+.venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts') --uploads (Join-Path $work 'uploads') --projects (Join-Path $work 'projects.sqlite')
 ```
 
 在第三个终端启动页面：
@@ -50,6 +50,8 @@ npm run dev
 打开 Vite 显示的本地地址。API 文档在 `http://127.0.0.1:8000/docs`。上传并手工输入带时间码的转写后，可以创建项目、保存片段、生成样片和导出；执行器必须持续运行。项目和转写保存于 SQLite，媒体保存在上述本地目录。配置 `--uploads` 后，执行器启动时及运行期间每 15 分钟清理超过 24 小时的未完成上传；执行器停止时不执行清理，已完成素材不在此清理范围内。
 
 配置 `--artifacts` 后，新任务的分析中间文件、渲染字幕和成片暂存在该私有目录。执行器启动时及运行期间定期回收可识别的失效任务文件，保留有效租约使用的文件及已登记成片。未知文件、旧版未标记的临时目录和无法确认归属的内容不会自动删除；被占用的文件会在下次清理时重试。该机制不替代项目删除或完整的数据到期清理。
+
+配置与 API 相同的 `--projects` 和 `--artifacts` 后，执行器还会处理内部待删除项目的任务：取消任务，等待执行退出确认，再移除可识别的任务产物与数据库记录。异常退出导致无法确认时会保留待处理状态；项目内容、原片及完整删除流程仍未接入。
 
 ### 可选：本地语音识别
 
