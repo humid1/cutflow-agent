@@ -22,24 +22,28 @@ class AnalysisError(Exception):
 
 
 def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
-            required_keyword: str = '', device: str = 'cpu', check_cancel=None) -> dict:
+            required_keyword: str = '', device: str = 'cpu', check_cancel=None, on_stage=None) -> dict:
     """Run analysis synchronously; intermediate speech audio is always removed."""
     def check():
         if check_cancel is not None:
             check_cancel()
-    check()
+    def enter(stage):
+        check()
+        if on_stage is not None:
+            on_stage(stage)
+    enter('probe')
     try:
         metadata = probe(source)
     except Exception as exc:
         raise AnalysisError('probe', exc) from exc
-    check()
+    enter('extract_audio')
     with tempfile.TemporaryDirectory(prefix='cutflow-analysis-') as work:
         audio = Path(work) / 'speech.wav'
         try:
             extract_audio(source, audio)
         except Exception as exc:
             raise AnalysisError('extract_audio', exc) from exc
-        check()
+        enter('transcribe')
         try:
             if check_cancel is None:
                 transcript = transcribe(audio, metadata['durationMs'], model, device)
@@ -47,7 +51,7 @@ def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
                 transcript = transcribe(audio, metadata['durationMs'], model, device, check_cancel=check)
         except Exception as exc:
             raise AnalysisError('transcribe', exc) from exc
-    check()
+    enter('select')
     try:
         sentences = [Sentence(s['id'], s['startMs'], s['endMs'], s['text'])
                      for s in transcript['sentences']]

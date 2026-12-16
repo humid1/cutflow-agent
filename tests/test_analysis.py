@@ -27,9 +27,11 @@ class AnalysisTest(unittest.TestCase):
                 seen.append(path)
                 return {'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000,
                                        'text': '阴天的窗边布光很柔和。'}]}
+            stages = []
             with patch.object(analysis, 'transcribe', side_effect=fake_transcribe):
-                result = analysis.analyze(source, Path(tmp), '窗边布光', required_keyword='阴天')
+                result = analysis.analyze(source, Path(tmp), '窗边布光', required_keyword='阴天', on_stage=stages.append)
             self.assertEqual(result['candidates'][0]['evidenceSentenceIds'], ['s1'])
+            self.assertEqual(stages, ['probe', 'extract_audio', 'transcribe', 'select'])
             self.assertFalse(seen[0].exists())
 
     def test_failure_reports_stage_and_cleans_intermediate(self):

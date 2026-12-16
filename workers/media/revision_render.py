@@ -35,14 +35,18 @@ def render_spec(revision: dict) -> dict:
         raise ValueError('Invalid revision document') from exc
 
 
-def render_verified(source: Path, output: Path, revision: dict, quality: str) -> None:
+def render_verified(source: Path, output: Path, revision: dict, quality: str, on_stage=None) -> None:
     if source.resolve() == output.resolve() or (source.exists() and output.exists() and os.path.samefile(source, output)):
         raise ValueError('Output must differ from source')
     spec = render_spec(revision)
     # Place temporary output beside the final file so replacement is atomic on the same volume.
     with tempfile.TemporaryDirectory(prefix='.cutflow-render-', dir=output.resolve().parent) as temp:
         candidate = Path(temp) / 'candidate.mp4'
+        if on_stage is not None:
+            on_stage('render')
         render(source, candidate, spec, quality)
+        if on_stage is not None:
+            on_stage('verify')
         check_output(candidate, spec['outMs'] - spec['inMs'], quality)
         os.replace(candidate, output)
 

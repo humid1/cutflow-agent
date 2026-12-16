@@ -626,6 +626,14 @@ async function uploadVideo() {
   } finally { uploadBusy.value = false }
 }
 onBeforeUnmount(() => { analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+function taskStage(stage: string, kind: 'analyze' | 'preview' | 'export') {
+  const labels: Record<string, string> = {
+    starting: '准备任务', probe: '检查素材', extract_audio: '提取音频', transcribe: '识别语音',
+    select: '查找候选片段', render: kind === 'preview' ? '生成样片' : '生成高清成片', verify: '检查视频质量'
+  }
+  return labels[stage] || '处理'
+}
+
 async function pollExport(jobId: string, generation: number, revision: number) {
   window.clearTimeout(exportTimer)
   try {
@@ -644,7 +652,8 @@ async function pollExport(jobId: string, generation: number, revision: number) {
       exportState.value = job.result?.stage === 'artifact_missing' ? '之前的成片文件已丢失，请重新导出。' : `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`
       return
     }
-    exportState.value = job.state === 'RUNNING' ? `正在导出第 ${revision} 版。` : `第 ${revision} 版等待导出。`
+    exportState.value = job.state === 'RUNNING' ? `第 ${revision} 版：正在${taskStage(job.stage, 'export')}。` :
+      job.stage === 'waiting_retry' ? `第 ${revision} 版等待自动重试。` : `第 ${revision} 版等待导出。`
     exportTimer = window.setTimeout(() => pollExport(jobId, generation, revision), 2000)
   } catch {
     if (generation === exportGeneration) exportState.value = '导出状态读取失败，请刷新状态。'
@@ -699,7 +708,8 @@ async function pollPreview(jobId: string, generation: number, revision: number) 
       previewReady.value = true; previewState.value = `第 ${revision} 版样片已就绪。`; return
     }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') { previewState.value = job.state === 'FAILED' ? '样片生成失败。' : '样片任务已取消。'; return }
-    previewState.value = job.state === 'RUNNING' ? '正在生成样片。' : '样片任务排队中。'
+    previewState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'preview')}。` :
+      job.stage === 'waiting_retry' ? '样片任务等待自动重试。' : '样片任务排队中。'
     previewTimer = window.setTimeout(() => pollPreview(jobId, generation, revision), 2000)
   } catch {
     if (generation === previewGeneration) previewState.value = '样片状态读取失败，请重试。'
@@ -803,8 +813,9 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
       analysisState.value = '分析完成，请检查原文和候选。'
       return
     }
-    if (job.state === 'FAILED' || job.state === 'CANCELLED') { analysisState.value = job.state === 'FAILED' ? `分析失败，阶段：${job.result?.stage || '未知'}。` : '任务已取消。'; return }
-    analysisState.value = job.state === 'RUNNING' ? '正在分析，请稍候。' : '任务排队中。'
+    if (job.state === 'FAILED' || job.state === 'CANCELLED') { analysisState.value = job.state === 'FAILED' ? `${taskStage(job.result?.stage, 'analyze')}失败，请检查素材和模型配置后重试。` : '任务已取消。'; return }
+    analysisState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'analyze')}。` :
+      job.stage === 'waiting_retry' ? '分析任务等待自动重试。' : '任务排队中。'
     analysisTimer = window.setTimeout(() => pollAnalysis(jobId, generation, inputSnapshot, recovered), 2000)
   } catch {
     if (generation === analysisGeneration) analysisState.value = '任务状态暂时不可用，请点击刷新状态。'

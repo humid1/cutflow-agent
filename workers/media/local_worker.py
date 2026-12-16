@@ -43,6 +43,11 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
     def check_cancel():
         if lost.is_set():
             raise RuntimeError('Task cancelled or lease lost')
+    def set_stage(stage):
+        check_cancel()
+        if not jobs.set_stage(job['id'], job['token'], stage):
+            lost.set()
+            raise RuntimeError('Task cancelled or lease lost')
     try:
         payload = job['payload']
         if job['kind'] in ('preview', 'export'):
@@ -50,7 +55,8 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
             artifact_dir.mkdir(parents=True, exist_ok=True)
             output = artifact_dir / f"{job['id']}-{job['token']}.mp4"
             try:
-                render_verified(Path(payload['source']), output, payload['document'], job['kind'] if job['kind'] == 'export' else 'preview')
+                render_verified(Path(payload['source']), output, payload['document'], job['kind'] if job['kind'] == 'export' else 'preview',
+                                on_stage=set_stage)
                 check_cancel()
                 result = {'artifact': output.name, 'projectId': payload['projectId'], 'revision': payload['revision']}
                 if not jobs.finish(job['id'], job['token'], result):
@@ -61,7 +67,7 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
         else:
             result = analyze(Path(payload['source']), Path(payload['model']), payload['topic'],
                              payload.get('targetSec', 45), payload.get('requiredKeyword', ''), payload.get('device', 'cpu'),
-                             check_cancel=check_cancel)
+                             check_cancel=check_cancel, on_stage=set_stage)
             jobs.finish(job['id'], job['token'], result)
     except Exception as exc:
         stage = exc.stage if isinstance(exc, AnalysisError) else 'worker'

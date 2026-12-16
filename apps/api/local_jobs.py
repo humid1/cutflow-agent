@@ -25,6 +25,10 @@ class LocalJobs:
                 dedupe_key TEXT PRIMARY KEY, job_id TEXT NOT NULL)''')
             if 'available_at' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute('ALTER TABLE jobs ADD COLUMN available_at INTEGER NOT NULL DEFAULT 0')
+            if 'stage' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
+                db.execute("ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'queued'")
+                db.execute("UPDATE jobs SET stage=CASE state WHEN 'RUNNING' THEN 'starting' WHEN 'SUCCEEDED' THEN 'completed' "
+                           "WHEN 'FAILED' THEN 'failed' WHEN 'CANCELLED' THEN 'cancelled' ELSE 'queued' END")
 
     @contextmanager
     def connect(self):
@@ -52,7 +56,7 @@ class LocalJobs:
                     job = dict(row)
                     job['result'] = json.loads(job['result']) if job['result'] else None
                     if not reusable(job):
-                        db.execute("UPDATE jobs SET state='FAILED', result=? WHERE id=? AND state='SUCCEEDED'",
+                        db.execute("UPDATE jobs SET state='FAILED', stage='failed', result=? WHERE id=? AND state='SUCCEEDED'",
                                    (json.dumps({'stage': 'artifact_missing'}), row['id']))
                         return False
                 return bool(row and row['state'] in ('QUEUED', 'RUNNING', 'SUCCEEDED'))
@@ -88,7 +92,7 @@ class LocalJobs:
             if row is None:
                 return None
             token = uuid.uuid4().hex
-            db.execute("UPDATE jobs SET state='RUNNING', attempt=attempt+1, token=?, lease_until=unixepoch()+? WHERE id=?",
+            db.execute("UPDATE jobs SET state='RUNNING', stage='starting', result=NULL, attempt=attempt+1, token=?, lease_until=unixepoch()+? WHERE id=?",
                        (token, lease_seconds, row['id']))
             return {'id': row['id'], 'kind': row['kind'], 'payload': json.loads(row['payload']),
                     'attempt': row['attempt'] + 1, 'token': token}
@@ -96,6 +100,7 @@ class LocalJobs:
     @staticmethod
     def _reap(db: sqlite3.Connection) -> int:
         return db.execute("UPDATE jobs SET state=CASE WHEN attempt>=3 THEN 'FAILED' ELSE 'QUEUED' END, "
+                          "stage=CASE WHEN attempt>=3 THEN 'failed' ELSE 'waiting_retry' END, "
                           "available_at=unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END, "
                           "result=?, token=NULL, lease_until=NULL WHERE state='RUNNING' AND lease_until<=unixepoch()",
                           (json.dumps({'stage': 'lease_expired'}),)).rowcount
@@ -114,28 +119,40 @@ class LocalJobs:
                               "AND state='RUNNING' AND lease_until>unixepoch()",
                               (lease_seconds, job_id, token)).rowcount == 1
 
+    def set_stage(self, job_id: str, token: str, stage: str) -> bool:
+        allowed = {'probe': ('analyze',), 'extract_audio': ('analyze',), 'transcribe': ('analyze',),
+                   'select': ('analyze',), 'render': ('preview', 'export'), 'verify': ('preview', 'export')}
+        if stage not in allowed:
+            raise ValueError('Invalid task stage')
+        kinds = allowed[stage]
+        with self.connect() as db:
+            return db.execute("UPDATE jobs SET stage=? WHERE id=? AND token=? AND state='RUNNING' "
+                              "AND lease_until>unixepoch() AND kind IN (?, ?)",
+                              (stage, job_id, token, kinds[0], kinds[-1])).rowcount == 1
+
     def finish(self, job_id: str, token: str, result: dict) -> bool:
         with self.connect() as db:
-            return db.execute("UPDATE jobs SET state='SUCCEEDED', result=?, token=NULL, lease_until=NULL "
+            return db.execute("UPDATE jobs SET state='SUCCEEDED', stage='completed', result=?, token=NULL, lease_until=NULL "
                               "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
                               (json.dumps(result, ensure_ascii=False), job_id, token)).rowcount == 1
 
     def cancel(self, job_id: str) -> bool:
         with self.connect() as db:
-            return db.execute("UPDATE jobs SET state='CANCELLED', token=NULL, lease_until=NULL "
+            return db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL "
                               "WHERE id=? AND state IN ('QUEUED','RUNNING')", (job_id,)).rowcount == 1
 
     def fail(self, job_id: str, token: str, stage: str, retryable: bool = False) -> bool:
         with self.connect() as db:
             return db.execute("UPDATE jobs SET state=CASE WHEN ? AND attempt<3 THEN 'QUEUED' ELSE 'FAILED' END, "
+                              "stage=CASE WHEN ? AND attempt<3 THEN 'waiting_retry' ELSE 'failed' END, "
                               "available_at=CASE WHEN ? AND attempt<3 THEN unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END ELSE 0 END, "
                               "result=?, token=NULL, lease_until=NULL "
                               "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
-                              (retryable, retryable, json.dumps({'stage': stage}), job_id, token)).rowcount == 1
+                              (retryable, retryable, retryable, json.dumps({'stage': stage}), job_id, token)).rowcount == 1
 
     def get(self, job_id: str) -> dict | None:
         with self.connect() as db:
-            row = db.execute('SELECT id, kind, state, attempt, result, payload FROM jobs WHERE id=?', (job_id,)).fetchone()
+            row = db.execute('SELECT id, kind, state, stage, attempt, result, payload FROM jobs WHERE id=?', (job_id,)).fetchone()
         if row is None:
             return None
         data = dict(row)

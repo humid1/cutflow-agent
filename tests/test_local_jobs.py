@@ -1,4 +1,6 @@
 import importlib.util
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -59,6 +61,40 @@ class LocalJobsTest(unittest.TestCase):
         self.assertTrue(self.jobs.cancel(job_id))
         self.assertFalse(self.jobs.finish(job_id, claim['token'], {}))
         self.assertEqual(self.jobs.get(job_id)['state'], 'CANCELLED')
+
+    def test_stage_updates_are_scoped_to_active_lease_and_job_type(self):
+        job_id = self.jobs.create('analyze', {})
+        self.assertEqual(self.jobs.get(job_id)['stage'], 'queued')
+        claim = self.jobs.claim()
+        self.assertEqual(self.jobs.get(job_id)['stage'], 'starting')
+        self.assertTrue(self.jobs.set_stage(job_id, claim['token'], 'transcribe'))
+        self.assertEqual(self.jobs.get(job_id)['stage'], 'transcribe')
+        self.assertFalse(self.jobs.set_stage(job_id, claim['token'], 'render'))
+        self.assertFalse(self.jobs.set_stage(job_id, 'wrong-token', 'select'))
+        self.assertTrue(self.jobs.cancel(job_id))
+        self.assertFalse(self.jobs.set_stage(job_id, claim['token'], 'select'))
+        self.assertEqual(self.jobs.get(job_id)['stage'], 'cancelled')
+
+    def test_expired_lease_cannot_update_stage(self):
+        job_id = self.jobs.create('preview', {})
+        claim = self.jobs.claim()
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job_id,))
+        self.assertFalse(self.jobs.set_stage(job_id, claim['token'], 'render'))
+        self.jobs.reap()
+        self.assertEqual(self.jobs.get(job_id)['stage'], 'waiting_retry')
+
+    def test_legacy_database_gets_stages_from_existing_states(self):
+        path = Path(self.tmp.name) / 'legacy.sqlite'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, '
+                       'state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, token TEXT, lease_until INTEGER, '
+                       'result TEXT, created INTEGER NOT NULL DEFAULT (unixepoch()))')
+            db.executemany('INSERT INTO jobs(id,kind,payload,state) VALUES (?, ?, ?, ?)',
+                           [(state, 'preview', '{}', state) for state in ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED')])
+        migrated = module.LocalJobs(path)
+        self.assertEqual([migrated.get(state)['stage'] for state in ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED')],
+                         ['queued', 'starting', 'completed', 'failed', 'cancelled'])
 
     def test_retry_backoff_and_attempt_limit(self):
         job_id = self.jobs.create('analyze', {})
