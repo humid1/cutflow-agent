@@ -60,6 +60,38 @@ class PlannerTest(unittest.TestCase):
                      planner.Sentence('b', 10000, 20000, '\u0301')]
         self.assertEqual(planner.select(sentences, 'e'), [])
 
+    def test_partial_topic_clues_are_grounded_and_keyword_remains_strict(self):
+        sentences = [planner.Sentence('s1', 0, 20000, '阴天在窗边的拍摄。'),
+                     planner.Sentence('s2', 20000, 45000, '然后调整布光。')]
+        result = planner.select(sentences, '窗边布光', 45, '阴天')
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['matchedTopicClues'], ['窗边', '布光'])
+        self.assertEqual(result[0]['evidenceSentenceIds'], ['s1', 's2'])
+        self.assertIn('仅匹配部分主题线索', result[0]['warnings'][0])
+        self.assertIn('包含必含原话', result[0]['reason'])
+        self.assertEqual(planner.select(sentences, '窗边布光', 45, '晴天'), [])
+
+    def test_insufficient_or_scattered_clues_do_not_make_a_candidate(self):
+        sparse = [planner.Sentence('s1', 0, 45000, '窗边有一张桌子。')]
+        self.assertEqual(planner.select(sparse, '窗边布光'), [])
+        scattered = [planner.Sentence('s1', 0, 25000, '窗边的场景。'),
+                     planner.Sentence('s2', 100000, 125000, '调整布光。')]
+        self.assertEqual(planner.select(scattered, '窗边布光'), [])
+        self.assertEqual(planner.diagnose_empty(scattered, '窗边布光')['code'], 'NO_MATCHING_WINDOW')
+
+    def test_full_topic_match_ranks_above_partial_with_same_timing(self):
+        sentences = [planner.Sentence('s1', 0, 45000, '窗边的布光。'),
+                     planner.Sentence('s2', 50000, 95000, '窗边布光。')]
+        result = planner.select(sentences, '窗边布光')
+        self.assertEqual([item['firstSentenceId'] for item in result], ['s2', 's1'])
+        self.assertNotIn('matchedTopicClues', result[0])
+        self.assertIn('matchedTopicClues', result[1])
+
+    def test_single_character_and_unrelated_topics_remain_literal(self):
+        sentences = [planner.Sentence('s1', 0, 45000, '这段讲人物。')]
+        self.assertEqual(planner.select(sentences, '光'), [])
+        self.assertEqual(planner.select(sentences, '窗边布光'), [])
+
 
 if __name__ == '__main__':
     unittest.main()

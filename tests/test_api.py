@@ -32,6 +32,17 @@ class ApiTest(unittest.TestCase):
         self.data['sentences'][0]['endMs'] = 0
         self.assertEqual(self.client.post('/api/local/plan', json=self.data).status_code, 422)
 
+    def test_partial_topic_clues_are_labeled_and_do_not_relax_required_words(self):
+        self.data['sentences'][0]['text'] = '阴天在窗边的布光很柔和。'
+        response = self.client.post('/api/local/plan', json=self.data)
+        self.assertEqual(response.status_code, 200)
+        candidate = response.json()['candidates'][0]
+        self.assertEqual(candidate['matchedTopicClues'], ['窗边', '布光'])
+        self.assertEqual(candidate['evidenceSentenceIds'], ['s1'])
+        self.assertIn('回听核对', candidate['warnings'][0])
+        self.data['requiredKeyword'] = '晴天'
+        self.assertEqual(self.client.post('/api/local/plan', json=self.data).json()['candidates'], [])
+
     def test_similar_speech_is_not_accepted_as_required_keyword(self):
         self.data['sentences'][0]['text'] = '银天的窗边布光很柔和。'
         response = self.client.post('/api/local/plan', json=self.data).json()

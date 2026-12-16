@@ -18,6 +18,35 @@ def normalize(value: str) -> str:
     return ''.join(unicodedata.normalize('NFKC', value).casefold().split())
 
 
+def topic_clues(value: str) -> list[str]:
+    """Extract bounded literal clues; these are not semantic synonyms or evidence by themselves."""
+    text = unicodedata.normalize('NFKC', value).casefold()
+    clues = []
+    seen = set()
+    for match in re.finditer(r'[\u4e00-\u9fff]+|[a-z0-9]+', text):
+        part = match.group()
+        parts = [part[i:i + 2] for i in range(len(part) - 1)] if '\u4e00' <= part[0] <= '\u9fff' else [part]
+        for clue in parts:
+            if len(clue) >= 2 and clue not in seen:
+                seen.add(clue)
+                clues.append(clue)
+                if len(clues) == 64:
+                    return clues
+    return clues
+
+
+def clue_mask(text: str, clues: list[str]) -> int:
+    mask = 0
+    for index, clue in enumerate(clues):
+        if clue in text:
+            mask |= 1 << index
+    return mask
+
+
+def enough_clues(mask: int, clues: list[str]) -> bool:
+    return bool(clues) and mask.bit_count() * 3 >= len(clues) * 2
+
+
 def validate_sentences(sentences: list[Sentence]) -> None:
     seen = set()
     previous_end = 0
@@ -34,6 +63,7 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
            required_keyword: str = '') -> list[dict]:
     """Return up to three source-grounded windows, with half-open millisecond times."""
     validate_sentences(sentences)
+    clues = topic_clues(topic)
     topic = normalize(topic)
     keyword = normalize(required_keyword)
     if not topic or target_sec not in (30, 45, 60):
@@ -41,6 +71,7 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
     # Evidence must occur within a sentence; cache normalization and matches once.
     normalized = [normalize(s.text) for s in sentences]
     topic_matches = [topic in text for text in normalized]
+    topic_masks = [clue_mask(text, clues) for text in normalized]
     keyword_matches = [bool(keyword) and keyword in text for text in normalized]
     # Unicode composition can cross a sentence boundary. Retain the original full-window
     # check for such unusual transcripts, so evidence and normalization stay consistent.
@@ -48,9 +79,10 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
                              for i in range(1, len(sentences)))
     candidates = []
     for left in range(len(sentences)):
-        topic_count = keyword_count = 0
+        topic_count = keyword_count = mask = 0
         for right in range(left, len(sentences)):
             topic_count += topic_matches[right]
+            mask |= topic_masks[right]
             keyword_count += keyword_matches[right]
             start, end = sentences[left].start_ms, sentences[right].end_ms
             seconds = (end - start) / 1000
@@ -58,40 +90,55 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
                 break
             if seconds < 20:
                 continue
-            if not topic_count or (keyword and not keyword_count):
+            if (not topic_count and not enough_clues(mask, clues)) or (keyword and not keyword_count):
                 continue
+            verified_mask = mask
             if boundary_sensitive:
                 text = normalize(''.join(s.text for s in sentences[left:right + 1]))
-                if topic not in text or (keyword and keyword not in text):
+                if (topic_count and topic not in text) or (keyword and keyword not in text):
                     continue
+                if not topic_count:
+                    verified_mask &= clue_mask(text, clues)
+                    if not enough_clues(verified_mask, clues):
+                        continue
             duration_score = max(0, 1 - abs(seconds - target_sec) / 30)
             complete = float(bool(re.search(r'[。！？.!?]$', sentences[right].text.strip())))
             before = start - sentences[left - 1].end_ms if left else 1000
             after = sentences[right + 1].start_ms - end if right + 1 < len(sentences) else 1000
             pause = min(1, max(0, before) / 500, max(0, after) / 500)
-            score = 0.4 + 0.3 * complete + 0.2 * duration_score + 0.1 * pause
-            candidates.append((round(score, 6), abs(seconds - target_sec), start, end, left, right))
+            coverage = 1 if topic_count else verified_mask.bit_count() / len(clues)
+            score = 0.4 * coverage + 0.3 * complete + 0.2 * duration_score + 0.1 * pause
+            candidates.append((round(score, 6), abs(seconds - target_sec), start, end, left, right, bool(topic_count), verified_mask))
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
     selected = []
-    for score, duration_delta, start, end, left, right in candidates:
+    for score, duration_delta, start, end, left, right, exact_topic, mask in candidates:
         def overlap(other: dict) -> float:
             intersection = max(0, min(end, other['outMs']) - max(start, other['inMs']))
             union = max(end, other['outMs']) - min(start, other['inMs'])
             return intersection / union
         if all(overlap(existing) <= 0.60 for existing in selected):
-            topic_ids = [sentences[i].id for i in range(left, right + 1) if topic_matches[i]]
+            topic_ids = ([sentences[i].id for i in range(left, right + 1) if topic_matches[i]] if exact_topic
+                         else [sentences[i].id for i in range(left, right + 1) if topic_masks[i] & mask])
             keyword_ids = [sentences[i].id for i in range(left, right + 1) if keyword_matches[i]]
             warnings = []
+            if not exact_topic:
+                warnings.append('仅匹配部分主题线索，请回听核对是否符合主题')
             if duration_delta > 5:
                 warnings.append('时长与目标相差超过 5 秒')
             if re.match(r'^(这|那|它|他|她|所以|因此)', sentences[left].text.strip()):
                 warnings.append('开头可能依赖上文，请回听')
             if left and re.search(r'如果|但是|不过|前提|只有|除非', sentences[left - 1].text):
                 warnings.append('前一句可能包含限定条件，请回听')
-            selected.append({'firstSentenceId': sentences[left].id, 'lastSentenceId': sentences[right].id,
-                             'inMs': start, 'outMs': end, 'evidenceSentenceIds': list(dict.fromkeys(topic_ids + keyword_ids)),
-                             'reason': '原文包含主题' + ('和必含词' if keyword else ''),
-                             'warnings': warnings, 'score': score})
+            candidate = {'firstSentenceId': sentences[left].id, 'lastSentenceId': sentences[right].id,
+                         'inMs': start, 'outMs': end, 'evidenceSentenceIds': list(dict.fromkeys(topic_ids + keyword_ids)),
+                         'reason': '原文包含主题' + ('和必含词' if keyword else ''), 'warnings': warnings, 'score': score}
+            if not exact_topic:
+                matched = [clue for index, clue in enumerate(clues) if mask & (1 << index)]
+                candidate['matchedTopicClues'] = matched
+                candidate['reason'] = '原文命中主题线索：' + '、'.join(matched[:6]) + ('等' if len(matched) > 6 else '')
+                if keyword:
+                    candidate['reason'] += '；包含必含原话'
+            selected.append(candidate)
         if len(selected) == 3:
             break
     return selected
@@ -121,6 +168,7 @@ def _one_edit_apart(a: str, b: str) -> bool:
 def diagnose_empty(sentences: list[Sentence], topic: str, required_keyword: str = '') -> dict:
     """Explain an empty result; similar sentences are pointers, never matching evidence."""
     validate_sentences(sentences)
+    clues = topic_clues(topic)
     topic, keyword = normalize(topic), normalize(required_keyword)
     texts = [normalize(sentence.text) for sentence in sentences]
     if keyword and not any(keyword in text for text in texts):
@@ -147,5 +195,9 @@ def diagnose_empty(sentences: list[Sentence], topic: str, required_keyword: str 
                     break
         return {'code': 'KEYWORD_NOT_FOUND', 'suggestions': suggestions, 'scanTruncated': truncated}
     if topic and not any(topic in text for text in texts):
-        return {'code': 'TOPIC_NOT_FOUND', 'suggestions': [], 'scanTruncated': False}
+        mask = 0
+        for text in texts:
+            mask |= clue_mask(text, clues)
+        if not enough_clues(mask, clues):
+            return {'code': 'TOPIC_NOT_FOUND', 'suggestions': [], 'scanTruncated': False}
     return {'code': 'NO_MATCHING_WINDOW', 'suggestions': [], 'scanTruncated': False}
