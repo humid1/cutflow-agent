@@ -111,18 +111,61 @@ let inputVersion = 0
 let editVersion = 0
 const recentProjectKey = 'cutflow.local.recentProject'
 const recentAnalysisKey = 'cutflow.local.recentAnalysis'
+const recentActivityKey = 'cutflow.local.recentActivity'
 
 function rememberProject(id: string) {
-  try { localStorage.setItem(recentProjectKey, id) } catch { /* Storage may be disabled. */ }
+  try {
+    localStorage.setItem(recentProjectKey, id)
+    localStorage.setItem(recentActivityKey, JSON.stringify({ type: 'project', id }))
+  } catch { /* Storage may be disabled. */ }
+}
+
+function rememberAnalysis(id: string) {
+  try {
+    localStorage.setItem(recentAnalysisKey, id)
+    localStorage.setItem(recentActivityKey, JSON.stringify({ type: 'analysis', id }))
+  } catch { /* Manual recovery remains available. */ }
+}
+
+function rememberUnsavedInput() {
+  const hasInput = !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value)
+  try { localStorage.setItem(recentActivityKey, JSON.stringify({ type: hasInput ? 'draft' : 'empty' })) } catch { /* Storage may be disabled. */ }
+}
+
+function warnBeforeUnload(event: BeforeUnloadEvent) {
+  const unsaved = localProject.value
+    ? (!!firstId.value && (!localProject.value.hasCurrentRevision || savedEditVersion !== editVersion || selectedRange.value.outsideEdits > 0))
+    : !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value)
+  if (unsaved || uploadBusy.value || !!pendingCreate || !!pendingSave || !!pendingRestore || !!pendingIntent ||
+      !!pendingAnalysis || !!pendingPreview || !!pendingExport) {
+    event.preventDefault()
+    event.returnValue = ''
+  }
 }
 
 onMounted(() => {
+  window.addEventListener('beforeunload', warnBeforeUnload)
   void loadProjects()
   try {
-    const id = localStorage.getItem(recentProjectKey)
-    if (id && /^[a-f0-9]{32}$/.test(id)) { restoreId.value = id; void restoreProject() }
+    const projectId = localStorage.getItem(recentProjectKey)
     const analysisId = localStorage.getItem(recentAnalysisKey)
-    if (analysisId && /^[a-f0-9]{32}$/.test(analysisId)) { restoreJobId.value = analysisId; restoreAnalysis() }
+    const stored = localStorage.getItem(recentActivityKey)
+    let activity: { type?: string; id?: string } | null = null
+    try { activity = stored ? JSON.parse(stored) : null } catch { /* Fall back to older stored keys. */ }
+    if (activity?.type === 'draft') {
+      restoreMessage.value = '上次输入尚未保存，刷新后无法恢复；可从项目列表或任务编号继续。'
+    } else if (activity?.type === 'empty') {
+      // An intentionally cleared workspace should not reopen older content.
+    } else if (activity?.type === 'analysis' && typeof activity.id === 'string' && /^[a-f0-9]{32}$/.test(activity.id)) {
+      restoreJobId.value = activity.id; restoreAnalysis()
+    } else if (activity?.type === 'project' && typeof activity.id === 'string' && /^[a-f0-9]{32}$/.test(activity.id)) {
+      restoreId.value = activity.id; void restoreProject()
+    } else if (projectId && /^[a-f0-9]{32}$/.test(projectId)) {
+      restoreId.value = projectId; void restoreProject()
+    } else if (analysisId && /^[a-f0-9]{32}$/.test(analysisId)) {
+      restoreJobId.value = analysisId; restoreAnalysis()
+    }
+    if (!restoreJobId.value && analysisId && /^[a-f0-9]{32}$/.test(analysisId)) restoreJobId.value = analysisId
   } catch { /* Manual project recovery remains available. */ }
 })
 
@@ -146,6 +189,12 @@ function openProject(id: string) {
   if (saving.value || uploadBusy.value || analysisBusy.value || !id.trim()) return
   const hasContent = !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value || uploadedId.value || localProject.value)
   if (hasContent && !window.confirm('读取项目会替换当前页面内容，未保存的修改将丢失。继续吗？')) return
+  analysisGeneration++
+  window.clearTimeout(analysisTimer)
+  if (analysisJob.value) {
+    recoveringJob = true
+    analysisState.value = '正在读取项目；分析任务未取消，可再次读取任务。'
+  }
   restoreId.value = id.trim()
   void restoreProject()
 }
@@ -160,12 +209,14 @@ async function restoreProject() {
   restoreMessage.value = ''
   const snapshot = inputVersion
   const editSnapshot = editVersion
+  const analysisSnapshot = analysisGeneration
   const requestedId = restoreId.value.trim()
   try {
     const response = await fetch(`/api/local/projects/${encodeURIComponent(requestedId)}`)
     if (!response.ok) throw new Error(response.status === 404 ? '找不到该本地项目。' : '无法读取本地项目，请检查数据库配置。')
     const project = await response.json()
-    if (snapshot !== inputVersion || editSnapshot !== editVersion || requestedId !== restoreId.value.trim() || uploadBusy.value || analysisBusy.value) {
+    if (snapshot !== inputVersion || editSnapshot !== editVersion || analysisSnapshot !== analysisGeneration ||
+        requestedId !== restoreId.value.trim() || uploadBusy.value || analysisBusy.value) {
       restoreMessage.value = '页面内容已更改，请再次读取项目。'
       return
     }
@@ -291,6 +342,7 @@ async function restoreHistory() {
   pendingRestore ??= { projectId: project.id, key: crypto.randomUUID(), body }
   const inputSnapshot = inputVersion
   const editSnapshot = editVersion
+  const analysisSnapshot = analysisGeneration
   saving.value = true
   historyMessage.value = ''
   try {
@@ -303,7 +355,8 @@ async function restoreHistory() {
     }
     pendingRestore = null
     void loadProjects()
-    if (inputSnapshot !== inputVersion || editSnapshot !== editVersion || localProject.value?.id !== project.id || uploadBusy.value || analysisBusy.value) {
+    if (inputSnapshot !== inputVersion || editSnapshot !== editVersion || analysisSnapshot !== analysisGeneration ||
+        localProject.value?.id !== project.id || uploadBusy.value || analysisBusy.value) {
       if (localProject.value?.id === project.id && localProject.value.revision === project.revision) {
         localProject.value.revision = result.revision
         savedEditVersion = -1
@@ -324,6 +377,7 @@ async function restoreHistory() {
 
 watch([topic, keyword, duration, transcript], () => {
   inputVersion++
+  rememberUnsavedInput()
   candidates.value = null
   diagnostics.value = null
   submittedSentences.value = []
@@ -401,6 +455,7 @@ async function updateProjectIntent() {
   pendingIntent ??= { projectId: project.id, key: crypto.randomUUID(), body: JSON.stringify(desired) }
   const inputSnapshot = inputVersion
   const editSnapshot = editVersion
+  const analysisSnapshot = analysisGeneration
   const projectId = project.id
   saving.value = true
   intentMessage.value = ''
@@ -422,7 +477,8 @@ async function updateProjectIntent() {
     previewGeneration++; exportGeneration++
     window.clearTimeout(previewTimer); window.clearTimeout(exportTimer)
     previewJob.value = ''; previewReady.value = false; exportJob.value = ''; exportReady.value = false
-    if (inputSnapshot !== inputVersion || editSnapshot !== editVersion || localProject.value?.id !== projectId || uploadBusy.value || analysisBusy.value) {
+    if (inputSnapshot !== inputVersion || editSnapshot !== editVersion || analysisSnapshot !== analysisGeneration ||
+        localProject.value?.id !== projectId || uploadBusy.value || analysisBusy.value) {
       if (localProject.value?.id === projectId) localProject.value = null
       restoreMessage.value = '目标已更新，但页面内容已变化。请按项目编号重新读取后继续。'
       return
@@ -441,6 +497,7 @@ async function createProject() {
   saving.value = true
   saveMessage.value = ''
   const snapshot = inputVersion
+  const analysisSnapshot = analysisGeneration
   try {
     const sentences = submittedSentences.value
     const body = JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value, topic: topic.value, targetSec: duration.value,
@@ -450,7 +507,7 @@ async function createProject() {
       body: pendingCreate.body, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingCreate.key } })
     if (!response.ok) throw new Error(response.status === 503 ? '本地版本存储尚未配置。' : '创建失败，请检查转写。')
     const project = await response.json()
-    if (snapshot !== inputVersion) return
+    if (snapshot !== inputVersion || analysisSnapshot !== analysisGeneration) return
     localProject.value = { ...project, hasCurrentRevision: false }
     rememberProject(project.id)
     void loadProjects()
@@ -540,6 +597,7 @@ function selectVideo(event: Event) {
   try { localStorage.removeItem(recentProjectKey); localStorage.removeItem(recentAnalysisKey) } catch { /* Storage may be disabled. */ }
   pendingCreate = null
   selectedFile.value = file ?? null
+  rememberUnsavedInput()
   uploadAuthorized.value = false
   uploadMessage.value = ''
   uploadProgress.value = 0
@@ -630,7 +688,7 @@ async function uploadVideo() {
     uploadMessage.value = e instanceof TypeError ? '网络中断，请重试以恢复进度。' : (e as Error).message
   } finally { uploadBusy.value = false }
 }
-onBeforeUnmount(() => { analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
 function taskStage(stage: string, kind: 'analyze' | 'preview' | 'export') {
   const labels: Record<string, string> = {
     starting: '准备任务', probe: '检查素材', extract_audio: '提取音频', transcribe: '识别语音',
@@ -815,6 +873,7 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
       submittedSentences.value = sentences
       candidates.value = job.result.candidates
       diagnostics.value = job.result.diagnostics ?? null
+      rememberAnalysis(jobId)
       analysisInputSnapshot = inputVersion
       analysisState.value = '分析完成，请检查原文和候选。'
       return
@@ -834,7 +893,7 @@ function restoreAnalysis() {
   analysisGeneration++
   window.clearTimeout(analysisTimer)
   analysisJob.value = id
-  try { localStorage.setItem(recentAnalysisKey, id) } catch { /* Manual recovery remains available. */ }
+  rememberAnalysis(id)
   recoveringJob = true
   recoveredAnalysis.value = null
   analysisInputSnapshot = inputVersion
@@ -857,6 +916,7 @@ function applyRecoveredAnalysis() {
   submittedSentences.value = result.transcript.sentences
   candidates.value = result.candidates
   diagnostics.value = result.diagnostics ?? null
+  rememberAnalysis(analysisJob.value)
   recoveredAnalysis.value = null
   analysisInputSnapshot = inputVersion
   analysisState.value = '已载入任务结果，请检查原文和候选。'
@@ -878,7 +938,7 @@ async function startAnalysis() {
     if (generation !== analysisGeneration) return
     pendingAnalysis = null
     analysisJob.value = result.jobId
-    try { localStorage.setItem(recentAnalysisKey, result.jobId) } catch { /* Manual recovery remains available. */ }
+    if (inputSnapshot === inputVersion) rememberAnalysis(result.jobId)
     recoveringJob = false
     restoreJobId.value = result.jobId
     analysisInputSnapshot = inputSnapshot
