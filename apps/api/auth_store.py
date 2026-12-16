@@ -1,0 +1,165 @@
+"""Internal invitation, session and ownership primitives; not an HTTP security boundary."""
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+INVITATION_TTL = 24 * 60 * 60
+SESSION_TTL = 7 * 24 * 60 * 60
+MAX_INVITATION_TTL = 7 * 24 * 60 * 60
+MAX_SESSION_TTL = 30 * 24 * 60 * 60
+RESOURCE_KINDS = frozenset({'project', 'upload', 'job'})
+
+
+def _token_digest(token: object) -> str | None:
+    if not isinstance(token, str) or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
+        return None
+    return hashlib.sha256(token.encode('ascii')).hexdigest()
+
+
+def _id_valid(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value) is not None
+
+
+def _ttl(value: int, maximum: int) -> int:
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ValueError('Invalid lifetime')
+    return value
+
+
+class AuthStore:
+    def __init__(self, database: Path):
+        self.database = database
+        with self.connect() as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS accounts (
+                    id TEXT PRIMARY KEY, active INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+                );
+                CREATE TABLE IF NOT EXISTS invitations (
+                    token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL, used_at INTEGER,
+                    FOREIGN KEY (account_id) REFERENCES accounts(id)
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, csrf_hash TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL, revoked_at INTEGER,
+                    FOREIGN KEY (account_id) REFERENCES accounts(id)
+                );
+                CREATE TABLE IF NOT EXISTS resource_owners (
+                    kind TEXT NOT NULL, resource_id TEXT NOT NULL, account_id TEXT NOT NULL,
+                    PRIMARY KEY (kind, resource_id), FOREIGN KEY (account_id) REFERENCES accounts(id)
+                );
+                CREATE INDEX IF NOT EXISTS sessions_account_idx ON sessions(account_id);
+                CREATE INDEX IF NOT EXISTS resources_account_idx ON resource_owners(account_id, kind);
+            ''')
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.database, timeout=10)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA secure_delete=ON')
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def create_account(self) -> str:
+        account_id = uuid.uuid4().hex
+        with self.connect() as db:
+            db.execute('INSERT INTO accounts (id) VALUES (?)', (account_id,))
+        return account_id
+
+    def issue_invitation(self, account_id: str, ttl: int = INVITATION_TTL) -> str:
+        _ttl(ttl, MAX_INVITATION_TTL)
+        if not _id_valid(account_id):
+            raise ValueError('Invalid account')
+        token = secrets.token_urlsafe(32)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM accounts WHERE id=? AND active=1', (account_id,)).fetchone():
+                raise ValueError('Account unavailable')
+            db.execute('INSERT INTO invitations (token_hash, account_id, expires_at) VALUES (?, ?, unixepoch()+?)',
+                       (_token_digest(token), account_id, ttl))
+        return token
+
+    def redeem_invitation(self, token: str, session_ttl: int = SESSION_TTL) -> dict | None:
+        _ttl(session_ttl, MAX_SESSION_TTL)
+        digest = _token_digest(token)
+        if digest is None:
+            return None
+        session, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            invite = db.execute('SELECT i.account_id FROM invitations i JOIN accounts a ON a.id=i.account_id '
+                                'WHERE i.token_hash=? AND i.used_at IS NULL AND i.expires_at>unixepoch() AND a.active=1',
+                                (digest,)).fetchone()
+            if invite is None:
+                return None
+            db.execute('UPDATE invitations SET used_at=unixepoch() WHERE token_hash=?', (digest,))
+            db.execute('INSERT INTO sessions (token_hash, account_id, csrf_hash, expires_at) VALUES (?, ?, ?, unixepoch()+?)',
+                       (_token_digest(session), invite['account_id'], _token_digest(csrf), session_ttl))
+            expires_at = db.execute('SELECT expires_at FROM sessions WHERE token_hash=?', (_token_digest(session),)).fetchone()[0]
+            return {'accountId': invite['account_id'], 'sessionToken': session, 'csrfToken': csrf, 'expiresAt': expires_at}
+
+    def authenticate(self, token: str, csrf_token: str | None = None, require_csrf: bool = False) -> str | None:
+        digest = _token_digest(token)
+        csrf_digest = _token_digest(csrf_token) if require_csrf else None
+        if digest is None or (require_csrf and csrf_digest is None):
+            return None
+        with self.connect() as db:
+            row = db.execute('SELECT s.account_id, s.csrf_hash FROM sessions s JOIN accounts a ON a.id=s.account_id '
+                             'WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>unixepoch() AND a.active=1',
+                             (digest,)).fetchone()
+        if row is None or (require_csrf and not secrets.compare_digest(row['csrf_hash'], csrf_digest)):
+            return None
+        return row['account_id']
+
+    def revoke_session(self, token: str) -> bool:
+        digest = _token_digest(token)
+        if digest is None:
+            return False
+        with self.connect() as db:
+            return db.execute('UPDATE sessions SET revoked_at=unixepoch() WHERE token_hash=? AND revoked_at IS NULL',
+                              (digest,)).rowcount == 1
+
+    def deactivate_account(self, account_id: str) -> bool:
+        if not _id_valid(account_id):
+            return False
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute('UPDATE accounts SET active=0 WHERE id=? AND active=1', (account_id,)).rowcount
+            if changed:
+                db.execute('UPDATE sessions SET revoked_at=COALESCE(revoked_at,unixepoch()) WHERE account_id=?', (account_id,))
+            return changed == 1
+
+    def bind_resource(self, account_id: str, kind: str, resource_id: str) -> bool:
+        """Bind once; existing ownership is immutable. Callers must coordinate resource creation."""
+        if not _id_valid(account_id) or not isinstance(kind, str) or kind not in RESOURCE_KINDS or not _id_valid(resource_id):
+            raise ValueError('Invalid resource binding')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM accounts WHERE id=? AND active=1', (account_id,)).fetchone():
+                return False
+            existing = db.execute('SELECT account_id FROM resource_owners WHERE kind=? AND resource_id=?',
+                                  (kind, resource_id)).fetchone()
+            if existing:
+                return existing['account_id'] == account_id
+            db.execute('INSERT INTO resource_owners (kind, resource_id, account_id) VALUES (?, ?, ?)',
+                       (kind, resource_id, account_id))
+            return True
+
+    def owns(self, account_id: str, kind: str, resource_id: str) -> bool:
+        if not _id_valid(account_id) or not isinstance(kind, str) or kind not in RESOURCE_KINDS or not _id_valid(resource_id):
+            return False
+        with self.connect() as db:
+            return db.execute('SELECT 1 FROM resource_owners r JOIN accounts a ON a.id=r.account_id '
+                              'WHERE r.kind=? AND r.resource_id=? AND r.account_id=? AND a.active=1',
+                              (kind, resource_id, account_id)).fetchone() is not None

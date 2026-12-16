@@ -1,0 +1,123 @@
+import secrets
+import sqlite3
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'apps/api'))
+from auth_store import AuthStore
+
+
+class AuthStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = AuthStore(Path(self.tmp.name) / 'auth.sqlite')
+        self.first = self.store.create_account()
+        self.second = self.store.create_account()
+
+    def test_invitation_is_single_use_under_concurrency(self):
+        invite = self.store.issue_invitation(self.first)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.store.redeem_invitation(invite), range(2)))
+        sessions = [result for result in results if result is not None]
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]['accountId'], self.first)
+        self.assertIsNone(self.store.redeem_invitation(invite))
+
+    def test_expiry_and_csrf_are_enforced(self):
+        invite = self.store.issue_invitation(self.first)
+        session = self.store.redeem_invitation(invite)
+        token, csrf = session['sessionToken'], session['csrfToken']
+        self.assertEqual(self.store.authenticate(token), self.first)
+        self.assertEqual(self.store.authenticate(token, csrf, require_csrf=True), self.first)
+        self.assertIsNone(self.store.authenticate(token, require_csrf=True))
+        self.assertIsNone(self.store.authenticate(token, secrets.token_urlsafe(32), require_csrf=True))
+        with self.store.connect() as db:
+            db.execute('UPDATE sessions SET expires_at=unixepoch()-1')
+        self.assertIsNone(self.store.authenticate(token, csrf, require_csrf=True))
+        expired = self.store.issue_invitation(self.first)
+        with self.store.connect() as db:
+            db.execute('UPDATE invitations SET expires_at=unixepoch()-1 WHERE used_at IS NULL')
+        self.assertIsNone(self.store.redeem_invitation(expired))
+
+    def test_tokens_are_not_persisted_in_plaintext(self):
+        invite = self.store.issue_invitation(self.first)
+        session = self.store.redeem_invitation(invite)
+        with self.store.connect() as db:
+            data = '\n'.join(db.iterdump())
+        for value in (invite, session['sessionToken'], session['csrfToken']):
+            self.assertNotIn(value, data)
+
+    def test_failed_session_insert_does_not_consume_invitation(self):
+        existing = self.store.redeem_invitation(self.store.issue_invitation(self.first))
+        invite = self.store.issue_invitation(self.first)
+        with patch('auth_store.secrets.token_urlsafe', side_effect=[existing['sessionToken'], secrets.token_urlsafe(32)]):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.store.redeem_invitation(invite)
+        self.assertEqual(self.store.redeem_invitation(invite)['accountId'], self.first)
+
+    def test_revocation_and_deactivation_disable_access(self):
+        session = self.store.redeem_invitation(self.store.issue_invitation(self.first))
+        other = self.store.redeem_invitation(self.store.issue_invitation(self.first))
+        pending = self.store.issue_invitation(self.first)
+        self.assertTrue(self.store.revoke_session(session['sessionToken']))
+        self.assertFalse(self.store.revoke_session(session['sessionToken']))
+        self.assertIsNone(self.store.authenticate(session['sessionToken']))
+        self.assertTrue(self.store.deactivate_account(self.first))
+        self.assertIsNone(self.store.authenticate(other['sessionToken']))
+        self.assertIsNone(self.store.redeem_invitation(pending))
+        self.assertFalse(self.store.deactivate_account(self.first))
+
+    def test_deactivation_racing_redemption_cannot_leave_valid_session(self):
+        invite = self.store.issue_invitation(self.first)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            redeem = pool.submit(self.store.redeem_invitation, invite)
+            deactivate = pool.submit(self.store.deactivate_account, self.first)
+            session = redeem.result()
+            self.assertTrue(deactivate.result())
+        if session is not None:
+            self.assertIsNone(self.store.authenticate(session['sessionToken']))
+        self.assertIsNone(self.store.redeem_invitation(invite))
+
+    def test_ownership_is_immutable_and_denies_unknown_resources(self):
+        resource = 'a' * 32
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda account: self.store.bind_resource(account, 'project', resource),
+                                    (self.first, self.second)))
+        self.assertEqual(results.count(True), 1)
+        winner = self.first if results[0] else self.second
+        loser = self.second if results[0] else self.first
+        self.assertTrue(self.store.bind_resource(winner, 'project', resource))
+        self.assertFalse(self.store.bind_resource(loser, 'project', resource))
+        self.assertTrue(self.store.owns(winner, 'project', resource))
+        self.assertFalse(self.store.owns(loser, 'project', resource))
+        self.assertFalse(self.store.owns(winner, 'upload', resource))
+        self.assertFalse(self.store.owns(winner, 'project', 'bad-id'))
+        self.assertTrue(self.store.deactivate_account(winner))
+        self.assertFalse(self.store.owns(winner, 'project', resource))
+        self.assertFalse(self.store.bind_resource(loser, 'project', resource))
+
+    def test_each_resource_kind_requires_the_same_active_owner(self):
+        resources = {'project': 'a' * 32, 'upload': 'b' * 32, 'job': 'c' * 32}
+        for kind, resource in resources.items():
+            with self.subTest(kind=kind):
+                self.assertFalse(self.store.owns(self.first, kind, resource))
+                self.assertTrue(self.store.bind_resource(self.first, kind, resource))
+                self.assertTrue(self.store.owns(self.first, kind, resource))
+                self.assertFalse(self.store.owns(self.second, kind, resource))
+
+    def test_invalid_values_fail_without_authenticating(self):
+        self.assertIsNone(self.store.redeem_invitation('invalid'))
+        self.assertIsNone(self.store.authenticate('x' * 100000))
+        self.assertFalse(self.store.revoke_session('invalid'))
+        for ttl in (0, -1, True, 999999999):
+            with self.subTest(ttl=ttl), self.assertRaises(ValueError):
+                self.store.issue_invitation(self.first, ttl)
+        with self.assertRaises(ValueError):
+            self.store.bind_resource(self.first, 'path', 'a' * 32)
+        self.assertFalse(self.store.owns(self.first, [], 'a' * 32))

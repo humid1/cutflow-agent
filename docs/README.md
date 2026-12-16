@@ -22,6 +22,8 @@
 
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
+安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
+
 ## 立项时优先验证
 
 | 当前假设 | 需要的证据 | 推翻后的选择 |
