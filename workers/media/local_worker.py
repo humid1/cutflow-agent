@@ -12,9 +12,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
 from local_jobs import LocalJobs
 from local_uploads import LocalUploads
-from analyze import analyze, AnalysisError
-from revision_render import render_verified
-from artifact_cleanup import cleanup_artifacts
+if __package__:
+    from .analyze import analyze, AnalysisError
+    from .revision_render import render_verified
+    from .artifact_cleanup import cleanup_artifacts
+else:
+    from analyze import analyze, AnalysisError
+    from revision_render import render_verified
+    from artifact_cleanup import cleanup_artifacts
 
 
 def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 2,

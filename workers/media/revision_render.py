@@ -8,8 +8,12 @@ import re
 import tempfile
 from pathlib import Path
 
-from render import render
-from quality import check_output
+if __package__:
+    from .render import render
+    from .quality import check_output
+else:
+    from render import render
+    from quality import check_output
 
 
 def render_spec(revision: dict) -> dict:

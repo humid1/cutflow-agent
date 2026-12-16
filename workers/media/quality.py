@@ -7,7 +7,10 @@ import subprocess
 from fractions import Fraction
 from pathlib import Path
 
-from cancellable_process import run_cancellable
+if __package__:
+    from .cancellable_process import run_cancellable
+else:
+    from cancellable_process import run_cancellable
 
 
 def check_output(path: Path, expected_duration_ms: int, quality: str, check_cancel=None) -> None:

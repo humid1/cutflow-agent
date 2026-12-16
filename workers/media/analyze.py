@@ -9,9 +9,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
 from planner import Sentence, select, diagnose_empty
-from probe import probe
-from extract_audio import extract_audio
-from transcribe import transcribe
+if __package__:
+    from .probe import probe
+    from .extract_audio import extract_audio
+    from .transcribe import transcribe
+else:
+    from probe import probe
+    from extract_audio import extract_audio
+    from transcribe import transcribe
 
 
 class AnalysisError(Exception):

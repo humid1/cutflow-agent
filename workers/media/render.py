@@ -8,7 +8,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from cancellable_process import run_cancellable
+if __package__:
+    from .cancellable_process import run_cancellable
+else:
+    from cancellable_process import run_cancellable
 
 
 def project_cues(cues: list[dict], start: int, end: int) -> list[dict]:

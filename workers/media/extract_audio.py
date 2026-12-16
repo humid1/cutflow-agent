@@ -6,7 +6,10 @@ import math
 import subprocess
 from pathlib import Path
 
-from cancellable_process import run_cancellable
+if __package__:
+    from .cancellable_process import run_cancellable
+else:
+    from cancellable_process import run_cancellable
 
 
 def extract_audio(source: Path, output: Path, check_cancel=None) -> None:

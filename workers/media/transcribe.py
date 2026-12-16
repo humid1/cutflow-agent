@@ -9,7 +9,10 @@ import tempfile
 from pathlib import Path
 from typing import Iterable, Protocol
 
-from cancellable_process import run_cancellable
+if __package__:
+    from .cancellable_process import run_cancellable
+else:
+    from cancellable_process import run_cancellable
 
 
 class Segment(Protocol):
