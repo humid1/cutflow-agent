@@ -4,6 +4,7 @@ import { ref, computed, watch, onBeforeUnmount, onMounted } from 'vue'
 type Sentence = { id: string; startMs: number; endMs: number; text: string }
 type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
 type Diagnostics = { code: string; suggestions: { sentenceId: string; startMs: number; endMs: number; text: string }[]; scanTruncated: boolean }
+type Ranking = { mode: 'rules' | 'model' | 'rules_fallback' }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
 type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null; expiresAt: number | null }
 type DeletionReceipt = { id: string; startedAt: number; state: 'CLEANING' | 'RESIDUAL_REVIEW' }
@@ -14,6 +15,9 @@ const duration = ref(45)
 const transcript = ref('')
 const candidates = ref<Candidate[] | null>(null)
 const diagnostics = ref<Diagnostics | null>(null)
+const rerankConfigured = ref(false)
+const useLocalModel = ref(false)
+const rankingMessage = ref('')
 const error = ref('')
 const busy = ref(false)
 const submittedSentences = ref<Sentence[]>([])
@@ -33,7 +37,7 @@ const analysisJob = ref('')
 const analysisState = ref('')
 const analysisBusy = ref(false)
 const restoreJobId = ref('')
-const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[]; diagnostics?: Diagnostics | null; context: AnalysisContext } | null>(null)
+const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[]; diagnostics?: Diagnostics | null; ranking?: Ranking; context: AnalysisContext } | null>(null)
 let analysisGeneration = 0
 let analysisTimer: number | undefined
 let analysisInputSnapshot = 0
@@ -154,6 +158,7 @@ onMounted(() => {
   window.addEventListener('beforeunload', warnBeforeUnload)
   void loadProjects()
   void loadDeletions()
+  void loadCapabilities()
   try {
     const projectId = localStorage.getItem(recentProjectKey)
     const analysisId = localStorage.getItem(recentAnalysisKey)
@@ -175,6 +180,26 @@ onMounted(() => {
     }
     if (!restoreJobId.value && analysisId && /^[a-f0-9]{32}$/.test(analysisId)) restoreJobId.value = analysisId
   } catch { /* Manual project recovery remains available. */ }
+})
+
+async function loadCapabilities() {
+  try {
+    const response = await fetch('/api/local/capabilities')
+    if (response.ok) rerankConfigured.value = (await response.json()).rerankConfigured === true
+  } catch { /* Rules remain available when capability discovery fails. */ }
+}
+
+function rankingLabel(ranking: Ranking | undefined) {
+  if (ranking?.mode === 'model') return '本次使用本机模型服务重排；切点和原文依据仍由规则校验。'
+  if (ranking?.mode === 'rules_fallback') return '模型未返回有效排序，已回退到规则结果。'
+  return '本次使用规则排序。'
+}
+
+watch(useLocalModel, () => {
+  inputVersion++
+  candidates.value = null
+  diagnostics.value = null
+  rankingMessage.value = ''
 })
 
 async function loadProjects(append = false) {
@@ -467,6 +492,7 @@ watch([topic, keyword, duration, transcript], () => {
   rememberUnsavedInput()
   candidates.value = null
   diagnostics.value = null
+  rankingMessage.value = ''
   submittedSentences.value = []
   firstId.value = ''
   validation.value = ''
@@ -960,6 +986,7 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
       submittedSentences.value = sentences
       candidates.value = job.result.candidates
       diagnostics.value = job.result.diagnostics ?? null
+      rankingMessage.value = rankingLabel(job.result.ranking)
       rememberAnalysis(jobId)
       analysisInputSnapshot = inputVersion
       analysisState.value = '分析完成，请检查原文和候选。'
@@ -1003,6 +1030,7 @@ function applyRecoveredAnalysis() {
   submittedSentences.value = result.transcript.sentences
   candidates.value = result.candidates
   diagnostics.value = result.diagnostics ?? null
+  rankingMessage.value = rankingLabel(result.ranking)
   rememberAnalysis(analysisJob.value)
   recoveredAnalysis.value = null
   analysisInputSnapshot = inputVersion
@@ -1011,7 +1039,7 @@ function applyRecoveredAnalysis() {
 async function startAnalysis() {
   if (saving.value) return
   if (!uploadedId.value || analysisBusy.value || !topic.value.trim()) { analysisState.value = '请先上传素材并填写主题。'; return }
-  const body = JSON.stringify({ uploadId: uploadedId.value, topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value })
+  const body = JSON.stringify({ uploadId: uploadedId.value, topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, useLocalModel: useLocalModel.value })
   if (pendingAnalysis && pendingAnalysis.body !== body) { analysisState.value = '上次提交结果未知，请恢复原目标后重试。'; return }
   pendingAnalysis ??= { key: crypto.randomUUID(), body }
   analysisBusy.value = true
@@ -1082,6 +1110,7 @@ async function submit() {
   error.value = ''
   candidates.value = null
   diagnostics.value = null
+  rankingMessage.value = ''
   firstId.value = ''
   submittedSentences.value = []
   const requestVersion = inputVersion
@@ -1089,13 +1118,14 @@ async function submit() {
     const sentences = parseTranscript(transcript.value)
     if (!topic.value.trim() || !sentences.length) throw new Error('请填写主题并至少输入一句转写。')
     busy.value = true
-    const response = await fetch('/api/local/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, sentences }) })
+    const response = await fetch('/api/local/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, sentences, useLocalModel: useLocalModel.value }) })
     if (!response.ok) throw new Error(response.status === 422 ? '请检查时间顺序、句子范围和目标时长。' : '服务暂时不可用，请稍后重试。')
     const result = await response.json()
     if (requestVersion !== inputVersion) return
     submittedSentences.value = sentences
     candidates.value = result.candidates
     diagnostics.value = result.diagnostics ?? null
+    rankingMessage.value = rankingLabel(result.ranking)
   } catch (e) {
     if (requestVersion === inputVersion) error.value = e instanceof TypeError ? '无法连接本地服务，请确认 API 已启动。' : (e as Error).message
   } finally { busy.value = false }
@@ -1142,11 +1172,12 @@ async function submit() {
       <label for="video-file">选择视频 <small>选填</small></label><input id="video-file" ref="videoFileInput" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy" @change="selectVideo"><video v-if="sourceUrl" ref="video" class="player" :src="sourceUrl" controls playsinline preload="metadata" aria-label="原片播放器" @error="sourceError = '原片无法播放，请检查素材是否存在及浏览器是否支持该格式。'" @loadedmetadata="sourceError = ''"></video><p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p><label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label><button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button><progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" :readonly="!!localProject" maxlength="200" placeholder="例如：窗边布光" required>
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration" :disabled="!!localProject"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" :readonly="!!localProject" maxlength="200" placeholder="例如：阴天"></div></div>
+      <label v-if="rerankConfigured" class="consent"><input v-model="useLocalModel" type="checkbox" :disabled="busy || analysisBusy || saving">允许本机模型服务重排候选</label><p v-if="rerankConfigured" class="hint">启用后会向本机模型服务发送候选原文及上下文；请先确认该服务没有转发到外部。后台执行器也须配置同一模型。</p>
       <button v-if="localProject && !editingIntent" type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="beginIntentEdit">更改项目目标</button><div v-if="localProject && editingIntent" class="intent-editor"><p class="hint">更新后可复用原片与转写，需要重新选择片段并保存。</p><label for="intent-topic">新主题</label><input id="intent-topic" v-model="intentTopic" maxlength="200"><div class="row"><div><label for="intent-duration">新目标时长</label><select id="intent-duration" v-model.number="intentDuration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="intent-keyword">新必含原话</label><input id="intent-keyword" v-model="intentKeyword" maxlength="200"></div></div><p v-if="intentMessage" class="warning" role="status">{{ intentMessage }}</p><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="updateProjectIntent">确认更新目标</button> <button type="button" class="secondary" :disabled="saving" @click="editingIntent = false">收起</button></div>
       <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button type="button" class="secondary" @click="cancelAnalysis">取消任务</button> <button v-if="recoveredAnalysis" type="button" class="secondary" @click="applyRecoveredAnalysis">载入任务结果</button></div>
       <label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
-    </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div>
+    </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
       <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p v-if="diagnostics?.code === 'KEYWORD_NOT_FOUND'">转写中没有准确找到必含原话，请回听并核对。手选时仍会按原文严格校验。</p><p v-else-if="diagnostics?.code === 'TOPIC_NOT_FOUND'">转写中没有找到足够的主题线索，请检查主题或原文后重试。</p><p v-else>没有找到符合条件的连续片段，可以调整条件或手选句子。</p><div v-if="diagnostics?.suggestions?.length" class="similar-cues"><p>以下是有一处字符差异的原文线索，仅供回听，不代表必含词已命中。</p><ul class="context"><li v-for="item in diagnostics.suggestions" :key="item.sentenceId"><button type="button" class="time-link" :disabled="!sourceUrl || !!sourceError" @click="seek(item.startMs)">{{ clock(item.startMs) }}</button><span>{{ item.text }}</span></li></ul><p v-if="!sourceUrl" class="hint">关联原片后可点击时间回听。</p></div><p v-if="diagnostics?.scanTruncated" class="hint">仅检查了部分转写，请继续人工核对。</p></div>
       <div v-else class="candidate-list"><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>

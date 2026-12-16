@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
 from planner import Sentence, select, validate_sentences, diagnose_empty
+from local_reranker import configured as configured_reranker
 from edit import EditError, build_edit
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
@@ -46,6 +47,7 @@ class PlanRequest(BaseModel):
     topic: str = Field(min_length=1, max_length=200)
     targetSec: int = 45
     requiredKeyword: str = Field(default='', max_length=200)
+    useLocalModel: bool = False
     sentences: list[TranscriptSentence] = Field(max_length=2000)
 
 
@@ -114,6 +116,7 @@ class LocalAnalysisRequest(BaseModel):
     topic: str = Field(min_length=1, max_length=200)
     targetSec: int = 45
     requiredKeyword: str = Field(default='', max_length=200)
+    useLocalModel: bool = False
 
 
 class LocalPreviewRequest(BaseModel):
@@ -181,12 +184,21 @@ def health():
     return {'status': 'ok'}
 
 
+@app.get('/api/local/capabilities')
+def local_capabilities():
+    return {'rerankConfigured': configured_reranker() is not None}
+
+
 @app.post('/api/local/plan')
 def plan(request: PlanRequest):
     try:
         sentences = [Sentence(s.id, s.startMs, s.endMs, s.text) for s in request.sentences]
-        candidates = select(sentences, request.topic, request.targetSec, request.requiredKeyword)
-        return {'candidates': candidates, 'diagnostics': None if candidates else diagnose_empty(sentences, request.topic, request.requiredKeyword)}
+        ranker = configured_reranker() if request.useLocalModel else None
+        reorder = (ranker.rank if ranker is not None else lambda _: None) if request.useLocalModel else None
+        ranking = {}
+        candidates = select(sentences, request.topic, request.targetSec, request.requiredKeyword, reorder=reorder, ranking_info=ranking)
+        return {'candidates': candidates, 'diagnostics': None if candidates else diagnose_empty(sentences, request.topic, request.requiredKeyword),
+                'ranking': ranking}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -417,9 +429,11 @@ def create_local_analysis(request: LocalAnalysisRequest, idempotency_key: str = 
     try:
         def create():
             source = upload_store().completed_path(request.uploadId)
-            return job_store().create('analyze', {'source': str(source), 'model': str(app.state.model), 'uploadId': request.uploadId,
-                                      'topic': request.topic, 'targetSec': request.targetSec,
-                                      'requiredKeyword': request.requiredKeyword}, idempotency_key)
+            payload = {'source': str(source), 'model': str(app.state.model), 'uploadId': request.uploadId,
+                       'topic': request.topic, 'targetSec': request.targetSec, 'requiredKeyword': request.requiredKeyword}
+            if request.useLocalModel:
+                payload['useLocalModel'] = True
+            return job_store().create('analyze', payload, idempotency_key)
         job_id = (app.state.revisions.with_available_upload(request.uploadId, create)
                   if app.state.revisions is not None else create())
         return {'jobId': job_id}

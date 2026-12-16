@@ -92,6 +92,37 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(planner.select(sentences, '光'), [])
         self.assertEqual(planner.select(sentences, '窗边布光'), [])
 
+    def test_model_may_only_reorder_validated_windows(self):
+        sentences = [planner.Sentence('s1', 0, 45000, '阴天的窗边。'),
+                     planner.Sentence('s2', 50000, 95000, '阴天的窗边。')]
+        rules = planner.select(sentences, '窗边', 45, '阴天')
+        observed = []
+        def reverse(request):
+            observed.append(request)
+            return [window['id'] for window in reversed(request['windows'])]
+        ranking = {}
+        result = planner.select(sentences, '窗边', 45, '阴天', reorder=reverse, ranking_info=ranking)
+        self.assertEqual(ranking['mode'], 'model')
+        self.assertEqual([item['firstSentenceId'] for item in result], ['s2', 's1'])
+        self.assertEqual(result, list(reversed(rules)))
+        self.assertEqual([window['id'] for window in observed[0]['windows']], ['w0', 'w1'])
+        self.assertEqual(observed[0]['windows'][0]['after']['id'], 's2')
+
+    def test_invalid_model_order_falls_back_without_inventing_windows(self):
+        sentences = [planner.Sentence('s1', 0, 45000, '窗边。'),
+                     planner.Sentence('s2', 50000, 95000, '窗边。')]
+        rules = planner.select(sentences, '窗边')
+        for order in (['w0', 'w0'], ['w0', 'w999'], ['w0'], None, ['w0', {'id': 'w1'}]):
+            ranking = {}
+            self.assertEqual(planner.select(sentences, '窗边', reorder=lambda _: order, ranking_info=ranking), rules)
+            self.assertEqual(ranking['mode'], 'rules_fallback')
+
+    def test_model_never_sees_candidates_without_required_keyword(self):
+        sentences = [planner.Sentence('s1', 0, 45000, '窗边。'),
+                     planner.Sentence('s2', 50000, 95000, '窗边。')]
+        self.assertEqual(planner.select(sentences, '窗边', required_keyword='阴天',
+                                        reorder=lambda _: self.fail('model invoked')), [])
+
 
 if __name__ == '__main__':
     unittest.main()

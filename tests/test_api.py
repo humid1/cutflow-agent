@@ -2,6 +2,7 @@ import importlib.util
 import unittest
 import tempfile
 import hashlib
+from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 
@@ -42,6 +43,30 @@ class ApiTest(unittest.TestCase):
         self.assertIn('回听核对', candidate['warnings'][0])
         self.data['requiredKeyword'] = '晴天'
         self.assertEqual(self.client.post('/api/local/plan', json=self.data).json()['candidates'], [])
+
+    def test_model_reranking_requires_opt_in_and_falls_back_on_invalid_order(self):
+        self.data['sentences'] = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天的窗边布光。'},
+                                  {'id': 's2', 'startMs': 50000, 'endMs': 95000, 'text': '阴天的窗边布光。'}]
+        ranker = SimpleNamespace(rank=lambda request: [item['id'] for item in reversed(request['windows'])])
+        with patch.object(api, 'configured_reranker', return_value=ranker) as configured:
+            rules = self.client.post('/api/local/plan', json=self.data).json()
+            configured.assert_not_called()
+            self.assertEqual(rules['ranking']['mode'], 'rules')
+            result = self.client.post('/api/local/plan', json={**self.data, 'useLocalModel': True}).json()
+            self.assertEqual(result['ranking']['mode'], 'model')
+            self.assertEqual([item['firstSentenceId'] for item in result['candidates']], ['s2', 's1'])
+        with patch.object(api, 'configured_reranker', return_value=SimpleNamespace(rank=lambda _: ['invented'])):
+            result = self.client.post('/api/local/plan', json={**self.data, 'useLocalModel': True}).json()
+            self.assertEqual(result['ranking']['mode'], 'rules_fallback')
+            self.assertEqual(result['candidates'], rules['candidates'])
+
+    def test_missing_model_configuration_reports_rule_fallback(self):
+        self.data['sentences'] = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天的窗边布光。'},
+                                  {'id': 's2', 'startMs': 50000, 'endMs': 95000, 'text': '阴天的窗边布光。'}]
+        with patch.object(api, 'configured_reranker', return_value=None):
+            self.assertFalse(self.client.get('/api/local/capabilities').json()['rerankConfigured'])
+            result = self.client.post('/api/local/plan', json={**self.data, 'useLocalModel': True}).json()
+        self.assertEqual(result['ranking']['mode'], 'rules_fallback')
 
     def test_similar_speech_is_not_accepted_as_required_keyword(self):
         self.data['sentences'][0]['text'] = '银天的窗边布光很柔和。'

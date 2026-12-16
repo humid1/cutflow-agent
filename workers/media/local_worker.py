@@ -26,6 +26,8 @@ else:
     from project_cleanup import cleanup_project_jobs, scrub_pending_project
     from cancellable_process import ChildStillRunning
 
+from local_reranker import configured as configured_reranker
+
 
 def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 2,
             artifact_dir: Path | None = None) -> bool:
@@ -79,10 +81,12 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
         else:
             if artifact_dir is not None:
                 artifact_dir.mkdir(parents=True, exist_ok=True)
+            ranker = configured_reranker(check_cancel) if payload.get('useLocalModel') is True else None
+            reorder = (ranker.rank if ranker is not None else lambda _: None) if payload.get('useLocalModel') is True else None
             result = analyze(Path(payload['source']), Path(payload['model']), payload['topic'],
                              payload.get('targetSec', 45), payload.get('requiredKeyword', ''), payload.get('device', 'cpu'),
                              check_cancel=check_cancel, on_stage=set_stage,
-                             work_root=artifact_dir, attempt_id=f"{job['id']}-{job['token']}" if artifact_dir else None)
+                             work_root=artifact_dir, attempt_id=f"{job['id']}-{job['token']}" if artifact_dir else None, reorder=reorder)
             jobs.finish(job['id'], job['token'], result)
     except Exception as exc:
         stage = exc.stage if isinstance(exc, AnalysisError) else 'worker'

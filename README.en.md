@@ -58,6 +58,17 @@ With the same `--projects`, `--uploads` and `--artifacts` locations as the API, 
 
 The seven-day period for new projects starts at creation. New requests are denied after expiry, and the worker advances cleanup at startup and on its periodic scan. No files are processed while the worker is stopped, and responses that have already started are not interrupted. Projects created before this upgrade are not automatically expired; the project list shows this and they can be submitted for cleanup manually.
 
+### Optional: candidate reranking
+
+Run an Ollama-compatible service with an installed model. Set the following in **both** the API and worker terminals before starting them:
+
+```powershell
+$env:CUTFLOW_RERANK_MODEL = 'installed-local-model-name'
+$env:CUTFLOW_RERANK_PORT = '11434'
+```
+
+The page displays an unchecked consent option. Only when selected are candidate transcript excerpts and context sent to the service on `127.0.0.1`. Verify that the service and model do not forward data externally; rejecting explicit `:cloud` and `-cloud` model names does not prove the service is offline. The model can only reorder up to eight validated rule-generated windows; it cannot add cuts or relax the required phrase. Missing configuration, timeouts or invalid output trigger at most one retry and then rule-based fallback. Each attempt waits up to about eight seconds; cancellation may wait for the current attempt, and whether server inference stops depends on the service. Reranking weights are not distributed here; protocol tests use a mock service, and real-model quality and latency remain unverified.
+
 ### Optional: local speech recognition
 
 ```powershell

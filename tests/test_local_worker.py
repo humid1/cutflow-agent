@@ -31,6 +31,26 @@ class LocalWorkerTest(unittest.TestCase):
         self.assertEqual(self.jobs.get(other)['state'], 'QUEUED')
         self.assertFalse(worker.run_one(self.jobs))
 
+    def test_analysis_reordering_is_enabled_only_for_opted_in_job(self):
+        class Ranker:
+            def rank(self, request):
+                return [item['id'] for item in request['windows']]
+        ranker = Ranker()
+        first = self.jobs.create('analyze', self.payload)
+        with patch.object(worker, 'configured_reranker', return_value=ranker) as configured, \
+             patch.object(worker, 'analyze', return_value={'candidates': []}) as analyze:
+            worker.run_one(self.jobs)
+            configured.assert_not_called()
+            self.assertIsNone(analyze.call_args.kwargs['reorder'])
+        second = self.jobs.create('analyze', {**self.payload, 'useLocalModel': True})
+        with patch.object(worker, 'configured_reranker', return_value=ranker) as configured, \
+             patch.object(worker, 'analyze', return_value={'candidates': []}) as analyze:
+            worker.run_one(self.jobs)
+            configured.assert_called_once()
+            self.assertEqual(analyze.call_args.kwargs['reorder'], ranker.rank)
+        self.assertEqual(self.jobs.get(first)['state'], 'SUCCEEDED')
+        self.assertEqual(self.jobs.get(second)['state'], 'SUCCEEDED')
+
     def test_failure_and_cancel_do_not_publish_result(self):
         job = self.jobs.create('analyze', self.payload)
         with patch.object(worker, 'analyze', side_effect=ValueError('secret path')):

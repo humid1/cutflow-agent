@@ -29,7 +29,7 @@ class AnalysisError(Exception):
 
 def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
             required_keyword: str = '', device: str = 'cpu', check_cancel=None, on_stage=None,
-            work_root: Path | None = None, attempt_id: str | None = None) -> dict:
+            work_root: Path | None = None, attempt_id: str | None = None, reorder=None) -> dict:
     """Run analysis synchronously and remove intermediate audio on normal exit or cancellation."""
     def check():
         if check_cancel is not None:
@@ -73,11 +73,12 @@ def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
     try:
         sentences = [Sentence(s['id'], s['startMs'], s['endMs'], s['text'])
                      for s in transcript['sentences']]
-        candidates = select(sentences, topic, target_sec, required_keyword)
+        ranking = {}
+        candidates = select(sentences, topic, target_sec, required_keyword, reorder=reorder, ranking_info=ranking)
         diagnostics = None if candidates else diagnose_empty(sentences, topic, required_keyword)
     except Exception as exc:
         raise AnalysisError('select', exc) from exc
-    return {'media': metadata, 'transcript': transcript, 'candidates': candidates, 'diagnostics': diagnostics}
+    return {'media': metadata, 'transcript': transcript, 'candidates': candidates, 'diagnostics': diagnostics, 'ranking': ranking}
 
 
 def main() -> None:

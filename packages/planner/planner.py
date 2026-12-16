@@ -60,7 +60,7 @@ def validate_sentences(sentences: list[Sentence]) -> None:
 
 
 def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
-           required_keyword: str = '') -> list[dict]:
+           required_keyword: str = '', reorder=None, ranking_info: dict | None = None) -> list[dict]:
     """Return up to three source-grounded windows, with half-open millisecond times."""
     validate_sentences(sentences)
     clues = topic_clues(topic)
@@ -110,6 +110,32 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
             score = 0.4 * coverage + 0.3 * complete + 0.2 * duration_score + 0.1 * pause
             candidates.append((round(score, 6), abs(seconds - target_sec), start, end, left, right, bool(topic_count), verified_mask))
     candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
+    if ranking_info is not None:
+        ranking_info['mode'] = 'rules'
+    if reorder is not None and len(candidates) > 1:
+        pool = candidates[:8]
+        windows = []
+        size = 0
+        for index, (_, _, start, end, left, right, _, _) in enumerate(pool):
+            context = sentences[max(0, left - 1):min(len(sentences), right + 2)]
+            size += sum(len(sentence.text) + len(sentence.id) for sentence in context)
+            if len(context) > 80 or size > 16000:
+                windows = []
+                break
+            windows.append({'id': f'w{index}', 'durationMs': end - start,
+                            'sentences': [{'id': sentence.id, 'text': sentence.text} for sentence in sentences[left:right + 1]],
+                            'before': {'id': sentences[left - 1].id, 'text': sentences[left - 1].text} if left else None,
+                            'after': {'id': sentences[right + 1].id, 'text': sentences[right + 1].text} if right + 1 < len(sentences) else None})
+        ids = [window['id'] for window in windows]
+        order = reorder({'topic': topic, 'targetSec': target_sec, 'requiredKeyword': keyword, 'windows': windows}) if windows else None
+        if (isinstance(order, list) and len(order) == len(ids) and all(isinstance(item, str) for item in order)
+                and len(set(order)) == len(ids) and set(order) == set(ids)):
+            by_id = dict(zip(ids, pool))
+            candidates = [by_id[item] for item in order] + candidates[len(pool):]
+            if ranking_info is not None:
+                ranking_info['mode'] = 'model'
+        elif ranking_info is not None:
+            ranking_info['mode'] = 'rules_fallback'
     selected = []
     for score, duration_delta, start, end, left, right, exact_topic, mask in candidates:
         def overlap(other: dict) -> float:

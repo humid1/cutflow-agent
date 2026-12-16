@@ -58,6 +58,18 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(result['candidates'], [])
         self.assertEqual(result['diagnostics']['suggestions'][0]['sentenceId'], 's1')
 
+    def test_analysis_reports_validated_reranking(self):
+        transcript = {'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天窗边。'},
+                                    {'id': 's2', 'startMs': 50000, 'endMs': 95000, 'text': '阴天窗边。'}]}
+        with patch.object(analysis, 'probe', return_value={'durationMs': 100000}), \
+             patch.object(analysis, 'extract_audio'), \
+             patch.object(analysis, 'transcribe', return_value=transcript):
+            result = analysis.analyze(Path('source'), Path('model'), '窗边', required_keyword='阴天',
+                                      reorder=lambda request: [item['id'] for item in reversed(request['windows'])])
+        self.assertEqual(result['ranking']['mode'], 'model')
+        self.assertEqual([item['firstSentenceId'] for item in result['candidates']], ['s2', 's1'])
+        self.assertTrue(all(item['evidenceSentenceIds'] for item in result['candidates']))
+
     def test_cancel_during_audio_extraction_stops_child_and_removes_intermediate(self):
         import extract_audio as audio_module
         from cancellable_process import run_cancellable
