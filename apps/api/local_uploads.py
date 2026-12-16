@@ -95,24 +95,26 @@ class LocalUploads:
         with self.connect() as db:
             return db.execute('SELECT 1 FROM uploads WHERE id=? AND owner_id=?', (upload_id, owner_id)).fetchone() is not None
 
-    def status(self, upload_id: str) -> dict:
+    def status(self, upload_id: str, owner_id: str | None = None) -> dict:
+        require_owner_or_legacy(owner_id)
         self._path(upload_id)
         with self.connect() as db:
-            row = db.execute('SELECT size, offset, state, expires_at, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
-        if not row:
+            row = db.execute('SELECT owner_id, size, offset, state, expires_at, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
+        if not row or (owner_id is not None and row['owner_id'] != owner_id):
             raise UploadError('NOT_FOUND')
         if row['state'] == 'OPEN' and row['expires_at'] <= row['now']:
             raise UploadError('EXPIRED')
         return {key: row[key] for key in ('size', 'offset', 'state', 'expires_at')}
 
-    def append(self, upload_id: str, offset: int, chunk: bytes) -> int:
+    def append(self, upload_id: str, offset: int, chunk: bytes, owner_id: str | None = None) -> int:
+        require_owner_or_legacy(owner_id)
         path = self._path(upload_id)
         if not chunk or len(chunk) > MAX_CHUNK:
             raise UploadError('INVALID_CHUNK')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT *, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
-            if not row:
+            if not row or (owner_id is not None and row['owner_id'] != owner_id):
                 raise UploadError('NOT_FOUND')
             if row['state'] != 'OPEN':
                 raise UploadError('UPLOAD_CLOSED')
@@ -136,12 +138,13 @@ class LocalUploads:
             db.execute('UPDATE uploads SET offset=? WHERE id=?', (new_offset, upload_id))
             return new_offset
 
-    def finish(self, upload_id: str, validate: Callable[[Path], object] | None = None) -> Path:
+    def finish(self, upload_id: str, validate: Callable[[Path], object] | None = None, owner_id: str | None = None) -> Path:
+        require_owner_or_legacy(owner_id)
         path = self._path(upload_id)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT *, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
-            if not row:
+            if not row or (owner_id is not None and row['owner_id'] != owner_id):
                 raise UploadError('NOT_FOUND')
             if row['state'] == 'COMPLETE':
                 if validate is not None:
@@ -164,13 +167,14 @@ class LocalUploads:
             db.execute("UPDATE uploads SET state='COMPLETE' WHERE id=?", (upload_id,))
             return path
 
-    def discard(self, upload_id: str) -> bool:
+    def discard(self, upload_id: str, owner_id: str | None = None) -> bool:
         """Discard an unfinished session; keep completed assets intact."""
+        require_owner_or_legacy(owner_id)
         path = self._path(upload_id)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT state FROM uploads WHERE id=?', (upload_id,)).fetchone()
-            if not row:
+            row = db.execute('SELECT state, owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            if not row or (owner_id is not None and row['owner_id'] != owner_id):
                 return False
             if row['state'] != 'OPEN':
                 raise UploadError('UPLOAD_CLOSED')
@@ -179,11 +183,12 @@ class LocalUploads:
             db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
             return True
 
-    def completed_path(self, upload_id: str) -> Path:
+    def completed_path(self, upload_id: str, owner_id: str | None = None) -> Path:
+        require_owner_or_legacy(owner_id)
         path = self._path(upload_id)
         with self.connect() as db:
-            row = db.execute('SELECT state FROM uploads WHERE id=?', (upload_id,)).fetchone()
-        if row is None:
+            row = db.execute('SELECT state, owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
+        if row is None or (owner_id is not None and row['owner_id'] != owner_id):
             raise UploadError('NOT_FOUND')
         if row['state'] != 'COMPLETE':
             raise UploadError('INCOMPLETE')

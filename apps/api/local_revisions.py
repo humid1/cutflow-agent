@@ -172,7 +172,8 @@ class LocalRevisions:
 
     def change_intent(self, project_id: str, base_intent: str, keyword: str,
                       topic: str | None = None, target_sec: int | None = None,
-                      request_key: str | None = None) -> str:
+                      request_key: str | None = None, owner_id: str | None = None) -> str:
+        require_owner_or_legacy(owner_id)
         if request_key is not None and (not request_key.strip() or len(request_key) > 128):
             raise ValueError('Invalid request key')
         if topic is not None and (not topic.strip() or len(topic) > 200):
@@ -185,7 +186,9 @@ class LocalRevisions:
         intent = uuid.uuid4().hex
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            state = db.execute('SELECT lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            state = db.execute('SELECT owner_id, lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            if owner_id is not None and (state is None or state['owner_id'] != owner_id):
+                raise Conflict('PROJECT_NOT_FOUND')
             if state is not None and not self._live(state):
                 raise Conflict('PROJECT_UNAVAILABLE')
             if request_key is not None:
@@ -206,7 +209,8 @@ class LocalRevisions:
 
     def save(self, project_id: str, intent: str, base_revision: int, first: str, last: str,
              overrides: list[dict], layout: str, request_key: str | None = None,
-             restored_from: int | None = None) -> dict:
+             restored_from: int | None = None, owner_id: str | None = None) -> dict:
+        require_owner_or_legacy(owner_id)
         if request_key is not None and (not request_key.strip() or len(request_key) > 128):
             raise ValueError('Invalid request key')
         request = {'intent': intent, 'baseRevision': base_revision, 'first': first, 'last': last,
@@ -218,6 +222,8 @@ class LocalRevisions:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             project = db.execute('SELECT *, unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            if owner_id is not None and (project is None or project['owner_id'] != owner_id):
+                raise Conflict('PROJECT_NOT_FOUND')
             if project is not None and not self._live(project):
                 raise Conflict('PROJECT_UNAVAILABLE')
             if project is None or project['intent_id'] != intent:
@@ -257,8 +263,8 @@ class LocalRevisions:
             return document
 
     def restore(self, project_id: str, intent: str, base_revision: int, target_revision: int,
-                request_key: str | None = None) -> dict:
-        old = self.get(project_id, target_revision)
+                request_key: str | None = None, owner_id: str | None = None) -> dict:
+        old = self.get(project_id, target_revision, owner_id=owner_id)
         if old is None:
             raise Conflict('REVISION_NOT_FOUND')
         if old['intentId'] != intent:
@@ -266,15 +272,16 @@ class LocalRevisions:
         edit = old['edit']
         return self.save(project_id, intent, base_revision, edit['source']['firstSentenceId'],
                          edit['source']['lastSentenceId'], edit['captionOverrides'], edit['layout'],
-                         request_key=request_key, restored_from=target_revision)
+                         request_key=request_key, restored_from=target_revision, owner_id=owner_id)
 
-    def list_revisions(self, project_id: str, limit: int = 20, offset: int = 0) -> dict | None:
+    def list_revisions(self, project_id: str, limit: int = 20, offset: int = 0, owner_id: str | None = None) -> dict | None:
+        require_owner_or_legacy(owner_id)
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError('Invalid pagination')
         with self.connect() as db:
             db.execute('BEGIN')
             project = db.execute("SELECT intent_id, revision FROM projects WHERE id=? AND lifecycle_state='ACTIVE' "
-                                 'AND (expiry_enabled=0 OR expires_at>unixepoch())', (project_id,)).fetchone()
+                                 'AND (expiry_enabled=0 OR expires_at>unixepoch()) AND (? IS NULL OR owner_id=?)', (project_id, owner_id, owner_id)).fetchone()
             if project is None:
                 return None
             rows = db.execute('SELECT revision, intent_id, document FROM revisions WHERE project_id=? '
@@ -288,32 +295,35 @@ class LocalRevisions:
                             'restoredFromRevision': document.get('restoredFromRevision')})
         return {'currentRevision': project['revision'], 'revisions': history, 'hasMore': len(rows) > limit}
 
-    def list_projects(self, limit: int = 20, offset: int = 0) -> dict:
+    def list_projects(self, limit: int = 20, offset: int = 0, owner_id: str | None = None) -> dict:
+        require_owner_or_legacy(owner_id)
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError('Invalid pagination')
         with self.connect() as db:
             rows = db.execute("SELECT id, topic, revision, target_sec, updated_at, expires_at, expiry_enabled FROM projects WHERE lifecycle_state='ACTIVE' "
                               'AND (expiry_enabled=0 OR expires_at>unixepoch()) '
-                              'ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?',
-                              (limit + 1, offset)).fetchall()
+                              'AND (? IS NULL OR owner_id=?) ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?',
+                              (owner_id, owner_id, limit + 1, offset)).fetchall()
         return {'projects': [{'id': row['id'], 'topic': row['topic'], 'revision': row['revision'],
                               'targetSec': row['target_sec'], 'updatedAt': row['updated_at'],
                               'expiresAt': row['expires_at'] if row['expiry_enabled'] else None}
                              for row in rows[:limit]], 'hasMore': len(rows) > limit}
 
-    def get(self, project_id: str, revision: int) -> dict | None:
+    def get(self, project_id: str, revision: int, owner_id: str | None = None) -> dict | None:
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
             row = db.execute("SELECT r.document FROM revisions r JOIN projects p ON p.id=r.project_id "
                              "WHERE r.project_id=? AND r.revision=? AND p.lifecycle_state='ACTIVE' "
-                             'AND (p.expiry_enabled=0 OR p.expires_at>unixepoch())',
-                             (project_id, revision)).fetchone()
+                             'AND (p.expiry_enabled=0 OR p.expires_at>unixepoch()) AND (? IS NULL OR p.owner_id=?)',
+                             (project_id, revision, owner_id, owner_id)).fetchone()
             return json.loads(row['document']) if row else None
 
-    def get_project(self, project_id: str) -> dict | None:
+    def get_project(self, project_id: str, owner_id: str | None = None) -> dict | None:
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
             db.execute('BEGIN')
             row = db.execute("SELECT * FROM projects WHERE id=? AND lifecycle_state='ACTIVE' "
-                             'AND (expiry_enabled=0 OR expires_at>unixepoch())', (project_id,)).fetchone()
+                             'AND (expiry_enabled=0 OR expires_at>unixepoch()) AND (? IS NULL OR owner_id=?)', (project_id, owner_id, owner_id)).fetchone()
             if row is None:
                 return None
             latest = db.execute('SELECT document FROM revisions WHERE project_id=? AND revision=? AND intent_id=?',
@@ -327,11 +337,14 @@ class LocalRevisions:
                     'latestRevision': json.loads(latest['document']) if latest else None,
                     'hasCurrentRevision': latest is not None}
 
-    def with_current_revision(self, project_id: str, intent: str, revision: int, callback):
+    def with_current_revision(self, project_id: str, intent: str, revision: int, callback, owner_id: str | None = None):
         """Hold a write lock while a caller creates a task for the current immutable revision."""
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            project = db.execute('SELECT intent_id, revision, upload_id, lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            project = db.execute('SELECT owner_id, intent_id, revision, upload_id, lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            if owner_id is not None and (project is None or project['owner_id'] != owner_id):
+                raise Conflict('PROJECT_NOT_FOUND')
             if project is not None and not self._live(project):
                 raise Conflict('PROJECT_UNAVAILABLE')
             if project is None or project['intent_id'] != intent:
@@ -346,13 +359,14 @@ class LocalRevisions:
                 raise Conflict('INTENT_CONFLICT')
             return callback(project['upload_id'], json.loads(saved['document']))
 
-    def begin_deletion(self, project_id: str, only_if_expired: bool = False) -> bool:
+    def begin_deletion(self, project_id: str, only_if_expired: bool = False, owner_id: str | None = None) -> bool:
         """Durably fence project writes before a later cleanup coordinator removes data."""
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?',
+            row = db.execute('SELECT owner_id, lifecycle_state, expiry_enabled, expires_at, unixepoch() AS now FROM projects WHERE id=?',
                              (project_id,)).fetchone()
-            if row is None:
+            if row is None or (owner_id is not None and row['owner_id'] != owner_id):
                 return False
             if row['lifecycle_state'] == 'DELETING':
                 return True
@@ -367,10 +381,11 @@ class LocalRevisions:
                        (project_id,))
             return True
 
-    def project_active(self, project_id: str) -> bool:
+    def project_active(self, project_id: str, owner_id: str | None = None) -> bool:
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
             return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='ACTIVE' "
-                              'AND (expiry_enabled=0 OR expires_at>unixepoch())', (project_id,)).fetchone() is not None
+                              'AND (expiry_enabled=0 OR expires_at>unixepoch()) AND (? IS NULL OR owner_id=?)', (project_id, owner_id, owner_id)).fetchone() is not None
 
     def project_deleting(self, project_id: str) -> bool:
         with self.connect() as db:
@@ -472,12 +487,13 @@ class LocalRevisions:
                        "AND NOT EXISTS (SELECT 1 FROM projects a WHERE a.upload_id=p.upload_id AND a.lifecycle_state='ACTIVE')")
             return changed
 
-    def deletion_receipts(self, limit: int = 20) -> dict:
+    def deletion_receipts(self, limit: int = 20, owner_id: str | None = None) -> dict:
+        require_owner_or_legacy(owner_id)
         if not 1 <= limit <= 100:
             raise ValueError('Invalid limit')
         with self.connect() as db:
             rows = db.execute("SELECT id, deleting_at, scrubbed_at FROM projects WHERE lifecycle_state='DELETING' "
-                              'ORDER BY deleting_at DESC, rowid DESC LIMIT ?', (limit + 1,)).fetchall()
+                              'AND (? IS NULL OR owner_id=?) ORDER BY deleting_at DESC, rowid DESC LIMIT ?', (owner_id, owner_id, limit + 1,)).fetchall()
         return {'deletions': [{'id': row['id'], 'startedAt': row['deleting_at'],
                                'state': 'RESIDUAL_REVIEW' if row['scrubbed_at'] is not None else 'CLEANING'}
                               for row in rows[:limit]], 'hasMore': len(rows) > limit}

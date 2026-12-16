@@ -169,10 +169,11 @@ class LocalJobs:
                               "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
                               (json.dumps(result, ensure_ascii=False), job_id, token)).rowcount == 1
 
-    def cancel(self, job_id: str) -> bool:
+    def cancel(self, job_id: str, owner_id: str | None = None) -> bool:
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
             return db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL "
-                              "WHERE id=? AND state IN ('QUEUED','RUNNING')", (job_id,)).rowcount == 1
+                              "WHERE id=? AND state IN ('QUEUED','RUNNING') AND (? IS NULL OR owner_id=?)", (job_id, owner_id, owner_id)).rowcount == 1
 
     def acknowledge_stopped(self, job_id: str, token: str) -> bool:
         with self.connect() as db:
@@ -285,9 +286,10 @@ class LocalJobs:
                               "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
                               (retryable, retryable, retryable, json.dumps({'stage': stage}), job_id, token)).rowcount == 1
 
-    def get(self, job_id: str) -> dict | None:
+    def get(self, job_id: str, owner_id: str | None = None) -> dict | None:
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
-            row = db.execute('SELECT id, kind, state, stage, attempt, result, payload FROM jobs WHERE id=?', (job_id,)).fetchone()
+            row = db.execute('SELECT id, kind, state, stage, attempt, result, payload FROM jobs WHERE id=? AND (? IS NULL OR owner_id=?)', (job_id, owner_id, owner_id)).fetchone()
         if row is None:
             return None
         data = dict(row)
@@ -297,10 +299,11 @@ class LocalJobs:
             data['context'] = {key: payload.get(key) for key in ('uploadId', 'topic', 'targetSec', 'requiredKeyword')}
         return data
 
-    def access_scope(self, job_id: str) -> dict | None:
+    def access_scope(self, job_id: str, owner_id: str | None = None) -> dict | None:
         """Return private subject identifiers without exposing the stored job payload."""
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
-            row = db.execute('SELECT payload, result FROM jobs WHERE id=?', (job_id,)).fetchone()
+            row = db.execute('SELECT payload, result FROM jobs WHERE id=? AND (? IS NULL OR owner_id=?)', (job_id, owner_id, owner_id)).fetchone()
         if row is None:
             return None
         payload = json.loads(row['payload'])
@@ -367,14 +370,15 @@ class LocalJobs:
         return not (row['state'] == 'RUNNING' and row['token'] == token and
                     row['lease_until'] and row['lease_until'] > row['now'])
 
-    def latest_revision_jobs(self, project_id: str, intent_id: str, revision: int) -> dict:
+    def latest_revision_jobs(self, project_id: str, intent_id: str, revision: int, owner_id: str | None = None) -> dict:
         """Return the latest preview and export for exactly this saved project revision."""
+        require_owner_or_legacy(owner_id)
         with self.connect() as db:
             rows = db.execute("SELECT id, kind FROM jobs WHERE kind IN ('preview', 'export') "
                               "AND json_extract(payload, '$.projectId')=? "
                               "AND json_extract(payload, '$.intentId')=? "
-                              "AND json_extract(payload, '$.revision')=? ORDER BY rowid DESC",
-                              (project_id, intent_id, revision)).fetchall()
+                              "AND json_extract(payload, '$.revision')=? AND (? IS NULL OR owner_id=?) ORDER BY rowid DESC",
+                              (project_id, intent_id, revision, owner_id, owner_id)).fetchall()
         result = {}
         for row in rows:
             result.setdefault(row['kind'], row['id'])
