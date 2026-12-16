@@ -52,6 +52,9 @@ class LocalRevisions:
                 CREATE TABLE IF NOT EXISTS retiring_uploads (
                     upload_id TEXT PRIMARY KEY, retired_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS deleted_project_request_keys (
+                    key_hash TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL
+                );
             ''')
             db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(projects)')}
@@ -74,6 +77,10 @@ class LocalRevisions:
                            (PROJECT_TTL_SECONDS,))
             if 'deleting_at' not in columns:
                 db.execute('ALTER TABLE projects ADD COLUMN deleting_at INTEGER')
+            if 'scrubbed_at' not in columns:
+                db.execute('ALTER TABLE projects ADD COLUMN scrubbed_at INTEGER')
+            if 'cleaned_at' not in {row['name'] for row in db.execute('PRAGMA table_info(retiring_uploads)')}:
+                db.execute('ALTER TABLE retiring_uploads ADD COLUMN cleaned_at INTEGER')
             db.execute('CREATE INDEX IF NOT EXISTS projects_updated_idx ON projects(updated_at DESC)')
             db.execute('CREATE INDEX IF NOT EXISTS projects_lifecycle_idx ON projects(lifecycle_state, expires_at)')
             db.execute("INSERT OR IGNORE INTO retiring_uploads (upload_id, retired_at) "
@@ -86,6 +93,7 @@ class LocalRevisions:
         db = sqlite3.connect(self.database, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA secure_delete=ON')
         try:
             with db:
                 yield db
@@ -108,6 +116,9 @@ class LocalRevisions:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if request_key is not None:
+                key_hash = hashlib.sha256(request_key.encode('utf-8')).hexdigest()
+                if db.execute('SELECT 1 FROM deleted_project_request_keys WHERE key_hash=?', (key_hash,)).fetchone():
+                    raise Conflict('IDEMPOTENCY_EXPIRED')
                 old = db.execute('SELECT * FROM project_requests WHERE request_key=?', (request_key,)).fetchone()
                 if old:
                     if old['request_hash'] != digest:
@@ -326,9 +337,61 @@ class LocalRevisions:
         with self.connect() as db:
             return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='DELETING'", (project_id,)).fetchone() is not None
 
+    def project_needs_scrub(self, project_id: str) -> bool:
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='DELETING' AND scrubbed_at IS NULL",
+                              (project_id,)).fetchone() is not None
+
     def upload_retiring(self, upload_id: str) -> bool:
         with self.connect() as db:
             return db.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone() is not None
+
+    def retired_upload_status(self, upload_id: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute('SELECT cleaned_at FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone()
+            if row is None:
+                return None
+            if db.execute("SELECT 1 FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE'", (upload_id,)).fetchone():
+                return 'CONFLICT'
+            return 'CLEANED' if row['cleaned_at'] is not None else 'PENDING'
+
+    def mark_retired_upload_cleaned(self, upload_id: str) -> bool:
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE'", (upload_id,)).fetchone():
+                return False
+            return db.execute('UPDATE retiring_uploads SET cleaned_at=COALESCE(cleaned_at,unixepoch()) WHERE upload_id=?',
+                              (upload_id,)).rowcount == 1
+
+    def scrub_project_data(self, project_id: str) -> bool:
+        """Scrub known project data but keep deletion pending until all residuals are verified."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            project = db.execute('SELECT lifecycle_state, upload_id, scrubbed_at FROM projects WHERE id=?', (project_id,)).fetchone()
+            if project is None:
+                return False
+            if project['lifecycle_state'] == 'DELETING' and project['scrubbed_at'] is not None:
+                return True
+            if project['lifecycle_state'] != 'DELETING':
+                return False
+            upload_id = project['upload_id']
+            if upload_id is not None:
+                retired = db.execute('SELECT cleaned_at FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone()
+                if retired is not None and retired['cleaned_at'] is None:
+                    return False
+                if retired is None and not db.execute("SELECT 1 FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE'",
+                                                      (upload_id,)).fetchone():
+                    return False
+            for row in db.execute('SELECT request_key FROM project_requests WHERE project_id=?', (project_id,)).fetchall():
+                key_hash = hashlib.sha256(row['request_key'].encode('utf-8')).hexdigest()
+                db.execute('INSERT OR IGNORE INTO deleted_project_request_keys (key_hash, deleted_at) VALUES (?, unixepoch())',
+                           (key_hash,))
+            for table in ('revision_requests', 'intent_requests', 'revisions', 'project_requests'):
+                db.execute(f'DELETE FROM {table} WHERE project_id=?', (project_id,))
+            db.execute("UPDATE projects SET scrubbed_at=unixepoch(), intent_id='', revision=0, "
+                       "transcript='[]', cues='[]', duration_ms=0, keyword='', topic='', target_sec=45, "
+                       "upload_id=NULL, created_at=NULL, updated_at=NULL, expires_at=NULL WHERE id=?", (project_id,))
+            return True
 
     def with_available_upload(self, upload_id: str, callback):
         """Serialize new upload references with the last project's retirement."""
@@ -342,7 +405,7 @@ class LocalRevisions:
         if not 1 <= limit <= 1000 or offset < 0:
             raise ValueError('Invalid limit')
         with self.connect() as db:
-            rows = db.execute("SELECT id, upload_id, deleting_at FROM projects WHERE lifecycle_state='DELETING' "
+            rows = db.execute("SELECT id, upload_id, deleting_at FROM projects WHERE lifecycle_state='DELETING' AND scrubbed_at IS NULL "
                               'ORDER BY deleting_at, rowid LIMIT ? OFFSET ?', (limit, offset)).fetchall()
         return [{'id': row['id'], 'uploadId': row['upload_id'], 'deletingAt': row['deleting_at']} for row in rows]
 

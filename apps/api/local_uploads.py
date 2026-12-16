@@ -31,6 +31,8 @@ class LocalUploads:
                 offset INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'OPEN')''')
             db.execute('''CREATE TABLE IF NOT EXISTS upload_requests (
                 request_key TEXT PRIMARY KEY, size INTEGER NOT NULL, digest TEXT NOT NULL, upload_id TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS retired_upload_request_keys (
+                key_hash TEXT PRIMARY KEY, retired_at INTEGER NOT NULL)''')
             if 'expires_at' not in {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}:
                 db.execute('ALTER TABLE uploads ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0')
                 db.execute('UPDATE uploads SET expires_at=unixepoch()+? WHERE expires_at=0', (UPLOAD_TTL_SECONDS,))
@@ -39,6 +41,7 @@ class LocalUploads:
     def connect(self):
         db = sqlite3.connect(self.db, timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA secure_delete=ON')
         try:
             with db:
                 yield db
@@ -59,6 +62,9 @@ class LocalUploads:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if request_key is not None:
+                key_hash = hashlib.sha256(request_key.encode('utf-8')).hexdigest()
+                if db.execute('SELECT 1 FROM retired_upload_request_keys WHERE key_hash=?', (key_hash,)).fetchone():
+                    raise UploadError('UPLOAD_CLOSED')
                 old = db.execute('SELECT * FROM upload_requests WHERE request_key=?', (request_key,)).fetchone()
                 if old:
                     if old['size'] != size or old['digest'] != digest:
@@ -165,6 +171,32 @@ class LocalUploads:
         if not path.is_file():
             raise UploadError('DATA_MISSING')
         return path
+
+    def erase_retired(self, upload_id: str) -> bool:
+        """Remove one already-retired completed upload, safely retrying a partial removal."""
+        path = self._path(upload_id)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT state FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            if row is None:
+                if db.execute('SELECT 1 FROM upload_requests WHERE upload_id=?', (upload_id,)).fetchone():
+                    return False
+                return not path.exists() and not path.is_symlink() and not getattr(os.path, 'isjunction', lambda _: False)(path)
+            if row['state'] != 'COMPLETE':
+                return False
+            if path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path):
+                return False
+            if path.exists():
+                if not path.is_file() or path.resolve().parent != self.root:
+                    return False
+                path.unlink()
+            for request in db.execute('SELECT request_key FROM upload_requests WHERE upload_id=?', (upload_id,)).fetchall():
+                key_hash = hashlib.sha256(request['request_key'].encode('utf-8')).hexdigest()
+                db.execute('INSERT OR IGNORE INTO retired_upload_request_keys (key_hash, retired_at) VALUES (?, unixepoch())',
+                           (key_hash,))
+            db.execute('DELETE FROM upload_requests WHERE upload_id=?', (upload_id,))
+            db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
+            return True
 
     def cleanup_expired(self) -> int:
         """Remove expired unfinished uploads, retrying safely after an interrupted cleanup."""

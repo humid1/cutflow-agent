@@ -48,3 +48,45 @@ def cleanup_project_jobs(revisions, jobs, project_id: str, artifact_dir: Path) -
                for prefix in (job_id + '-', '.cutflow-render-' + job_id + '-', '.cf-a-' + job_id + '-')):
             return False
     return jobs.purge_project_jobs(project_id, ids)
+
+
+def cleanup_retired_upload(revisions, jobs, uploads, upload_id: str, artifact_dir: Path) -> bool:
+    if not re.fullmatch(r'[0-9a-f]{32}', upload_id):
+        return False
+    status = revisions.retired_upload_status(upload_id)
+    if status == 'CLEANED':
+        return True
+    if status != 'PENDING':
+        return False
+    root = artifact_dir.resolve()
+    if not root.is_dir():
+        return False
+    rows, quiescent = jobs.prepare_upload_cleanup(upload_id)
+    if not quiescent:
+        return False
+    ids = [row['id'] for row in rows]
+    if any(not re.fullmatch(r'[0-9a-f]{32}', job_id) for job_id in ids):
+        return False
+    cleanup_artifacts(jobs, root, only_job_ids=set(ids))
+    for path in root.iterdir():
+        if any(path.name.startswith(prefix) for job_id in ids
+               for prefix in (job_id + '-', '.cutflow-render-' + job_id + '-', '.cf-a-' + job_id + '-')):
+            return False
+    if not jobs.purge_upload_jobs(upload_id, ids):
+        return False
+    if not uploads.erase_retired(upload_id):
+        return False
+    return revisions.mark_retired_upload_cleaned(upload_id)
+
+
+def scrub_pending_project(revisions, jobs, uploads, project: dict, artifact_dir: Path) -> bool:
+    project_id, upload_id = project['id'], project['uploadId']
+    if not cleanup_project_jobs(revisions, jobs, project_id, artifact_dir):
+        return False
+    if upload_id is not None:
+        status = revisions.retired_upload_status(upload_id)
+        if status == 'CONFLICT':
+            return False
+        if status == 'PENDING' and not cleanup_retired_upload(revisions, jobs, uploads, upload_id, artifact_dir):
+            return False
+    return revisions.scrub_project_data(project_id)

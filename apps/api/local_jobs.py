@@ -41,6 +41,7 @@ class LocalJobs:
     def connect(self):
         db = sqlite3.connect(self.database, timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA secure_delete=ON')
         try:
             with db:
                 yield db
@@ -212,6 +213,45 @@ class LocalJobs:
                 db.execute('DELETE FROM jobs WHERE id=?', (row['id'],))
             return True
 
+    @staticmethod
+    def _upload_jobs(db, upload_id: str):
+        return db.execute("SELECT id, kind, payload, result FROM jobs WHERE json_extract(payload, '$.uploadId')=? ORDER BY id",
+                          (upload_id,)).fetchall()
+
+    def prepare_upload_cleanup(self, upload_id: str) -> tuple[list[dict], bool]:
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = self._upload_jobs(db, upload_id)
+            for row in rows:
+                payload = json.loads(row['payload'])
+                if row['kind'] != 'analyze' or not isinstance(payload, dict) or payload.get('projectId') is not None:
+                    raise ValueError('Ambiguous upload job')
+            for row in rows:
+                db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL "
+                           "WHERE id=? AND state IN ('QUEUED','RUNNING')", (row['id'],))
+            active = any(db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
+                                    (row['id'],)).fetchone() for row in rows)
+            return [dict(row) for row in rows], not active
+
+    def purge_upload_jobs(self, upload_id: str, expected_ids: list[str]) -> bool:
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = self._upload_jobs(db, upload_id)
+            if [row['id'] for row in rows] != expected_ids:
+                return False
+            for row in rows:
+                payload = json.loads(row['payload'])
+                if row['kind'] != 'analyze' or not isinstance(payload, dict) or payload.get('projectId') is not None:
+                    return False
+                if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
+                              (row['id'],)).fetchone():
+                    return False
+            for row in rows:
+                for table in ('job_requests', 'job_deduplication', 'job_executions'):
+                    db.execute(f'DELETE FROM {table} WHERE job_id=?', (row['id'],))
+                db.execute('DELETE FROM jobs WHERE id=?', (row['id'],))
+            return True
+
     def fail(self, job_id: str, token: str, stage: str, retryable: bool = False) -> bool:
         with self.connect() as db:
             return db.execute("UPDATE jobs SET state=CASE WHEN ? AND attempt<3 THEN 'QUEUED' ELSE 'FAILED' END, "
@@ -287,10 +327,19 @@ class LocalJobs:
     def may_cleanup_analysis(self, job_id: str, token: str) -> bool:
         """Keep the working directory of a live analysis attempt until its lease ends."""
         with self.connect() as db:
-            row = db.execute('SELECT kind, state, token, lease_until, unixepoch() AS now FROM jobs WHERE id=?',
+            row = db.execute('SELECT kind, state, token, lease_until, payload, unixepoch() AS now FROM jobs WHERE id=?',
                              (job_id,)).fetchone()
+            unconfirmed = db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND token=? AND stopped_at IS NULL',
+                                     (job_id, token)).fetchone()
         if row is None or row['kind'] != 'analyze':
             return False
+        if unconfirmed:
+            try:
+                payload = json.loads(row['payload'])
+            except (TypeError, ValueError):
+                return False
+            if isinstance(payload, dict) and payload.get('uploadId') is not None:
+                return False
         return not (row['state'] == 'RUNNING' and row['token'] == token and
                     row['lease_until'] and row['lease_until'] > row['now'])
 

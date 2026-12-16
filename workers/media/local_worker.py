@@ -17,13 +17,13 @@ if __package__:
     from .analyze import analyze, AnalysisError
     from .revision_render import render_verified
     from .artifact_cleanup import cleanup_artifacts
-    from .project_cleanup import cleanup_project_jobs
+    from .project_cleanup import cleanup_project_jobs, scrub_pending_project
     from .cancellable_process import ChildStillRunning
 else:
     from analyze import analyze, AnalysisError
     from revision_render import render_verified
     from artifact_cleanup import cleanup_artifacts
-    from project_cleanup import cleanup_project_jobs
+    from project_cleanup import cleanup_project_jobs, scrub_pending_project
     from cancellable_process import ChildStillRunning
 
 
@@ -135,12 +135,15 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
                 batch = revisions.pending_deletions(limit=100, offset=offset)
                 for project in batch:
                     try:
-                        cleanup_project_jobs(revisions, jobs, project['id'], artifact_dir)
+                        if uploads is not None:
+                            scrub_pending_project(revisions, jobs, uploads, project, artifact_dir)
+                        else:
+                            cleanup_project_jobs(revisions, jobs, project['id'], artifact_dir)
                     except Exception:
                         logging.exception('Project job cleanup failed; will retry')
                 if len(batch) < 100:
                     break
-                offset += len(batch)
+                offset += sum(1 for project in batch if revisions.project_needs_scrub(project['id']))
         except Exception:
             logging.exception('Could not list pending deletions; will retry')
 

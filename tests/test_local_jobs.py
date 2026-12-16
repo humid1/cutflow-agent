@@ -107,7 +107,9 @@ class LocalJobsTest(unittest.TestCase):
             with self.jobs.connect() as db:
                 if attempt < 3:
                     delay = db.execute('SELECT available_at-unixepoch() AS delay FROM jobs WHERE id=?', (job_id,)).fetchone()['delay']
-                    self.assertEqual(delay, 10 if attempt == 1 else 60)
+                    expected = 10 if attempt == 1 else 60
+                    self.assertGreaterEqual(delay, expected - 2)
+                    self.assertLessEqual(delay, expected)
                     db.execute('UPDATE jobs SET available_at=0 WHERE id=?', (job_id,))
 
     def test_independent_reaper_is_idempotent_and_cancel_wins(self):

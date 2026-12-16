@@ -51,7 +51,7 @@ Open the local address printed by Vite. The API reference is available at `http:
 
 With `--artifacts`, new jobs keep analysis intermediates, render subtitles and outputs in that private directory. At startup and periodically while running, the worker removes identifiable stale task files while preserving files protected by an active lease and registered outputs. Unknown files, unmarked temporary directories from older versions, and ambiguous contents are left in place. Files in use are retried on a later sweep. This does not replace project deletion or full data-retention cleanup.
 
-With the same `--projects` database and `--artifacts` directory as the API, the worker also cancels jobs of internally pending-deletion projects, waits for execution shutdown acknowledgements, and removes identifiable job artifacts and database records. An unconfirmed abnormal exit remains pending. Project contents, original uploads and the full deletion flow are not yet handled.
+With the same `--projects`, `--uploads` and `--artifacts` locations as the API, the worker processes internally pending-deletion projects: it waits for related executions to stop, removes identifiable job artifacts and database contents, and removes the original upload and related analyses when no active project references it. Unconfirmed exits, locked files or ambiguous ownership remain pending. The full deletion flow is not yet exposed because legacy temporary files, database journals and backups have not all been verified.
 
 ### Optional: local speech recognition
 
