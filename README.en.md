@@ -8,6 +8,7 @@ CutFlow helps creators find a continuous clip in a Chinese spoken video, review 
 
 - Upload a local video and resume an interrupted upload after selecting the same file again.
 - Enter a timestamped transcript, or configure a local faster-whisper model and submit a background transcription job. Find candidates by topic, target duration and an optional required phrase, or select a continuous range manually.
+- When a required phrase is absent, show up to three source sentences with a one-character difference as listening clues; these clues never satisfy the required-phrase rule.
 - Update a saved project's topic, target duration and required phrase while reusing its source and transcript. Once the update is confirmed, pages holding the old intent cannot save, request a preview or export.
 - Change sentence boundaries, caption text and framing and see the clip duration immediately. Saving warns when edited captions fall outside the selected range. Restore an earlier revision for the same intent as a new revision, render a 540×960 preview and confirm a 1080×1920, 30 fps MP4 export.
 - Browse local project history, or restore the most recently saved project, source video and current revision's tasks after a page reload; click a candidate's timestamp to review its source audio. Switching projects warns before replacing unsaved content. A recovered analysis result is applied only when the user chooses to load it. Resuming an upload still requires selecting the original file again.
@@ -76,7 +77,7 @@ It uploads, analyzes, selects, previews and exports using temporary storage, whi
 
 ## Current limitations
 
-The API has no sign-in, account isolation or access control. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication but does not immediately stop a running FFmpeg or model call. Candidate selection uses literal transcript rules rather than semantic understanding; long captions need manual review. Internal subtitle timing uses 10 ms precision; captions shorter than 10 ms after clipping are rejected.
+The API has no sign-in, account isolation or access control. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication but does not immediately stop a running FFmpeg or model call. Candidate selection uses literal transcript rules rather than semantic understanding. Similarity clues cover normalized alphanumeric phrases of 2–24 characters and scan at most 50,000 characters; they may be irrelevant or incomplete. Long captions need manual review. Internal subtitle timing uses 10 ms precision; captions shorter than 10 ms after clipping are rejected.
 
 | Path | Purpose |
 | --- | --- |

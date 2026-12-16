@@ -26,9 +26,22 @@ class ApiTest(unittest.TestCase):
 
     def test_missing_keyword_and_invalid_time(self):
         self.data['requiredKeyword'] = '晴天'
-        self.assertEqual(self.client.post('/api/local/plan', json=self.data).json(), {'candidates': []})
+        empty = self.client.post('/api/local/plan', json=self.data).json()
+        self.assertEqual(empty['candidates'], [])
+        self.assertEqual(empty['diagnostics']['code'], 'KEYWORD_NOT_FOUND')
         self.data['sentences'][0]['endMs'] = 0
         self.assertEqual(self.client.post('/api/local/plan', json=self.data).status_code, 422)
+
+    def test_similar_speech_is_not_accepted_as_required_keyword(self):
+        self.data['sentences'][0]['text'] = '银天的窗边布光很柔和。'
+        response = self.client.post('/api/local/plan', json=self.data).json()
+        self.assertEqual(response['candidates'], [])
+        self.assertEqual(response['diagnostics']['suggestions'][0]['sentenceId'], 's1')
+        edit = {'durationMs': 45000, 'firstSentenceId': 's1', 'lastSentenceId': 's1',
+                'requiredKeyword': '阴天', 'sentences': self.data['sentences'], 'cues': self.data['sentences']}
+        validation = self.client.post('/api/local/edit/validate', json=edit)
+        self.assertEqual(validation.status_code, 422)
+        self.assertEqual(validation.json()['detail']['code'], 'KEYWORD_MISSING')
 
     def test_edit_validation_preserves_original_keyword_and_projects_captions(self):
         request = {'durationMs': 60000, 'firstSentenceId': 's1', 'lastSentenceId': 's2',

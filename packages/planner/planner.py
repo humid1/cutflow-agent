@@ -95,3 +95,57 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
         if len(selected) == 3:
             break
     return selected
+
+
+def _one_edit_apart(a: str, b: str) -> bool:
+    """Check exactly one insertion, deletion or substitution without fuzzy dependencies."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    if len(a) > len(b):
+        a, b = b, a
+    i = j = differences = 0
+    while i < len(a) and j < len(b):
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        else:
+            differences += 1
+            if differences > 1:
+                return False
+            j += 1
+    return True
+
+
+def diagnose_empty(sentences: list[Sentence], topic: str, required_keyword: str = '') -> dict:
+    """Explain an empty result; similar sentences are pointers, never matching evidence."""
+    validate_sentences(sentences)
+    topic, keyword = normalize(topic), normalize(required_keyword)
+    texts = [normalize(sentence.text) for sentence in sentences]
+    if keyword and not any(keyword in text for text in texts):
+        suggestions = []
+        budget = 50000
+        truncated = False
+        # Limit work and false positives; one-character or punctuation-heavy phrases
+        # are intentionally not approximated. Scan in source order, at most three cues.
+        if 2 <= len(keyword) <= 24 and keyword.isalnum():
+            sizes = (len(keyword),) if len(keyword) == 2 else (len(keyword), len(keyword) - 1, len(keyword) + 1)
+            for index, (sentence, text) in enumerate(zip(sentences, texts)):
+                count = min(len(text), budget)
+                for start in range(count):
+                    if any(len(part := text[start:start + size]) == size and part.isalnum() and _one_edit_apart(keyword, part)
+                           for size in sizes):
+                        suggestions.append({'sentenceId': sentence.id, 'startMs': sentence.start_ms,
+                                            'endMs': sentence.end_ms, 'text': sentence.text})
+                        break
+                budget -= count
+                if len(suggestions) == 3:
+                    break
+                if budget <= 0:
+                    truncated = count < len(text) or index + 1 < len(sentences)
+                    break
+        return {'code': 'KEYWORD_NOT_FOUND', 'suggestions': suggestions, 'scanTruncated': truncated}
+    if topic and not any(topic in text for text in texts):
+        return {'code': 'TOPIC_NOT_FOUND', 'suggestions': [], 'scanTruncated': False}
+    return {'code': 'NO_MATCHING_WINDOW', 'suggestions': [], 'scanTruncated': False}

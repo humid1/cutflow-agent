@@ -10,7 +10,7 @@ from starlette.responses import FileResponse
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
-from planner import Sentence, select, validate_sentences
+from planner import Sentence, select, validate_sentences, diagnose_empty
 from edit import EditError, build_edit
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
@@ -150,7 +150,8 @@ def health():
 def plan(request: PlanRequest):
     try:
         sentences = [Sentence(s.id, s.startMs, s.endMs, s.text) for s in request.sentences]
-        return {'candidates': select(sentences, request.topic, request.targetSec, request.requiredKeyword)}
+        candidates = select(sentences, request.topic, request.targetSec, request.requiredKeyword)
+        return {'candidates': candidates, 'diagnostics': None if candidates else diagnose_empty(sentences, request.topic, request.requiredKeyword)}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

@@ -46,3 +46,12 @@ class AnalysisTest(unittest.TestCase):
                 analysis.analyze(Path('source'), Path('model'), '主题')
         self.assertEqual(exc.exception.stage, 'transcribe')
         self.assertFalse(seen[0].exists())
+
+    def test_analysis_preserves_suggestions_without_relaxing_keyword(self):
+        transcript = {'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '银天的窗边布光。'}]}
+        with patch.object(analysis, 'probe', return_value={'durationMs': 60000}), \
+             patch.object(analysis, 'extract_audio'), \
+             patch.object(analysis, 'transcribe', return_value=transcript):
+            result = analysis.analyze(Path('source'), Path('model'), '窗边布光', required_keyword='阴天')
+        self.assertEqual(result['candidates'], [])
+        self.assertEqual(result['diagnostics']['suggestions'][0]['sentenceId'], 's1')

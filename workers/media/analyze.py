@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
-from planner import Sentence, select
+from planner import Sentence, select, diagnose_empty
 from probe import probe
 from extract_audio import extract_audio
 from transcribe import transcribe
@@ -56,9 +56,10 @@ def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
         sentences = [Sentence(s['id'], s['startMs'], s['endMs'], s['text'])
                      for s in transcript['sentences']]
         candidates = select(sentences, topic, target_sec, required_keyword)
+        diagnostics = None if candidates else diagnose_empty(sentences, topic, required_keyword)
     except Exception as exc:
         raise AnalysisError('select', exc) from exc
-    return {'media': metadata, 'transcript': transcript, 'candidates': candidates}
+    return {'media': metadata, 'transcript': transcript, 'candidates': candidates, 'diagnostics': diagnostics}
 
 
 def main() -> None:

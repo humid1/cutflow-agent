@@ -3,6 +3,7 @@ import { ref, computed, watch, onBeforeUnmount, onMounted } from 'vue'
 
 type Sentence = { id: string; startMs: number; endMs: number; text: string }
 type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
+type Diagnostics = { code: string; suggestions: { sentenceId: string; startMs: number; endMs: number; text: string }[]; scanTruncated: boolean }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
 type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null }
 type RevisionSummary = { revision: number; inMs: number; outMs: number; layout: string; restorable: boolean; restoredFromRevision: number | null }
@@ -11,6 +12,7 @@ const keyword = ref('')
 const duration = ref(45)
 const transcript = ref('')
 const candidates = ref<Candidate[] | null>(null)
+const diagnostics = ref<Diagnostics | null>(null)
 const error = ref('')
 const busy = ref(false)
 const submittedSentences = ref<Sentence[]>([])
@@ -30,7 +32,7 @@ const analysisJob = ref('')
 const analysisState = ref('')
 const analysisBusy = ref(false)
 const restoreJobId = ref('')
-const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[]; context: AnalysisContext } | null>(null)
+const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[]; diagnostics?: Diagnostics | null; context: AnalysisContext } | null>(null)
 let analysisGeneration = 0
 let analysisTimer: number | undefined
 let analysisInputSnapshot = 0
@@ -184,6 +186,7 @@ async function restoreProject() {
     transcript.value = project.sentences.map((s: Sentence) => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
     submittedSentences.value = project.sentences
     candidates.value = project.hasCurrentRevision ? [] : null
+    diagnostics.value = null
     const edit = project.latestRevision?.edit
     firstId.value = edit?.source.firstSentenceId ?? project.sentences[0].id
     lastId.value = edit?.source.lastSentenceId ?? project.sentences[project.sentences.length - 1].id
@@ -322,6 +325,7 @@ async function restoreHistory() {
 watch([topic, keyword, duration, transcript], () => {
   inputVersion++
   candidates.value = null
+  diagnostics.value = null
   submittedSentences.value = []
   firstId.value = ''
   validation.value = ''
@@ -530,6 +534,7 @@ function selectVideo(event: Event) {
   transcript.value = ''
   submittedSentences.value = []
   candidates.value = null
+  diagnostics.value = null
   firstId.value = ''
   localProject.value = null
   try { localStorage.removeItem(recentProjectKey); localStorage.removeItem(recentAnalysisKey) } catch { /* Storage may be disabled. */ }
@@ -809,6 +814,7 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
       transcript.value = sentences.map(s => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
       submittedSentences.value = sentences
       candidates.value = job.result.candidates
+      diagnostics.value = job.result.diagnostics ?? null
       analysisInputSnapshot = inputVersion
       analysisState.value = '分析完成，请检查原文和候选。'
       return
@@ -850,6 +856,7 @@ function applyRecoveredAnalysis() {
   transcript.value = result.transcript.sentences.map(s => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
   submittedSentences.value = result.transcript.sentences
   candidates.value = result.candidates
+  diagnostics.value = result.diagnostics ?? null
   recoveredAnalysis.value = null
   analysisInputSnapshot = inputVersion
   analysisState.value = '已载入任务结果，请检查原文和候选。'
@@ -927,6 +934,7 @@ function preciseClock(ms: number) {
 async function submit() {
   error.value = ''
   candidates.value = null
+  diagnostics.value = null
   firstId.value = ''
   submittedSentences.value = []
   const requestVersion = inputVersion
@@ -940,6 +948,7 @@ async function submit() {
     if (requestVersion !== inputVersion) return
     submittedSentences.value = sentences
     candidates.value = result.candidates
+    diagnostics.value = result.diagnostics ?? null
   } catch (e) {
     if (requestVersion === inputVersion) error.value = e instanceof TypeError ? '无法连接本地服务，请确认 API 已启动。' : (e as Error).message
   } finally { busy.value = false }
@@ -961,7 +970,7 @@ async function submit() {
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
-      <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p>检查主题或必含词是否出现在同一句原文中，也可以手选句子。必含词仍会按原文校验。</p></div>
+      <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p v-if="diagnostics?.code === 'KEYWORD_NOT_FOUND'">转写中没有准确找到必含原话，请回听并核对。手选时仍会按原文严格校验。</p><p v-else-if="diagnostics?.code === 'TOPIC_NOT_FOUND'">转写中没有准确找到主题，请检查主题或原文后重试。</p><p v-else>没有找到符合条件的连续片段，可以调整条件或手选句子。</p><div v-if="diagnostics?.suggestions?.length" class="similar-cues"><p>以下是有一处字符差异的原文线索，仅供回听，不代表必含词已命中。</p><ul class="context"><li v-for="item in diagnostics.suggestions" :key="item.sentenceId"><button type="button" class="time-link" :disabled="!sourceUrl || !!sourceError" @click="seek(item.startMs)">{{ clock(item.startMs) }}</button><span>{{ item.text }}</span></li></ul><p v-if="!sourceUrl" class="hint">关联原片后可点击时间回听。</p></div><p v-if="diagnostics?.scanTruncated" class="hint">仅检查了部分转写，请继续人工核对。</p></div>
       <div v-else class="candidate-list"><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>

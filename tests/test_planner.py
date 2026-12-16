@@ -24,6 +24,24 @@ class PlannerTest(unittest.TestCase):
     def test_missing_keyword_does_not_make_up_a_result(self):
         self.assertEqual(planner.select(self.sentences, '窗边布光', 45, '晴天'), [])
 
+    def test_similar_keyword_is_a_pointer_not_candidate_evidence(self):
+        sentences = [planner.Sentence('s1', 0, 20000, '银天的窗边布光很柔和。'),
+                     planner.Sentence('s2', 20000, 45000, '最后检查鼻影。')]
+        self.assertEqual(planner.select(sentences, '窗边布光', 45, '阴天'), [])
+        info = planner.diagnose_empty(sentences, '窗边布光', '阴天')
+        self.assertEqual(info['code'], 'KEYWORD_NOT_FOUND')
+        self.assertEqual([item['sentenceId'] for item in info['suggestions']], ['s1'])
+        self.assertEqual(info['suggestions'][0]['text'], sentences[0].text)
+
+    def test_diagnostics_limits_and_reason_codes(self):
+        self.assertEqual(planner.diagnose_empty(self.sentences, '不存在', '')['code'], 'TOPIC_NOT_FOUND')
+        self.assertEqual(planner.diagnose_empty(self.sentences, '窗边布光', '阴天')['code'], 'NO_MATCHING_WINDOW')
+        self.assertEqual(planner.diagnose_empty(self.sentences, '窗边布光', '晴')['suggestions'], [])
+        long_text = [planner.Sentence('long', 0, 45000, '无' * 50001)]
+        self.assertTrue(planner.diagnose_empty(long_text, '目标', '阴天')['scanTruncated'])
+        suggestions = [planner.Sentence(str(i), i * 1000, (i + 1) * 1000, '银天') for i in range(5)]
+        self.assertEqual(len(planner.diagnose_empty(suggestions, '目标', '阴天')['suggestions']), 3)
+
     def test_fullwidth_normalization_and_time_validation(self):
         self.assertEqual(planner.normalize(' Ａ １ '), 'a1')
         with self.assertRaises(ValueError):
