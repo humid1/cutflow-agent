@@ -5,11 +5,13 @@ import subprocess
 import time
 
 
-def run_cancellable(args, *, check_cancel, timeout=None, capture_output=False, text=False, cwd=None):
+def run_cancellable(args, *, check_cancel, timeout=None, capture_output=False, text=False, cwd=None,
+                    encoding=None, errors=None):
     check_cancel()
     start = time.monotonic()
     process = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE if capture_output else None,
-                               stderr=subprocess.PIPE if capture_output else None, text=text)
+                               stderr=subprocess.PIPE if capture_output else None, text=text,
+                               encoding=encoding, errors=errors)
     try:
         while True:
             check_cancel()

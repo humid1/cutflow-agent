@@ -1,8 +1,11 @@
 import importlib.util
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'workers/media'))
 
 spec = importlib.util.spec_from_file_location('probe', Path(__file__).resolve().parents[1] / 'workers/media/probe.py')
 probe = importlib.util.module_from_spec(spec)

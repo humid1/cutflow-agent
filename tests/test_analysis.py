@@ -2,6 +2,8 @@ import importlib.util
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -55,3 +57,50 @@ class AnalysisTest(unittest.TestCase):
             result = analysis.analyze(Path('source'), Path('model'), '窗边布光', required_keyword='阴天')
         self.assertEqual(result['candidates'], [])
         self.assertEqual(result['diagnostics']['suggestions'][0]['sentenceId'], 's1')
+
+    def test_cancel_during_audio_extraction_stops_child_and_removes_intermediate(self):
+        import extract_audio as audio_module
+        from cancellable_process import run_cancellable
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ready = root / 'ready'
+            cancelled = threading.Event()
+            failures = []
+            audio_paths = []
+            def check():
+                if cancelled.is_set():
+                    raise RuntimeError('cancelled')
+            def run_child(command, **kwargs):
+                if command[0] == 'ffprobe':
+                    return subprocess.CompletedProcess(command, 0, '{"format":{"start_time":"0"}}', '')
+                audio = Path(command[-1])
+                audio_paths.append(audio)
+                return run_cancellable([sys.executable, '-c',
+                    'import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_bytes(b"partial"); '
+                    'pathlib.Path(sys.argv[2]).touch(); time.sleep(30)', str(audio), str(ready)], **kwargs)
+            def run():
+                try:
+                    analysis.analyze(root / 'source.mp4', root, '主题', check_cancel=check)
+                except Exception as exc:
+                    failures.append(exc)
+            with patch.object(analysis, 'probe', return_value={'durationMs': 60000}), \
+                 patch.object(audio_module, 'run_cancellable', side_effect=run_child), \
+                 patch.object(analysis, 'transcribe') as transcribe:
+                thread = threading.Thread(target=run)
+                thread.start()
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                try:
+                    self.assertTrue(ready.exists())
+                finally:
+                    cancelled.set()
+                    thread.join(5)
+                transcribe.assert_not_called()
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0], analysis.AnalysisError)
+            self.assertEqual(failures[0].stage, 'extract_audio')
+            self.assertIsInstance(failures[0].cause, RuntimeError)
+            self.assertEqual(len(audio_paths), 1)
+            self.assertFalse(audio_paths[0].exists())

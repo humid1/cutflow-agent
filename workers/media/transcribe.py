@@ -4,8 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
+import tempfile
 from pathlib import Path
 from typing import Iterable, Protocol
+
+from cancellable_process import run_cancellable
 
 
 class Segment(Protocol):
@@ -52,6 +56,15 @@ def transcribe(path: Path, duration_ms: int, model_dir: Path, device: str = 'cpu
     """Transcribe audio already normalized to the source clock using local weights."""
     if not model_dir.is_dir():
         raise ValueError('A local faster-whisper model directory is required')
+    if check_cancel is not None:
+        # Isolate model initialization and inference so a cancelled worker can stop them.
+        with tempfile.TemporaryDirectory(prefix='cutflow-transcript-', dir=path.resolve().parent) as temp:
+            output = Path(temp) / 'transcript.json'
+            run_cancellable([sys.executable, str(Path(__file__).resolve()), str(path.resolve()),
+                             str(model_dir.resolve()), str(duration_ms), str(output), '--device', device],
+                            check_cancel=check_cancel, capture_output=True)
+            check_cancel()
+            return json.loads(output.read_text(encoding='utf-8'))
     from faster_whisper import WhisperModel
 
     model = WhisperModel(str(model_dir.resolve()), device=device,

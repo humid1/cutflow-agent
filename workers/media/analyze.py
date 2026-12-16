@@ -23,7 +23,7 @@ class AnalysisError(Exception):
 
 def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
             required_keyword: str = '', device: str = 'cpu', check_cancel=None, on_stage=None) -> dict:
-    """Run analysis synchronously; intermediate speech audio is always removed."""
+    """Run analysis synchronously and remove intermediate audio on normal exit or cancellation."""
     def check():
         if check_cancel is not None:
             check_cancel()
@@ -33,14 +33,17 @@ def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
             on_stage(stage)
     enter('probe')
     try:
-        metadata = probe(source)
+        metadata = probe(source, check_cancel=check) if check_cancel is not None else probe(source)
     except Exception as exc:
         raise AnalysisError('probe', exc) from exc
     enter('extract_audio')
     with tempfile.TemporaryDirectory(prefix='cutflow-analysis-') as work:
         audio = Path(work) / 'speech.wav'
         try:
-            extract_audio(source, audio)
+            if check_cancel is not None:
+                extract_audio(source, audio, check_cancel=check)
+            else:
+                extract_audio(source, audio)
         except Exception as exc:
             raise AnalysisError('extract_audio', exc) from exc
         enter('transcribe')

@@ -6,6 +6,8 @@ import math
 import subprocess
 from pathlib import Path
 
+from cancellable_process import run_cancellable
+
 MAX_BYTES = 1024 ** 3
 
 
@@ -45,13 +47,16 @@ def inspect_metadata(metadata: dict, size_bytes: int) -> dict:
             'videoCodec': 'h264', 'audioCodec': 'aac', 'sizeBytes': size_bytes}
 
 
-def probe(path: Path) -> dict:
+def probe(path: Path, check_cancel=None) -> dict:
     try:
         size = path.stat().st_size
         if size <= 0 or size > MAX_BYTES:
             raise MediaError('SIZE_UNSUPPORTED', '文件必须大于 0 且不超过 1 GiB。')
-        result = subprocess.run(['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(path)],
-                                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30, check=True)
+        command = ['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(path)]
+        result = (run_cancellable(command, check_cancel=check_cancel, capture_output=True, text=True,
+                                  encoding='utf-8', errors='replace', timeout=30)
+                  if check_cancel else subprocess.run(command, capture_output=True, text=True,
+                                                       encoding='utf-8', errors='replace', timeout=30, check=True))
         return inspect_metadata(json.loads(result.stdout), size)
     except MediaError:
         raise

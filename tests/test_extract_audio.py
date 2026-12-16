@@ -1,10 +1,13 @@
 import importlib.util
 import subprocess
+import sys
 import tempfile
 import unittest
 import wave
 from array import array
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'workers/media'))
 
 spec = importlib.util.spec_from_file_location('extract_audio', Path(__file__).resolve().parents[1] / 'workers/media/extract_audio.py')
 extract = importlib.util.module_from_spec(spec)

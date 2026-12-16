@@ -1,7 +1,15 @@
 import importlib.util
+import os
+import sys
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'workers/media'))
 
 spec = importlib.util.spec_from_file_location('transcribe', Path(__file__).resolve().parents[1] / 'workers/media/transcribe.py')
 transcribe = importlib.util.module_from_spec(spec)
@@ -52,3 +60,43 @@ class TranscriptTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'cancelled'):
             transcribe.transcript_from_segments(segments(), 3000, check_cancel=check)
         self.assertEqual(fetched, [1])
+
+    def test_cancel_interrupts_model_initialization_and_cleans_working_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            model = root / 'model'
+            model.mkdir()
+            audio = root / 'speech.wav'
+            audio.write_bytes(b'audio')
+            marker = root / 'ready'
+            (root / 'faster_whisper.py').write_text(
+                'import os, pathlib, time\n'
+                'class WhisperModel:\n'
+                '    def __init__(self, *args, **kwargs):\n'
+                '        pathlib.Path(os.environ["CUTFLOW_TEST_READY"]).touch()\n'
+                '        time.sleep(30)\n', encoding='utf-8')
+            cancelled = threading.Event()
+            failures = []
+            def check():
+                if cancelled.is_set():
+                    raise RuntimeError('cancelled')
+            def run():
+                try:
+                    transcribe.transcribe(audio, 60000, model, check_cancel=check)
+                except Exception as exc:
+                    failures.append(exc)
+            with patch.dict(os.environ, {'PYTHONPATH': str(root), 'CUTFLOW_TEST_READY': str(marker)}):
+                thread = threading.Thread(target=run)
+                thread.start()
+                deadline = time.monotonic() + 8
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                try:
+                    self.assertTrue(marker.exists())
+                finally:
+                    cancelled.set()
+                    thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0], RuntimeError)
+            self.assertEqual(list(root.glob('cutflow-transcript-*')), [])
