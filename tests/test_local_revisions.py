@@ -1,10 +1,14 @@
 import importlib.util
 import tempfile
 import sqlite3
+import subprocess
+import sys
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'apps/api'))
 
 spec = importlib.util.spec_from_file_location('local_revisions', Path(__file__).resolve().parents[1] / 'apps/api/local_revisions.py')
 module = importlib.util.module_from_spec(spec)
@@ -244,6 +248,42 @@ class LocalRevisionsTest(unittest.TestCase):
             self.store.with_available_upload('upload', lambda: self.fail('callback invoked'))
         with self.assertRaisesRegex(module.Conflict, 'UPLOAD_UNAVAILABLE'):
             self.store.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}], [], 45000, '', upload_id='upload')
+
+    def test_upload_retirement_waits_for_reference_lock_across_processes(self):
+        project = self.store.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}],
+                                    [], 45000, '', upload_id='upload')
+        code = """import sys
+from pathlib import Path
+from apps.api.local_revisions import LocalRevisions
+store = LocalRevisions(Path(sys.argv[1]))
+print('READY', flush=True)
+sys.stdin.readline()
+print('STARTED', flush=True)
+print('DELETED' if store.begin_deletion(sys.argv[2]) else 'FAILED', flush=True)
+"""
+        child = subprocess.Popen([sys.executable, '-u', '-c', code, str(self.store.database), project['id']],
+                                 cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), 'READY')
+            def create_reference():
+                child.stdin.write('go\n')
+                child.stdin.flush()
+                self.assertEqual(child.stdout.readline().strip(), 'STARTED')
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    child.wait(timeout=0.25)
+                return 'committed'
+            self.assertEqual(self.store.with_available_upload('upload', create_reference), 'committed')
+            stdout, stderr = child.communicate(timeout=10)
+            self.assertEqual(child.returncode, 0, stderr)
+            self.assertEqual(stdout.strip(), 'DELETED')
+            self.assertTrue(self.store.upload_retiring('upload'))
+            with self.assertRaisesRegex(module.Conflict, 'UPLOAD_UNAVAILABLE'):
+                self.store.with_available_upload('upload', lambda: self.fail('callback invoked'))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=5)
 
     def test_expiry_fences_access_before_background_scan_and_preserves_shared_upload(self):
         sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}]

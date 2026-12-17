@@ -14,7 +14,7 @@ CutFlow helps creators find a continuous clip in a Chinese spoken video, review 
 - Change sentence boundaries, caption text and framing and see the clip duration immediately. Saving warns when edited captions fall outside the selected range. Restore an earlier revision for the same intent as a new revision, render a 540×960 preview and confirm a 1080×1920, 30 fps MP4 export.
 - Browse local project history, or restore a project or analysis task according to the most recent explicit action; click a candidate's timestamp to review its source audio. Switching projects or leaving unsaved content prompts a warning. A recovered analysis result is applied only when the user chooses to load it. Unsaved input is not restored on reload, and resuming an upload still requires selecting the original file again.
 - View processing stages and cancel analysis, preview and export tasks. Stages can be restored after a reload, and late results from cancelled jobs cannot be published.
-- Confirm a local project cleanup in two steps and view its pending or residual-review status. This does not establish that all copies have been erased.
+- Confirm a local project cleanup in two steps and view its pending or residual-review status. An observed unconfirmed task exit is shown as a waiting notice. This does not establish that all copies have been erased.
 - New projects become inaccessible and enter cleanup seven days after creation; the list shows their expiry. Projects created before this upgrade are not automatically enrolled.
 
 Inputs must be MP4/MOV with one H.264 video track and one AAC audio track, 1–20 minutes long, at most 1 GiB and no larger than 1920×1080 in either orientation. Flagged HDR is unsupported. Only process media you have permission to use.
@@ -52,13 +52,13 @@ npm install
 npm run dev
 ```
 
-Open the local address printed by Vite. The API reference is available at `http://127.0.0.1:8000/docs`. After uploading a video and entering a timestamped transcript, you can create a project, save an edit, render a preview and export it. Keep the worker running. Projects and transcripts are stored in SQLite; media is stored under the local directory above. With `--uploads` configured, the worker cleans incomplete uploads older than 24 hours at startup and every 15 minutes while running. It does not clean while stopped, and completed media is excluded.
+Open the local address printed by Vite. The API reference is available at `http://127.0.0.1:8000/docs`. After uploading a video and entering a timestamped transcript, you can create a project, save an edit, render a preview and export it. Keep the worker running. Projects and transcripts are stored in SQLite; media is stored under the local directory above. With `--uploads` configured, the worker cleans incomplete uploads older than 24 hours at startup and every 15 minutes while running. It does not clean while stopped, and completed media is excluded. Locked files and invalid session identifiers are retained without blocking other expired sessions.
 
 With `--artifacts`, new jobs keep analysis intermediates, render subtitles and outputs in that private directory. At startup and periodically while running, the worker removes identifiable stale task files while preserving files protected by an active lease and registered outputs. Unknown files, unmarked temporary directories from older versions, and ambiguous contents are left in place. Files in use are retried on a later sweep. This does not replace project deletion or full data-retention cleanup.
 
 With the same `--projects`, `--uploads` and `--artifacts` locations as the API, the worker processes internally pending-deletion projects: it waits for related executions to stop, removes identifiable job artifacts and database contents, and removes the original upload and related analyses when no active project references it. Unconfirmed exits, locked files or ambiguous ownership remain pending. The full deletion flow is not yet exposed because legacy temporary files, database journals and backups have not all been verified.
 
-The seven-day period for new projects starts at creation. New requests are denied after expiry, and the worker advances cleanup at startup and on its periodic scan. No files are processed while the worker is stopped, and responses that have already started are not interrupted. Projects created before this upgrade are not automatically expired; the project list shows this and they can be submitted for cleanup manually.
+The seven-day period for new projects starts at creation. New requests are denied after expiry, and the worker advances cleanup at startup and on its periodic scan. No files are processed while the worker is stopped. Media transfers recheck access before subsequent blocks and abort when access is revoked, but already sent or buffered data cannot be recalled. Projects created before this upgrade are not automatically expired; the project list shows this and they can be submitted for cleanup manually.
 
 ### Optional: local account management
 
@@ -105,6 +105,14 @@ npm run build
 ```
 
 Automated tests cover synthetic media, uploads, jobs and rendering. The transcription integration test uses a stub. A real model was also run once on synthetic Chinese speech and made recognition errors; see the [local verification record](docs/asr-local-verification.md) (Chinese). This does not establish real-world accuracy. Synthetic checks of timing, rotation and variable frame rates are described in the [media verification record](docs/media-sync-verification.md) (Chinese). Mobile devices, other timestamp combinations, full caption presentation and real footage still need the [acceptance plan](docs/07-delivery.md).
+
+Optionally run the two-account media smoke test with synthetic video, a manual transcript and real FFmpeg (no speech model required):
+
+```powershell
+.venv/Scripts/python tests/e2e/owned_media_smoke.py
+```
+
+It uses temporary storage to check upload, selection, preview, export, account isolation and cleanup of known files. `RESIDUAL_REVIEW` does not prove all copies have been removed.
 
 With a supported test video and local model, optionally run the real-model end-to-end smoke test:
 

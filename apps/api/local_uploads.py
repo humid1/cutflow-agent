@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -223,12 +224,27 @@ class LocalUploads:
             return True
 
     def cleanup_expired(self) -> int:
-        """Remove expired unfinished uploads, retrying safely after an interrupted cleanup."""
+        """Clean expired sessions independently; leave locked files for the next pass."""
         with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            rows = db.execute("SELECT id FROM uploads WHERE state='OPEN' AND expires_at<=unixepoch()").fetchall()
-            for row in rows:
-                self._path(row['id']).unlink(missing_ok=True)
-                db.execute('DELETE FROM upload_requests WHERE upload_id=?', (row['id'],))
-                db.execute('DELETE FROM uploads WHERE id=?', (row['id'],))
-            return len(rows)
+            ids = [row['id'] for row in db.execute(
+                "SELECT id FROM uploads WHERE state='OPEN' AND expires_at<=unixepoch()").fetchall()]
+        removed = 0
+        for upload_id in ids:
+            if not valid_owner(upload_id):
+                logging.warning('An expired upload has an invalid identifier; manual review required')
+                continue
+            try:
+                with self.connect() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    eligible = db.execute("SELECT 1 FROM uploads WHERE id=? AND state='OPEN' "
+                                          'AND expires_at<=unixepoch()', (upload_id,)).fetchone()
+                    if not eligible:
+                        continue
+                    self._path(upload_id).unlink(missing_ok=True)
+                    db.execute('DELETE FROM upload_requests WHERE upload_id=?', (upload_id,))
+                    db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
+                    removed += 1
+            except OSError:
+                # Do not reveal local paths or identifiers in logs.
+                logging.warning('Could not clean an expired upload; will retry')
+        return removed

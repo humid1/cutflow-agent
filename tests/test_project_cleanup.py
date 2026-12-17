@@ -200,6 +200,22 @@ class ProjectScrubTest(unittest.TestCase):
     def scrub(self, project):
         return scrub_pending_project(self.revisions, self.jobs, self.uploads, project, self.artifacts)
 
+    def test_blocker_diagnostics_distinguish_project_and_retired_upload(self):
+        project_job = self.jobs.create('preview', {'projectId': self.first['id']})
+        project_attempt = self.jobs.claim(kind='preview')
+        analysis_job = self.jobs.create('analyze', {'uploadId': self.upload})
+        analysis_attempt = self.jobs.claim(kind='analyze')
+        self.assertEqual(project_attempt['id'], project_job)
+        self.assertEqual(analysis_attempt['id'], analysis_job)
+        self.assertTrue(self.jobs.has_unconfirmed_cleanup_execution(self.first['id']))
+        self.assertFalse(self.jobs.has_unconfirmed_cleanup_execution(self.second['id']))
+        self.assertTrue(self.jobs.has_unconfirmed_cleanup_execution(self.second['id'], self.upload))
+        self.jobs.acknowledge_stopped(project_job, project_attempt['token'])
+        self.assertFalse(self.jobs.has_unconfirmed_cleanup_execution(self.first['id']))
+        self.assertTrue(self.jobs.has_unconfirmed_cleanup_execution(self.first['id'], self.upload))
+        self.jobs.acknowledge_stopped(analysis_job, analysis_attempt['token'])
+        self.assertFalse(self.jobs.has_unconfirmed_cleanup_execution(self.first['id'], self.upload))
+
     def test_shared_upload_retained_then_last_reference_waits_for_analysis(self):
         self.revisions.save(self.first['id'], self.first['intentId'], 0, 's1', 's1', [], 'contain')
         completed = self.jobs.create('analyze', {'uploadId': self.upload, 'topic': '私密主题'}, request_key='analysis')
@@ -268,6 +284,72 @@ class ProjectScrubTest(unittest.TestCase):
         with self.uploads.connect() as db:
             self.assertIsNone(db.execute('SELECT 1 FROM uploads WHERE id=?', (self.upload,)).fetchone())
 
+    def _assert_recovery_after_process_exit(self, point):
+        job = self.jobs.create('analyze', {'uploadId': self.upload, 'topic': '私密主题'})
+        attempt = self.jobs.claim(kind='analyze')
+        self.assertTrue(self.jobs.finish(job, attempt['token'], {'transcript': {'text': '私密原话'}}))
+        self.assertTrue(self.jobs.acknowledge_stopped(job, attempt['token']))
+        self.assertTrue(self.revisions.begin_deletion(self.first['id']))
+        self.assertTrue(self.revisions.begin_deletion(self.second['id']))
+        code = """import os, sys
+from pathlib import Path
+from apps.api.local_jobs import LocalJobs
+from apps.api.local_revisions import LocalRevisions
+from apps.api.local_uploads import LocalUploads
+from workers.media.project_cleanup import cleanup_retired_upload
+root, upload_id, point = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+revisions = LocalRevisions(root / 'projects.sqlite')
+jobs = LocalJobs(root / 'jobs.sqlite')
+uploads = LocalUploads(root / 'uploads')
+if point == 'after_jobs':
+    uploads.erase_retired = lambda *args: os._exit(73)
+elif point == 'after_unlink':
+    target = uploads._path(upload_id)
+    path_type = type(target)
+    original = path_type.unlink
+    def interrupted(path, *args, **kwargs):
+        result = original(path, *args, **kwargs)
+        if path == target:
+            os._exit(73)
+        return result
+    path_type.unlink = interrupted
+elif point == 'after_upload_commit':
+    revisions.mark_retired_upload_cleaned = lambda *args: os._exit(73)
+cleanup_retired_upload(revisions, jobs, uploads, upload_id, root / 'artifacts')
+raise SystemExit(1)
+"""
+        crashed = subprocess.run([sys.executable, '-c', code, str(self.root), self.upload, point],
+                                 cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(crashed.returncode, 73, crashed.stderr)
+        self.assertEqual(self.revisions.retired_upload_status(self.upload), 'PENDING')
+        self.assertIsNone(self.jobs.get(job))
+        self.assertEqual(self.source.exists(), point == 'after_jobs')
+        self.assertIsNone(self.revisions.get_project(self.first['id']))
+        with self.uploads.connect() as db:
+            present = db.execute('SELECT 1 FROM uploads WHERE id=?', (self.upload,)).fetchone() is not None
+        self.assertEqual(present, point != 'after_upload_commit')
+        result = subprocess.run([sys.executable, str(ROOT / 'workers/media/local_worker.py'),
+                                 str(self.jobs.database), '--projects', str(self.revisions.database),
+                                 '--artifacts', str(self.artifacts), '--uploads', str(self.uploads.root)],
+                                cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.revisions.retired_upload_status(self.upload), 'CLEANED')
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.revisions.pending_deletions(), [])
+        with self.assertRaisesRegex(UploadError, 'UPLOAD_CLOSED'):
+            self.uploads.create(len(b'private original video'), self.digest, request_key='upload-key')
+        receipts = self.revisions.deletion_receipts()['deletions']
+        self.assertTrue(all(item['state'] == 'RESIDUAL_REVIEW' for item in receipts))
+
+    def test_process_exit_after_job_cleanup_can_resume(self):
+        self._assert_recovery_after_process_exit('after_jobs')
+
+    def test_process_exit_after_file_removal_before_commit_can_resume(self):
+        self._assert_recovery_after_process_exit('after_unlink')
+
+    def test_process_exit_after_upload_commit_can_resume(self):
+        self._assert_recovery_after_process_exit('after_upload_commit')
+
     def test_worker_entrypoint_scrubs_both_projects_and_retired_upload(self):
         self.revisions.begin_deletion(self.first['id'])
         self.revisions.begin_deletion(self.second['id'])
@@ -291,12 +373,11 @@ class ProjectScrubTest(unittest.TestCase):
         self.assertTrue(self.source.exists())
 
     def test_pending_pagination_does_not_skip_after_successful_scrubs(self):
-        pending = [{'id': str(index), 'uploadId': None} for index in range(151)]
+        pending = [{'id': f'{index:03}', 'uploadId': None} for index in range(151)]
         seen = []
         revisions = SimpleNamespace(
             expire_due=lambda: 0,
-            pending_deletions=lambda limit, offset: pending[offset:offset + limit],
-            project_needs_scrub=lambda project_id: any(item['id'] == project_id for item in pending))
+            pending_deletions_batch=lambda limit, after_id: [item for item in pending if item['id'] > after_id][:limit])
         uploads = SimpleNamespace(cleanup_expired=lambda: 0)
         def scrub(_revisions, _jobs, _uploads, project, _artifacts):
             seen.append(project['id'])
@@ -306,6 +387,39 @@ class ProjectScrubTest(unittest.TestCase):
             local_worker.cleanup_once(uploads, self.jobs, self.artifacts, revisions)
         self.assertEqual(len(seen), 151)
         self.assertEqual(len(set(seen)), 151)
+
+    def test_scan_does_not_skip_when_another_worker_removes_earlier_rows(self):
+        pending = [{'id': f'{index:03}', 'uploadId': None} for index in range(151)]
+        seen, calls = [], []
+        def scan(limit, after_id):
+            calls.append(after_id)
+            if after_id:
+                pending[:] = [item for item in pending if int(item['id']) >= 50]
+            return [item for item in pending if item['id'] > after_id][:limit]
+        revisions = SimpleNamespace(expire_due=lambda: 0, pending_deletions_batch=scan)
+        uploads = SimpleNamespace(cleanup_expired=lambda: 0)
+        def scrub(_revisions, _jobs, _uploads, project, _artifacts):
+            seen.append(project['id'])
+        with patch.object(local_worker, 'cleanup_artifacts'), patch.object(local_worker, 'scrub_pending_project', side_effect=scrub):
+            local_worker.cleanup_once(uploads, self.jobs, self.artifacts, revisions)
+        self.assertEqual(seen, [f'{index:03}' for index in range(151)])
+        self.assertEqual(calls, ['', '099'])
+
+    def test_database_cursor_survives_other_cleaner_removing_earlier_rows(self):
+        projects = [self.revisions.create(self.sentences, [], 45000, '') for _ in range(5)]
+        for project in projects:
+            self.assertTrue(self.revisions.begin_deletion(project['id']))
+        first_page = self.revisions.pending_deletions_batch(limit=2)
+        self.assertEqual(len(first_page), 2)
+        cursor = first_page[-1]['id']
+        with self.revisions.connect() as db:
+            db.execute('UPDATE projects SET scrubbed_at=unixepoch() WHERE id=?', (first_page[0]['id'],))
+        rest = self.revisions.pending_deletions_batch(after_id=cursor, limit=10)
+        self.assertEqual({p['id'] for p in first_page + rest}, {p['id'] for p in projects})
+        self.assertEqual(len(rest), 3)
+        self.assertEqual(self.revisions.pending_deletions_batch(after_id=rest[-1]['id']), [])
+        with self.assertRaises(ValueError):
+            self.revisions.pending_deletions_batch(after_id='x' * 129)
 
     def test_worker_expires_project_without_api_and_preserves_shared_source(self):
         with self.revisions.connect() as db:

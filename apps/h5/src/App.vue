@@ -7,7 +7,7 @@ type Diagnostics = { code: string; suggestions: { sentenceId: string; startMs: n
 type Ranking = { mode: 'rules' | 'model' | 'rules_fallback' }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
 type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null; expiresAt: number | null }
-type DeletionReceipt = { id: string; startedAt: number; state: 'CLEANING' | 'RESIDUAL_REVIEW' }
+type DeletionReceipt = { id: string; startedAt: number; state: 'CLEANING' | 'RESIDUAL_REVIEW'; blocker?: 'UNCONFIRMED_EXECUTION' | 'DIAGNOSTICS_UNAVAILABLE' | 'CONSISTENCY_REVIEW' }
 type RevisionSummary = { revision: number; inMs: number; outMs: number; layout: string; restorable: boolean; restoredFromRevision: number | null }
 const topic = ref('')
 const keyword = ref('')
@@ -123,11 +123,19 @@ let editVersion = 0
 const recentProjectKey = 'cutflow.local.recentProject'
 const recentAnalysisKey = 'cutflow.local.recentAnalysis'
 const recentActivityKey = 'cutflow.local.recentActivity'
+const sessionChangeKey = 'cutflow.local.sessionChange'
+let sessionChannel: BroadcastChannel | null = null
+let sessionReloading = false
+let sessionIdentity: string | null | undefined = undefined
+let sessionCheckSerial = 0
 const authRequired = ref(false)
 const authenticated = ref(false)
 const authBusy = ref(false)
 const invitation = ref('')
 const authMessage = ref('')
+const sessionReady = ref(false)
+const sessionChecking = ref(false)
+const sessionMessage = ref('')
 
 function csrfToken() {
   const match = document.cookie.match(/(?:^|; )cutflow_csrf=([^;]+)/)
@@ -142,22 +150,98 @@ async function apiFetch(input: RequestInfo | URL, init?: RequestInit) {
     if (token) headers.set('X-Cutflow-CSRF', token)
   }
   const response = await fetch(input, { ...init, headers, credentials: 'same-origin' })
+  if (sessionReloading) throw new Error('Session is changing')
   if (response.status === 401) {
     authRequired.value = true
     authenticated.value = false
+  } else if (sessionIdentity !== undefined && sessionIdentity !== null) {
+    const responseAccount = response.headers.get('X-Cutflow-Account')
+    if ((responseAccount && responseAccount !== sessionIdentity) ||
+        (response.ok && !responseAccount && sessionIdentity !== 'local')) {
+      reloadAfterExternalSessionChange()
+      throw new Error('Session changed')
+    }
   }
   return response
 }
 
-async function checkSession() {
+async function checkSession(): Promise<boolean> {
+  const serial = ++sessionCheckSerial
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 10000)
   try {
-    const response = await fetch('/api/local/session', { credentials: 'same-origin' })
-    if (response.ok) {
-      const session = await response.json()
-      authRequired.value = session.authRequired === true
-      authenticated.value = session.authenticated === true
+    const response = await fetch('/api/local/session', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
+    if (!response.ok) throw new Error('Session service unavailable')
+    const session = await response.json()
+    if (serial !== sessionCheckSerial || sessionReloading) return false
+    if (typeof session.authRequired !== 'boolean' || typeof session.authenticated !== 'boolean') throw new Error('Invalid session response')
+    const required = session.authRequired
+    const signedIn = session.authenticated
+    const account = signedIn && typeof session.accountId === 'string' && /^[a-f0-9]{32}$/.test(session.accountId)
+      ? session.accountId : null
+    if ((signedIn && (!required || account === null))) throw new Error('Invalid session identity')
+    const identity = required ? account : 'local'
+    if (sessionIdentity !== undefined && identity !== sessionIdentity) {
+      reloadAfterExternalSessionChange()
+      return false
     }
-  } catch { /* Local mode continues without session discovery. */ }
+    sessionIdentity = identity
+    authRequired.value = required
+    authenticated.value = required && account !== null
+    sessionMessage.value = ''
+    return true
+  } catch {
+    if (serial === sessionCheckSerial && !sessionReady.value) sessionMessage.value = '无法确认会话状态，请检查本地服务后重试。'
+    return false
+  } finally { window.clearTimeout(timeout) }
+}
+
+async function initializeSession() {
+  if (sessionChecking.value || sessionReloading) return
+  sessionChecking.value = true
+  sessionMessage.value = ''
+  try {
+    if (!(await checkSession())) return
+    sessionReady.value = true
+    if (!authRequired.value || authenticated.value) await startWorkspace()
+  } finally { sessionChecking.value = false }
+}
+
+function onSessionVisibilityChange() {
+  if (sessionReady.value && document.visibilityState === 'visible' && !sessionReloading) void checkSession()
+}
+
+function clearRecentSessionReferences() {
+  try {
+    localStorage.removeItem(recentProjectKey)
+    localStorage.removeItem(recentAnalysisKey)
+    localStorage.removeItem(recentActivityKey)
+  } catch { /* The server remains the source of truth. */ }
+}
+
+function reloadAfterExternalSessionChange() {
+  if (sessionReloading) return
+  sessionReloading = true
+  clearRecentSessionReferences()
+  window.removeEventListener('beforeunload', warnBeforeUnload)
+  window.location.reload()
+}
+
+function onSessionStorageChange(event: StorageEvent) {
+  if (event.key === sessionChangeKey && event.newValue !== null) reloadAfterExternalSessionChange()
+}
+
+function onPageShow(event: PageTransitionEvent) {
+  if (event.persisted) reloadAfterExternalSessionChange()
+}
+
+function reloadForSessionChange() {
+  sessionReloading = true
+  clearRecentSessionReferences()
+  try { localStorage.setItem(sessionChangeKey, crypto.randomUUID()) } catch { /* BroadcastChannel is an alternate signal. */ }
+  try { sessionChannel?.postMessage('changed') } catch { /* Storage event is an alternate signal. */ }
+  window.removeEventListener('beforeunload', warnBeforeUnload)
+  window.location.reload()
 }
 
 async function submitInvitation() {
@@ -170,17 +254,23 @@ async function submitInvitation() {
     if (response.status === 429) throw new Error('登录尝试过多，请稍后再试。')
     if (!response.ok) throw new Error('邀请码无效、已使用或已过期。')
     invitation.value = ''
-    authenticated.value = true
-    await startWorkspace()
+    reloadForSessionChange()
   } catch (e) {
     authMessage.value = e instanceof TypeError ? '无法连接本地服务。' : (e as Error).message
   } finally { authBusy.value = false }
 }
 
 async function logout() {
-  try { await apiFetch('/api/local/session', { method: 'DELETE' }) } catch { /* Local session may already be gone. */ }
-  authenticated.value = false
+  if (authBusy.value || !window.confirm('退出登录会清除本页面及其他标签页未保存的内容，已保存项目可以重新读取。继续吗？')) return
+  authBusy.value = true
   authMessage.value = ''
+  try {
+    const response = await apiFetch('/api/local/session', { method: 'DELETE' })
+    if (!response.ok && response.status !== 401) throw new Error('退出失败，会话仍可能有效，请重试。')
+    reloadForSessionChange()
+  } catch {
+    authMessage.value = '退出失败，会话仍可能有效，请检查本地服务后重试。'
+  } finally { authBusy.value = false }
 }
 
 function rememberProject(id: string) {
@@ -240,8 +330,14 @@ async function startWorkspace() {
 
 onMounted(async () => {
   window.addEventListener('beforeunload', warnBeforeUnload)
-  await checkSession()
-  if (!authRequired.value || authenticated.value) await startWorkspace()
+  window.addEventListener('storage', onSessionStorageChange)
+  window.addEventListener('pageshow', onPageShow)
+  document.addEventListener('visibilitychange', onSessionVisibilityChange)
+  try {
+    sessionChannel = new BroadcastChannel('cutflow.session')
+    sessionChannel.onmessage = () => reloadAfterExternalSessionChange()
+  } catch { /* Storage event is an alternate signal. */ }
+  await initializeSession()
 })
 
 async function loadCapabilities() {
@@ -863,7 +959,7 @@ async function uploadVideo() {
     uploadMessage.value = e instanceof TypeError ? '网络中断，请重试以恢复进度。' : (e as Error).message
   } finally { uploadBusy.value = false }
 }
-onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); window.removeEventListener('storage', onSessionStorageChange); window.removeEventListener('pageshow', onPageShow); document.removeEventListener('visibilitychange', onSessionVisibilityChange); sessionChannel?.close(); analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
 function taskStage(stage: string, kind: 'analyze' | 'preview' | 'export') {
   const labels: Record<string, string> = {
     starting: '准备任务', probe: '检查素材', extract_audio: '提取音频', transcribe: '识别语音',
@@ -1196,10 +1292,17 @@ async function submit() {
 
 <template>
   <main class="shell">
-    <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span><button v-if="authRequired && authenticated" type="button" class="secondary logout" @click="logout">退出登录</button></header>
-    <section v-if="authRequired && !authenticated" class="card login" aria-labelledby="login-title">
+    <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span><button v-if="sessionReady && authRequired && authenticated" type="button" class="secondary logout" :disabled="authBusy" @click="logout">退出登录</button></header>
+    <p v-if="authRequired && authenticated && authMessage" class="error" role="alert">{{ authMessage }}</p>
+    <section v-if="!sessionReady" class="card login" aria-labelledby="session-title">
+      <h2 id="session-title">检查会话状态</h2>
+      <p v-if="sessionMessage" class="error" role="alert">{{ sessionMessage }}</p>
+      <p v-else class="hint" role="status">正在连接本地服务…</p>
+      <button v-if="sessionMessage" type="button" class="primary" :disabled="sessionChecking" @click="initializeSession">{{ sessionChecking ? '正在检查…' : '重试' }}</button>
+    </section>
+    <section v-else-if="authRequired && !authenticated" class="card login" aria-labelledby="login-title">
       <h2 id="login-title">使用邀请码登录</h2>
-      <p class="hint">当前服务已启用账号会话。请输入管理员发放的一次性邀请码；邀请码只用于本次兑换，不会保存在浏览器中。</p>
+      <p class="hint">当前服务已启用账号会话。请输入管理员发放的一次性邀请码；邀请码只用于本次兑换，不会保存在浏览器中。登录或其他标签页切换账号会清除本页面未保存的内容，已保存项目可从列表读取。</p>
       <form @submit.prevent="submitInvitation">
         <label for="invitation">邀请码</label>
         <input id="invitation" v-model="invitation" type="password" autocomplete="off" maxlength="200" placeholder="粘贴邀请码">
@@ -1234,7 +1337,7 @@ async function submit() {
       <details>
         <summary>清理状态（{{ deletions.length }}{{ deletionsMore ? '+' : '' }}）</summary>
         <p class="hint">执行器需保持运行。只显示最近 20 条记录，不代表完全删除。</p>
-        <ul v-if="deletions.length" class="deletion-list"><li v-for="item in deletions" :key="item.id"><span>项目 {{ item.id }}</span><strong>{{ item.state === 'CLEANING' ? '清理中' : '已处理已知数据，残留待核验' }}</strong></li></ul>
+        <ul v-if="deletions.length" class="deletion-list"><li v-for="item in deletions" :key="item.id"><span>项目 {{ item.id }}</span><strong>{{ item.blocker === 'UNCONFIRMED_EXECUTION' ? '等待任务退出确认；持续等待请联系本机管理员' : item.blocker === 'DIAGNOSTICS_UNAVAILABLE' ? '清理状态暂不可检查；请联系本机管理员' : item.blocker === 'CONSISTENCY_REVIEW' ? '素材引用状态需核验；请联系本机管理员' : item.state === 'CLEANING' ? '清理中' : '已处理已知数据，残留待核验' }}</strong></li></ul>
         <p v-else-if="!deletionsLoading" class="hint">暂无清理记录。</p>
         <button type="button" class="secondary" :disabled="deletionsLoading" @click="loadDeletions()">刷新清理状态</button>
       </details>

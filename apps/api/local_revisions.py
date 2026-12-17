@@ -463,6 +463,16 @@ class LocalRevisions:
                               'ORDER BY deleting_at, rowid LIMIT ? OFFSET ?', (limit, offset)).fetchall()
         return [{'id': row['id'], 'uploadId': row['upload_id'], 'deletingAt': row['deleting_at']} for row in rows]
 
+    def pending_deletions_batch(self, after_id: str = '', limit: int = 100) -> list[dict]:
+        """Scan pending projects by stable ID; concurrent removals cannot shift the cursor."""
+        if not isinstance(after_id, str) or len(after_id) > 128 or not 1 <= limit <= 1000:
+            raise ValueError('Invalid cleanup cursor')
+        with self.connect() as db:
+            rows = db.execute("SELECT id, upload_id, deleting_at FROM projects "
+                              "WHERE lifecycle_state='DELETING' AND scrubbed_at IS NULL AND id>? "
+                              'ORDER BY id LIMIT ?', (after_id, limit)).fetchall()
+        return [{'id': row['id'], 'uploadId': row['upload_id'], 'deletingAt': row['deleting_at']} for row in rows]
+
     def expired_project_ids(self, limit: int = 100) -> list[str]:
         if not 1 <= limit <= 1000:
             raise ValueError('Invalid limit')
@@ -486,6 +496,15 @@ class LocalRevisions:
                        "WHERE p.lifecycle_state='DELETING' AND p.upload_id IS NOT NULL "
                        "AND NOT EXISTS (SELECT 1 FROM projects a WHERE a.upload_id=p.upload_id AND a.lifecycle_state='ACTIVE')")
             return changed
+
+    def pending_deletion_upload(self, project_id: str, owner_id: str | None = None) -> str | None:
+        """Return the private upload reference only for an owned pending deletion."""
+        require_owner_or_legacy(owner_id)
+        with self.connect() as db:
+            row = db.execute("SELECT upload_id FROM projects WHERE id=? AND lifecycle_state='DELETING' "
+                             'AND scrubbed_at IS NULL AND (? IS NULL OR owner_id=?)',
+                             (project_id, owner_id, owner_id)).fetchone()
+            return row['upload_id'] if row else None
 
     def deletion_receipts(self, limit: int = 20, owner_id: str | None = None) -> dict:
         require_owner_or_legacy(owner_id)

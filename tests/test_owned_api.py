@@ -1,12 +1,20 @@
+import asyncio
 import hashlib
+import socket
+import time
 import importlib.util
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
+from apps.api.guarded_media import MediaStreamInterrupted
 from pathlib import Path
 
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import httpx
+import uvicorn
 
 spec = importlib.util.spec_from_file_location('cutflow_api_auth', Path(__file__).resolve().parents[1] / 'apps/api/main.py')
 api = importlib.util.module_from_spec(spec)
@@ -59,7 +67,17 @@ class OwnedApiTest(unittest.TestCase):
         invite = self.auth.issue_invitation(self.a)
         response = client.post('/api/local/session', json={'invitation': invite})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(client.get('/api/local/session').json(), {'authRequired': True, 'authenticated': True})
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        status = client.get('/api/local/session')
+        self.assertEqual(status.json(), {'authRequired': True, 'authenticated': True, 'accountId': self.a})
+        self.assertEqual(status.headers['Cache-Control'], 'no-store')
+        project_response = client.get('/api/local/projects')
+        self.assertEqual(project_response.headers['X-Cutflow-Account'], self.a)
+        self.assertEqual(project_response.headers['Cache-Control'], 'no-store')
+        missing = client.get('/api/local/projects/' + 'f' * 32)
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.headers['X-Cutflow-Account'], self.a)
+        self.assertNotIn('X-Cutflow-Account', TestClient(api.app).get('/api/local/projects').headers)
         cookies = response.headers.get_list('set-cookie')
         session_cookie = next(c for c in cookies if c.startswith('cutflow_session='))
         csrf_cookie = next(c for c in cookies if c.startswith('cutflow_csrf='))
@@ -210,6 +228,297 @@ class OwnedApiTest(unittest.TestCase):
             'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天的窗边布光很柔和。'}], 'cues': []})
         self.assertEqual(response.status_code, 404)
         self.assertEqual(self.client_b.get('/api/local/projects').json()['projects'], [])
+
+    def test_project_creation_racing_last_reference_retirement(self):
+        data = b'private video'
+        upload = self.client_a.post('/api/local/uploads', json={
+            'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()['id']
+        self.assertEqual(self.client_a.patch(f'/api/local/uploads/{upload}',
+                         headers={'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}, content=data).status_code, 200)
+        self.assertEqual(self.client_a.post(f'/api/local/uploads/{upload}/finish').status_code, 200)
+        body = {'durationMs': 45000, 'uploadId': upload, 'topic': '窗边布光',
+                'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}], 'cues': []}
+        first = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'first'}, json=body)
+        self.assertEqual(first.status_code, 201)
+        project_id = first.json()['id']
+        other_client = self.login(self.a)
+        inside, resume = threading.Event(), threading.Event()
+        def probe(_path):
+            inside.set()
+            if not resume.wait(5):
+                raise TimeoutError('probe was not released')
+            return {'durationMs': 60000}
+        with patch.object(api, 'probe_media', side_effect=probe), ThreadPoolExecutor(max_workers=1) as pool:
+            creation = pool.submit(other_client.post, '/api/local/projects',
+                                   headers={'Idempotency-Key': 'second'}, json=body)
+            try:
+                self.assertTrue(inside.wait(5))
+                deleted = self.client_a.delete(f'/api/local/projects/{project_id}',
+                                               headers={'X-Cutflow-Confirm': 'delete'})
+                self.assertEqual(deleted.status_code, 202)
+            finally:
+                resume.set()
+            result = creation.result(timeout=5)
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.json()['detail']['code'], 'UPLOAD_UNAVAILABLE')
+        self.assertEqual(self.client_a.get('/api/local/projects').json()['projects'], [])
+        self.assertEqual(self.client_a.get(f'/api/local/uploads/{upload}').status_code, 404)
+
+    def test_analysis_creation_serializes_with_last_project_deletion(self):
+        data = b'private video'
+        upload = self.client_a.post('/api/local/uploads', json={
+            'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()['id']
+        self.client_a.patch(f'/api/local/uploads/{upload}', headers={
+            'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}, content=data)
+        self.client_a.post(f'/api/local/uploads/{upload}/finish')
+        project = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'project'}, json={
+            'durationMs': 45000, 'uploadId': upload, 'topic': '窗边布光',
+            'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}], 'cues': []}).json()
+        api.app.state.model = Path(self.tmp.name)
+        other_client = self.login(self.a)
+        inside, resume, deleted = threading.Event(), threading.Event(), threading.Event()
+        real_create = api.app.state.jobs.create
+        def create_job(*args, **kwargs):
+            inside.set()
+            if not resume.wait(5):
+                raise TimeoutError('job creation was not released')
+            return real_create(*args, **kwargs)
+        def delete_project():
+            result = self.client_a.delete(f"/api/local/projects/{project['id']}",
+                                          headers={'X-Cutflow-Confirm': 'delete'})
+            deleted.set()
+            return result
+        with patch.object(api.app.state.jobs, 'create', side_effect=create_job), ThreadPoolExecutor(max_workers=2) as pool:
+            analysis = pool.submit(other_client.post, '/api/local/analyses',
+                                   headers={'Idempotency-Key': 'analysis'},
+                                   json={'uploadId': upload, 'topic': '窗边布光', 'targetSec': 45})
+            try:
+                self.assertTrue(inside.wait(5))
+                deletion = pool.submit(delete_project)
+                self.assertFalse(deleted.wait(0.2))
+            finally:
+                resume.set()
+            created = analysis.result(timeout=5)
+            self.assertEqual(deletion.result(timeout=5).status_code, 202)
+        self.assertEqual(created.status_code, 202, created.text)
+        job_id = created.json()['jobId']
+        self.assertEqual(self.client_a.get(f'/api/local/jobs/{job_id}').status_code, 404)
+        retry = self.client_a.post('/api/local/analyses', headers={'Idempotency-Key': 'retry'},
+                                   json={'uploadId': upload, 'topic': '窗边布光', 'targetSec': 45})
+        self.assertEqual(retry.status_code, 409)
+        self.assertEqual(retry.json()['detail']['code'], 'UPLOAD_UNAVAILABLE')
+
+    def test_deleting_one_of_two_owned_projects_keeps_shared_upload_available(self):
+        data = b'private video'
+        upload = self.client_a.post('/api/local/uploads', json={
+            'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()['id']
+        self.client_a.patch(f'/api/local/uploads/{upload}', headers={
+            'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}, content=data)
+        self.client_a.post(f'/api/local/uploads/{upload}/finish')
+        body = {'durationMs': 45000, 'uploadId': upload, 'topic': '窗边布光',
+                'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}], 'cues': []}
+        first = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'first'}, json=body)
+        second = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'second'}, json=body)
+        self.assertEqual((first.status_code, second.status_code), (201, 201))
+        self.assertEqual(self.client_a.delete(f"/api/local/projects/{first.json()['id']}",
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        self.assertEqual(self.client_a.get(f"/api/local/projects/{second.json()['id']}").status_code, 200)
+        self.assertEqual(self.client_a.get(f'/api/local/uploads/{upload}/media').content, data)
+        self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload}/media').status_code, 404)
+
+    def test_deletion_receipt_reports_unconfirmed_retired_upload_execution(self):
+        from workers.media.local_worker import cleanup_once
+        data = b'private video'
+        upload = self.client_a.post('/api/local/uploads', json={
+            'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()['id']
+        self.client_a.patch(f'/api/local/uploads/{upload}', headers={
+            'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}, content=data)
+        self.client_a.post(f'/api/local/uploads/{upload}/finish')
+        project = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'project'}, json={
+            'durationMs': 45000, 'uploadId': upload, 'topic': '秘密主题',
+            'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '秘密原话'}], 'cues': []}).json()
+        job = api.app.state.jobs.create('analyze', {'uploadId': upload, 'topic': '秘密主题'}, owner_id=self.a)
+        execution = api.app.state.jobs.claim(kind='analyze')
+        self.assertEqual(execution['id'], job)
+        self.assertEqual(self.client_a.delete(f"/api/local/projects/{project['id']}",
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        receipt = self.client_a.get('/api/local/deletions').json()['deletions'][0]
+        self.assertEqual(receipt['blocker'], 'UNCONFIRMED_EXECUTION')
+        self.assertNotIn(job, str(receipt))
+        self.assertNotIn(execution['token'], str(receipt))
+        self.assertNotIn(upload, str(receipt))
+        self.assertNotIn('秘密', str(receipt))
+        self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
+        self.assertTrue(api.app.state.jobs.acknowledge_stopped(job, execution['token']))
+        receipt = self.client_a.get('/api/local/deletions').json()['deletions'][0]
+        self.assertNotIn('blocker', receipt)
+        cleanup_once(api.app.state.uploads, api.app.state.jobs, api.app.state.artifact_dir, api.app.state.revisions)
+        receipt = self.client_a.get('/api/local/deletions').json()['deletions'][0]
+        self.assertEqual(receipt['state'], 'RESIDUAL_REVIEW')
+        self.assertNotIn('blocker', receipt)
+
+    def test_deletion_receipt_survives_unavailable_job_diagnostics(self):
+        project = self.create_project(self.client_a, 'project')
+        self.assertEqual(self.client_a.delete(f"/api/local/projects/{project['id']}",
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        job = api.app.state.jobs.create('preview', {'projectId': project['id']}, owner_id=self.a)
+        with api.app.state.jobs.connect() as db:
+            db.execute('UPDATE jobs SET payload=? WHERE id=?', ('{invalid', job))
+        response = self.client_a.get('/api/local/deletions')
+        self.assertEqual(response.status_code, 200)
+        receipt = response.json()['deletions'][0]
+        self.assertEqual(receipt['state'], 'CLEANING')
+        self.assertEqual(receipt['blocker'], 'DIAGNOSTICS_UNAVAILABLE')
+        self.assertNotIn(job, str(receipt))
+        self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
+        jobs = api.app.state.jobs
+        try:
+            api.app.state.jobs = None
+            receipt = self.client_a.get('/api/local/deletions').json()['deletions'][0]
+            self.assertEqual(receipt['blocker'], 'DIAGNOSTICS_UNAVAILABLE')
+        finally:
+            api.app.state.jobs = jobs
+
+    def test_deletion_receipt_warns_about_conflicting_upload_reference(self):
+        data = b'private video'
+        upload = self.client_a.post('/api/local/uploads', json={
+            'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()['id']
+        self.client_a.patch(f'/api/local/uploads/{upload}', headers={
+            'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}, content=data)
+        self.client_a.post(f'/api/local/uploads/{upload}/finish')
+        body = {'durationMs': 45000, 'uploadId': upload, 'topic': '主题',
+                'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], 'cues': []}
+        first = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'first'}, json=body).json()
+        second = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'second'}, json=body).json()
+        self.assertEqual(self.client_a.delete(f"/api/local/projects/{first['id']}",
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        with api.app.state.revisions.connect() as db:
+            db.execute('INSERT INTO retiring_uploads (upload_id, retired_at) VALUES (?, unixepoch())', (upload,))
+        receipt = self.client_a.get('/api/local/deletions').json()['deletions'][0]
+        self.assertEqual(receipt['blocker'], 'CONSISTENCY_REVIEW')
+        self.assertNotIn(upload, str(receipt))
+        self.assertEqual(self.client_a.get(f"/api/local/projects/{second['id']}").status_code, 200)
+        self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
+
+    def test_started_range_stream_and_new_requests_after_project_deletion(self):
+        async def read_during_deletion(url, invalidate):
+            scope = {'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.3'},
+                     'http_version': '1.1', 'method': 'GET', 'scheme': 'http', 'path': url,
+                     'raw_path': url.encode(), 'query_string': b'', 'root_path': '',
+                     'headers': [(b'host', b'testserver'), (b'range', b'bytes=0-149999'),
+                                 (b'cookie', f"cutflow_session={self.client_a.cookies.get('cutflow_session')}".encode())],
+                     'client': ('127.0.0.1', 12345), 'server': ('testserver', 80)}
+            received, chunks, status = False, [], []
+            async def receive():
+                nonlocal received
+                if not received:
+                    received = True
+                    return {'type': 'http.request', 'body': b'', 'more_body': False}
+                await asyncio.Event().wait()
+            async def send(message):
+                if message['type'] == 'http.response.start':
+                    status.append(message['status'])
+                if message['type'] == 'http.response.body' and message.get('body'):
+                    chunks.append(message['body'])
+                    if len(chunks) == 1:
+                        self.assertTrue(invalidate())
+            interrupted = False
+            try:
+                await asyncio.wait_for(api.app(scope, receive, send), timeout=10)
+            except MediaStreamInterrupted:
+                interrupted = True
+            return status, chunks, interrupted
+
+        for kind in ('upload', 'preview'):
+            with self.subTest(kind=kind):
+                data = b'v' * 180000
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=self.a)
+                api.app.state.uploads.append(upload, 0, data, owner_id=self.a)
+                api.app.state.uploads.finish(upload, owner_id=self.a)
+                project = api.app.state.revisions.create(
+                    [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '',
+                    upload_id=upload, owner_id=self.a)
+                if kind == 'upload':
+                    url = f'/api/local/uploads/{upload}/media'
+                else:
+                    job = api.app.state.jobs.create('preview', {'projectId': project['id']}, owner_id=self.a)
+                    attempt = api.app.state.jobs.claim(kind='preview')
+                    artifact = f"{job}-{attempt['token']}.mp4"
+                    (api.app.state.artifact_dir / artifact).write_bytes(data)
+                    self.assertTrue(api.app.state.jobs.finish(job, attempt['token'],
+                                    {'projectId': project['id'], 'revision': 1, 'artifact': artifact}))
+                    self.assertTrue(api.app.state.jobs.acknowledge_stopped(job, attempt['token']))
+                    url = f'/api/local/jobs/{job}/media'
+                self.assertEqual(self.client_b.get(url, headers={'Range': 'bytes=0-1'}).status_code, 404)
+                status, chunks, interrupted = asyncio.run(read_during_deletion(
+                    url, lambda: api.app.state.revisions.begin_deletion(project['id'], owner_id=self.a)))
+                self.assertEqual(status, [206])
+                self.assertTrue(interrupted)
+                self.assertGreater(len(chunks), 0)
+                self.assertLess(len(b''.join(chunks)), 150000)
+                self.assertEqual(b''.join(chunks), data[:len(b''.join(chunks))])
+                self.assertEqual(self.client_a.get(url, headers={'Range': 'bytes=0-1'}).status_code, 404)
+                self.assertEqual(self.client_a.get(url).status_code, 404)
+        data = b's' * 180000
+        upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=self.a)
+        api.app.state.uploads.append(upload, 0, data, owner_id=self.a)
+        api.app.state.uploads.finish(upload, owner_id=self.a)
+        url = f'/api/local/uploads/{upload}/media'
+        token = self.client_a.cookies.get('cutflow_session')
+        status, chunks, interrupted = asyncio.run(read_during_deletion(url, lambda: self.auth.revoke_session(token)))
+        self.assertEqual(status, [206])
+        self.assertTrue(interrupted)
+        self.assertLess(len(b''.join(chunks)), 150000)
+        self.assertEqual(self.client_a.get(url).status_code, 401)
+
+    def test_live_http_stream_is_truncated_after_project_deletion(self):
+        data = b'v' * (16 * 1024 * 1024)
+        upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=self.a)
+        for offset in range(0, len(data), 8 * 1024 * 1024):
+            api.app.state.uploads.append(upload, offset, data[offset:offset + 8 * 1024 * 1024], owner_id=self.a)
+        api.app.state.uploads.finish(upload, owner_id=self.a)
+        project = api.app.state.revisions.create(
+            [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '',
+            upload_id=upload, owner_id=self.a)
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(128)
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(api.app, log_level='critical', access_log=False, lifespan='off'))
+        thread = threading.Thread(target=server.run, kwargs={'sockets': [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(server.started)
+            origin = f'http://127.0.0.1:{port}'
+            token = self.client_a.cookies.get('cutflow_session')
+            csrf = self.client_a.headers['X-Cutflow-CSRF']
+            with httpx.Client(base_url=origin, cookies={'cutflow_session': token}, timeout=10) as client:
+                with client.stream('GET', f'/api/local/uploads/{upload}/media',
+                                   headers={'Range': f'bytes=0-{len(data)-1}'}) as response:
+                    self.assertEqual(response.status_code, 206)
+                    blocks = response.iter_bytes(chunk_size=65536)
+                    received = len(next(blocks))
+                    deleted = client.delete(f"/api/local/projects/{project['id']}", headers={
+                        'Origin': origin, 'X-Cutflow-CSRF': csrf, 'X-Cutflow-Confirm': 'delete'})
+                    self.assertEqual(deleted.status_code, 202)
+                    interrupted = False
+                    try:
+                        for block in blocks:
+                            received += len(block)
+                    except httpx.RemoteProtocolError:
+                        interrupted = True
+                    self.assertTrue(interrupted)
+                    self.assertLess(received, len(data))
+                self.assertEqual(client.get(f'/api/local/uploads/{upload}/media',
+                                            headers={'Range': 'bytes=0-1'}).status_code, 404)
+        finally:
+            server.should_exit = True
+            thread.join(10)
+            listener.close()
+        self.assertFalse(thread.is_alive())
 
     def test_revoked_session_and_deactivated_account_lose_access(self):
         invite = self.auth.issue_invitation(self.b)

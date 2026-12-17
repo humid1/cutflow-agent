@@ -5,8 +5,10 @@ import argparse
 import logging
 import subprocess
 import signal
+import sqlite3
 import sys
 import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
@@ -27,6 +29,18 @@ else:
     from cancellable_process import ChildStillRunning
 
 from local_reranker import configured as configured_reranker
+
+
+def acknowledge_with_retry(jobs: LocalJobs, job_id: str, token: str) -> bool:
+    """Retry transient SQLite failures without claiming that an unknown child stopped."""
+    for attempt in range(3):
+        try:
+            return jobs.acknowledge_stopped(job_id, token)
+        except sqlite3.OperationalError:
+            if attempt == 2:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+    raise AssertionError('unreachable')
 
 
 def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 2,
@@ -106,7 +120,7 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
         thread.join()
         if can_acknowledge:
             try:
-                jobs.acknowledge_stopped(job['id'], job['token'])
+                acknowledge_with_retry(jobs, job['id'], job['token'])
             except Exception:
                 logging.exception('Could not record task shutdown; cleanup will wait')
     return True
@@ -139,9 +153,9 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
             logging.exception('Media artifact cleanup failed; will retry')
     if revisions is not None and jobs is not None and artifact_dir is not None:
         try:
-            offset = 0
+            after_id = ''
             while True:
-                batch = revisions.pending_deletions(limit=100, offset=offset)
+                batch = revisions.pending_deletions_batch(limit=100, after_id=after_id)
                 for project in batch:
                     try:
                         if uploads is not None:
@@ -152,7 +166,7 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
                         logging.exception('Project job cleanup failed; will retry')
                 if len(batch) < 100:
                     break
-                offset += sum(1 for project in batch if revisions.project_needs_scrub(project['id']))
+                after_id = batch[-1]['id']
         except Exception:
             logging.exception('Could not list pending deletions; will retry')
 

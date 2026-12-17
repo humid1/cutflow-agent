@@ -187,6 +187,16 @@ class LocalJobs:
                           "(json_valid(result) AND json_extract(result, '$.projectId')=?) ORDER BY id",
                           (project_id, project_id)).fetchall()
 
+    def has_unconfirmed_cleanup_execution(self, project_id: str, retired_upload_id: str | None = None) -> bool:
+        """Report an observed blocker without exposing execution IDs or private job data."""
+        with self.connect() as db:
+            db.execute('BEGIN')
+            rows = self._project_jobs(db, project_id)
+            if retired_upload_id is not None:
+                rows += self._upload_jobs(db, retired_upload_id)
+            return any(db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
+                                  (row['id'],)).fetchone() is not None for row in rows)
+
     def prepare_project_cleanup(self, project_id: str) -> tuple[list[dict], bool]:
         """Fence pending work and report whether every execution has stopped."""
         with self.connect() as db:

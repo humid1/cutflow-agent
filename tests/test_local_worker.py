@@ -2,6 +2,7 @@ import importlib.util
 import hashlib
 import tempfile
 import subprocess
+import sqlite3
 import threading
 import sys
 import unittest
@@ -30,6 +31,36 @@ class LocalWorkerTest(unittest.TestCase):
         self.assertEqual(self.jobs.get(job)['result'], {'candidates': []})
         self.assertEqual(self.jobs.get(other)['state'], 'QUEUED')
         self.assertFalse(worker.run_one(self.jobs))
+
+    def test_stopped_acknowledgement_retries_transient_database_error(self):
+        job = self.jobs.create('analyze', self.payload)
+        original = self.jobs.acknowledge_stopped
+        calls = []
+        def acknowledge(job_id, token):
+            calls.append((job_id, token))
+            if len(calls) < 3:
+                raise sqlite3.OperationalError('database is locked')
+            return original(job_id, token)
+        with patch.object(worker, 'analyze', return_value={'candidates': []}), \
+             patch.object(self.jobs, 'acknowledge_stopped', side_effect=acknowledge), \
+             patch.object(worker.time, 'sleep') as sleep:
+            self.assertTrue(worker.run_one(self.jobs))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+        with self.jobs.connect() as db:
+            execution = db.execute('SELECT stopped_at FROM job_executions WHERE job_id=?', (job,)).fetchone()
+        self.assertIsNotNone(execution['stopped_at'])
+
+    def test_persistent_acknowledgement_failure_leaves_cleanup_fenced(self):
+        job = self.jobs.create('analyze', self.payload)
+        with patch.object(worker, 'analyze', return_value={'candidates': []}), \
+             patch.object(self.jobs, 'acknowledge_stopped', side_effect=sqlite3.OperationalError('database is locked')) as ack, \
+             patch.object(worker.time, 'sleep'), self.assertLogs(level='ERROR'):
+            self.assertTrue(worker.run_one(self.jobs))
+        self.assertEqual(ack.call_count, 3)
+        with self.jobs.connect() as db:
+            execution = db.execute('SELECT stopped_at FROM job_executions WHERE job_id=?', (job,)).fetchone()
+        self.assertIsNone(execution['stopped_at'])
 
     def test_analysis_reordering_is_enabled_only_for_opted_in_job(self):
         class Ranker:

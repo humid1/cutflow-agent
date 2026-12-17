@@ -45,9 +45,9 @@ def run_cancellable(args, *, check_cancel, timeout=None, capture_output=False, t
                     process.kill()
                 except ProcessLookupError:
                     pass
-                process.communicate()
+                process.communicate(timeout=2)
         except (OSError, subprocess.SubprocessError) as exc:
-            if process.poll() is None:
-                raise ChildStillRunning('Could not stop child process') from exc
-            raise
+            # A reaped parent can still have descendants holding inherited pipes.
+            # If shutdown cannot be confirmed, never attest that the attempt stopped.
+            raise ChildStillRunning('Could not confirm child process shutdown') from exc
         raise

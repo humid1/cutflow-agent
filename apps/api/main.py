@@ -3,11 +3,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 import os
 import re
+import sqlite3
 import sys
 
 from fastapi import FastAPI, HTTPException, Header, Request, Query, Response
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
@@ -15,6 +16,7 @@ from planner import Sentence, select, validate_sentences, diagnose_empty
 from local_reranker import configured as configured_reranker
 from edit import EditError, build_edit
 from apps.api.auth_store import AuthStore, LoginRateLimited
+from apps.api.guarded_media import GuardedMediaResponse
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 from apps.api.local_jobs import LocalJobs
@@ -76,7 +78,10 @@ async def authenticate_local_requests(request: Request, call_next):
         if verified is None:
             return JSONResponse(status_code=403, content={'detail': {'code': 'CSRF_FAILED'}})
     request.state.account_id = account
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers['X-Cutflow-Account'] = account
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 class TranscriptSentence(BaseModel):
@@ -219,12 +224,16 @@ class LocalSessionRequest(BaseModel):
 
 
 @app.get('/api/local/session')
-def get_local_session(request: Request):
+def get_local_session(request: Request, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
     if app.state.auth is None:
         return {'authRequired': False, 'authenticated': False}
     token = request.cookies.get(SESSION_COOKIE)
     account = app.state.auth.authenticate(token) if token else None
-    return {'authRequired': True, 'authenticated': account is not None}
+    result = {'authRequired': True, 'authenticated': account is not None}
+    if account is not None:
+        result['accountId'] = account
+    return result
 
 
 @app.post('/api/local/session')
@@ -239,6 +248,7 @@ def create_local_session(body: LocalSessionRequest, request: Request, response: 
     if session is None:
         raise HTTPException(status_code=401, detail={'code': 'INVALID_INVITATION'})
     max_age = 7 * 24 * 60 * 60
+    response.headers['Cache-Control'] = 'no-store'
     response.set_cookie(SESSION_COOKIE, session['sessionToken'], max_age=max_age,
                         httponly=True, samesite='strict', secure=COOKIE_SECURE, path='/')
     # Readable by same-origin scripts only; verified against the session's stored hash.
@@ -261,6 +271,14 @@ def delete_local_session(request: Request):
 def require_available_upload(upload_id: str) -> None:
     if app.state.revisions is not None and app.state.revisions.upload_retiring(upload_id):
         raise HTTPException(status_code=404, detail='Upload not found')
+
+
+def media_session_active(request: Request, owner_id: str | None) -> bool:
+    store = app.state.auth
+    if store is None:
+        return owner_id is None
+    token = request.cookies.get(SESSION_COOKIE)
+    return owner_id is not None and token is not None and store.authenticate(token) == owner_id
 
 
 def accessible_job(job_id: str, owner_id: str | None = None) -> dict:
@@ -361,7 +379,28 @@ def list_local_projects(http_request: Request, limit: int = Query(default=20, ge
 
 @app.get('/api/local/deletions')
 def list_local_deletions(http_request: Request, limit: int = Query(default=20, ge=1, le=100)):
-    return revision_store().deletion_receipts(limit, owner_of(http_request))
+    revisions = revision_store()
+    owner = owner_of(http_request)
+    receipts = revisions.deletion_receipts(limit, owner)
+    for receipt in receipts['deletions']:
+        if receipt['state'] != 'CLEANING':
+            continue
+        if app.state.jobs is None:
+            receipt['blocker'] = 'DIAGNOSTICS_UNAVAILABLE'
+            continue
+        try:
+            upload_id = revisions.pending_deletion_upload(receipt['id'], owner)
+            status = revisions.retired_upload_status(upload_id) if upload_id else None
+            if status == 'CONFLICT':
+                receipt['blocker'] = 'CONSISTENCY_REVIEW'
+                continue
+            retired_upload = upload_id if status == 'PENDING' else None
+            if app.state.jobs.has_unconfirmed_cleanup_execution(receipt['id'], retired_upload):
+                receipt['blocker'] = 'UNCONFIRMED_EXECUTION'
+        except sqlite3.Error:
+            # Diagnostic queries are advisory: retain the owner-filtered receipt on failure.
+            receipt['blocker'] = 'DIAGNOSTICS_UNAVAILABLE'
+    return receipts
 
 
 @app.delete('/api/local/projects/{project_id}', status_code=202)
@@ -483,7 +522,14 @@ def get_local_upload_media(upload_id: str, http_request: Request):
         path = upload_store().completed_path(upload_id, owner_of(http_request))
     except UploadError as exc:
         raise HTTPException(status_code=404, detail='Media not found') from exc
-    return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+    owner = owner_of(http_request)
+    def allowed():
+        if not media_session_active(http_request, owner):
+            return False
+        require_available_upload(upload_id)
+        return upload_store().completed_path(upload_id, owner) == path
+    return GuardedMediaResponse(path, allowed=allowed, media_type='video/mp4',
+                                headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
 
 @app.patch('/api/local/uploads/{upload_id}')
@@ -580,7 +626,11 @@ def get_local_job_media(job_id: str, http_request: Request):
     path = local_media_path(accessible_job(job_id, owner_of(http_request)))
     if path is None:
         raise HTTPException(status_code=404, detail='Media not found')
-    return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+    owner = owner_of(http_request)
+    def allowed():
+        return media_session_active(http_request, owner) and local_media_path(accessible_job(job_id, owner)) == path
+    return GuardedMediaResponse(path, allowed=allowed, media_type='video/mp4',
+                                headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
 
 @app.post('/api/local/jobs/{job_id}/cancel')

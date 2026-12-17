@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('local_uploads', Path(__file__).resolve().parents[1] / 'apps/api/local_uploads.py')
 module = importlib.util.module_from_spec(spec)
@@ -66,6 +67,52 @@ class LocalUploadsTest(unittest.TestCase):
         self.assertEqual(self.store.cleanup_expired(), 0)
         self.assertEqual(completed_path.read_bytes(), self.data)
         self.assertEqual(self.store.status(complete)['state'], 'COMPLETE')
+
+    def test_locked_expired_upload_does_not_block_others_and_retries(self):
+        self.store.append(self.upload, 0, self.data[:5])
+        second = self.store.create(len(self.data), hashlib.sha256(self.data).hexdigest(), 'other')
+        self.store.append(second, 0, self.data[:5])
+        first_path, second_path = self.store._path(self.upload), self.store._path(second)
+        with self.store.connect() as db:
+            db.execute('UPDATE uploads SET expires_at=unixepoch()-1')
+        path_type = type(first_path)
+        original = path_type.unlink
+        def unlink(path, *args, **kwargs):
+            if path == first_path:
+                raise PermissionError('file locked')
+            return original(path, *args, **kwargs)
+        with patch.object(path_type, 'unlink', unlink), self.assertLogs(level='WARNING') as logs:
+            self.assertEqual(self.store.cleanup_expired(), 1)
+        self.assertNotIn(str(first_path), str(logs.output))
+        self.assertTrue(first_path.exists())
+        self.assertFalse(second_path.exists())
+        with self.store.connect() as db:
+            self.assertIsNotNone(db.execute('SELECT 1 FROM uploads WHERE id=?', (self.upload,)).fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM uploads WHERE id=?', (second,)).fetchone())
+        self.assertEqual(self.store.cleanup_expired(), 1)
+        self.assertFalse(first_path.exists())
+
+    def test_invalid_expired_identifier_does_not_block_valid_sessions(self):
+        self.store.append(self.upload, 0, self.data[:5])
+        with self.store.connect() as db:
+            db.execute('UPDATE uploads SET expires_at=unixepoch()-1')
+            db.execute("INSERT INTO uploads (id, size, digest, expires_at) VALUES ('bad-id', 1, ?, unixepoch()-1)",
+                       (hashlib.sha256(b'x').hexdigest(),))
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(self.store.cleanup_expired(), 1)
+        with self.store.connect() as db:
+            self.assertIsNotNone(db.execute("SELECT 1 FROM uploads WHERE id='bad-id'").fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM uploads WHERE id=?', (self.upload,)).fetchone())
+
+    def test_concurrent_cleanup_counts_each_expired_session_once(self):
+        self.store.append(self.upload, 0, self.data[:5])
+        with self.store.connect() as db:
+            db.execute('UPDATE uploads SET expires_at=unixepoch()-1')
+        other = module.LocalUploads(Path(self.tmp.name))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            counts = list(pool.map(lambda store: store.cleanup_expired(), (self.store, other)))
+        self.assertEqual(sum(counts), 1)
+        self.assertFalse(self.store._path(self.upload).exists())
 
     def test_discard_failed_upload_then_start_again(self):
         self.store.append(self.upload, 0, b'x' * len(self.data))

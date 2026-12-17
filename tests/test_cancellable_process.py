@@ -5,10 +5,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'workers/media'))
-from cancellable_process import run_cancellable
+from cancellable_process import ChildStillRunning, run_cancellable
 
 
 class CancellableProcessTest(unittest.TestCase):
@@ -48,6 +48,28 @@ class CancellableProcessTest(unittest.TestCase):
             self.assertEqual(len(failures), 1)
             self.assertIsInstance(failures[0], RuntimeError)
             self.assertIsNotNone(children[0].poll())
+
+    def test_unreaped_child_or_inherited_pipes_never_acknowledge_stopped(self):
+        child = Mock()
+        child.poll.return_value = None
+        child.communicate.side_effect = [subprocess.TimeoutExpired('child', 2),
+                                         subprocess.TimeoutExpired('child', 2)]
+        checks = Mock(side_effect=[None, RuntimeError('cancelled')])
+        with patch('cancellable_process.subprocess.Popen', return_value=child):
+            with self.assertRaises(ChildStillRunning):
+                run_cancellable(['child'], check_cancel=checks, capture_output=True)
+        child.terminate.assert_called_once()
+        child.kill.assert_called_once()
+        self.assertEqual([call.kwargs['timeout'] for call in child.communicate.call_args_list], [2, 2])
+
+    def test_shutdown_error_is_unconfirmed_even_if_parent_has_exited(self):
+        child = Mock()
+        child.poll.return_value = 0
+        child.communicate.side_effect = OSError('pipe unavailable')
+        checks = Mock(side_effect=[None, RuntimeError('cancelled')])
+        with patch('cancellable_process.subprocess.Popen', return_value=child):
+            with self.assertRaises(ChildStillRunning):
+                run_cancellable(['child'], check_cancel=checks, capture_output=True)
 
     def test_timeout_and_output(self):
         result = run_cancellable([sys.executable, '-c', 'print("ok")'], check_cancel=lambda: None,
