@@ -90,7 +90,8 @@ class AuthStore:
                        (_token_digest(token), account_id, ttl))
         return token
 
-    def redeem_invitation(self, token: str, session_ttl: int = SESSION_TTL) -> dict | None:
+    def redeem_invitation(self, token: str, session_ttl: int = SESSION_TTL,
+                          previous_session: str | None = None) -> dict | None:
         _ttl(session_ttl, MAX_SESSION_TTL)
         digest = _token_digest(token)
         if digest is None:
@@ -103,6 +104,10 @@ class AuthStore:
                                 (digest,)).fetchone()
             if invite is None:
                 return None
+            previous_digest = _token_digest(previous_session)
+            if previous_digest is not None:
+                db.execute('UPDATE sessions SET revoked_at=unixepoch() WHERE token_hash=? AND revoked_at IS NULL',
+                           (previous_digest,))
             db.execute('UPDATE invitations SET used_at=unixepoch() WHERE token_hash=?', (digest,))
             db.execute('INSERT INTO sessions (token_hash, account_id, csrf_hash, expires_at) VALUES (?, ?, ?, unixepoch()+?)',
                        (_token_digest(session), invite['account_id'], _token_digest(csrf), session_ttl))

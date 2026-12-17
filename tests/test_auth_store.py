@@ -61,6 +61,17 @@ class AuthStoreTest(unittest.TestCase):
                 self.store.redeem_invitation(invite)
         self.assertEqual(self.store.redeem_invitation(invite)['accountId'], self.first)
 
+    def test_rotation_rolls_back_if_session_creation_fails(self):
+        old = self.store.redeem_invitation(self.store.issue_invitation(self.first))
+        invite = self.store.issue_invitation(self.second)
+        with patch('auth_store.secrets.token_urlsafe', side_effect=[old['sessionToken'], secrets.token_urlsafe(32)]):
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.store.redeem_invitation(invite, previous_session=old['sessionToken'])
+        self.assertEqual(self.store.authenticate(old['sessionToken']), self.first)
+        new = self.store.redeem_invitation(invite, previous_session=old['sessionToken'])
+        self.assertIsNone(self.store.authenticate(old['sessionToken']))
+        self.assertEqual(self.store.authenticate(new['sessionToken']), self.second)
+
     def test_revocation_and_deactivation_disable_access(self):
         session = self.store.redeem_invitation(self.store.issue_invitation(self.first))
         other = self.store.redeem_invitation(self.store.issue_invitation(self.first))

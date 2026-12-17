@@ -63,6 +63,8 @@ async def authenticate_local_requests(request: Request, call_next):
             if not same_origin:
                 return JSONResponse(status_code=403, content={'detail': {'code': 'ORIGIN_MISMATCH'}})
     if path == '/api/local/session' and request.method in ('GET', 'POST'):
+        if request.method == 'POST' and request.headers.get('x-cutflow-login') != '1':
+            return JSONResponse(status_code=403, content={'detail': {'code': 'LOGIN_HEADER_REQUIRED'}})
         return await call_next(request)
     token = request.cookies.get(SESSION_COOKIE)
     account = await run_in_threadpool(app.state.auth.authenticate, token) if token else None
@@ -226,9 +228,9 @@ def get_local_session(request: Request):
 
 
 @app.post('/api/local/session')
-def create_local_session(request: LocalSessionRequest, response: Response):
+def create_local_session(body: LocalSessionRequest, request: Request, response: Response):
     store = auth_store()
-    session = store.redeem_invitation(request.invitation)
+    session = store.redeem_invitation(body.invitation, previous_session=request.cookies.get(SESSION_COOKIE))
     if session is None:
         raise HTTPException(status_code=401, detail={'code': 'INVALID_INVITATION'})
     max_age = 7 * 24 * 60 * 60

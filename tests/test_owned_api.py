@@ -38,7 +38,7 @@ class OwnedApiTest(unittest.TestCase):
 
     def login(self, account):
         invite = self.auth.issue_invitation(account)
-        client = TestClient(api.app)
+        client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         response = client.post('/api/local/session', json={'invitation': invite})
         self.assertEqual(response.status_code, 200)
         self.csrf = response.json()['csrfToken']
@@ -54,7 +54,7 @@ class OwnedApiTest(unittest.TestCase):
         return response.json()
 
     def test_session_status_and_csrf_cookie(self):
-        client = TestClient(api.app)
+        client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         self.assertEqual(client.get('/api/local/session').json(), {'authRequired': True, 'authenticated': False})
         invite = self.auth.issue_invitation(self.a)
         response = client.post('/api/local/session', json={'invitation': invite})
@@ -70,7 +70,7 @@ class OwnedApiTest(unittest.TestCase):
         self.assertIn('csrfToken', response.json())
 
     def test_unauthenticated_and_invalid_invitation_are_rejected(self):
-        anonymous = TestClient(api.app)
+        anonymous = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         self.assertEqual(anonymous.get('/api/local/projects').status_code, 401)
         self.assertEqual(anonymous.get('/api/local/projects').json()['detail']['code'], 'UNAUTHENTICATED')
         self.assertEqual(anonymous.post('/api/local/session', json={'invitation': 'bad'}).status_code, 401)
@@ -78,7 +78,7 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(TestClient(api.app).get('/health').status_code, 200)
 
     def test_login_rejects_cross_origin_without_consuming_invitation(self):
-        client = TestClient(api.app)
+        client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         invite = self.auth.issue_invitation(self.a)
         for origin in ('http://evil.example', 'https://testserver', 'null', 'http://testserver/path', 'http://[bad'):
             response = client.post('/api/local/session', headers={'Origin': origin}, json={'invitation': invite})
@@ -86,8 +86,24 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(client.post('/api/local/session', headers={'Origin': 'http://testserver'},
                                      json={'invitation': invite}).status_code, 200)
 
-    def test_mutations_require_csrf_and_same_origin(self):
+    def test_login_header_and_session_rotation(self):
         client = TestClient(api.app)
+        invite = self.auth.issue_invitation(self.a)
+        self.assertEqual(client.post('/api/local/session', json={'invitation': invite}).status_code, 403)
+        self.assertEqual(client.post('/api/local/session', headers={'X-Cutflow-Login': '1'},
+                                     json={'invitation': invite}).status_code, 200)
+        old_token = client.cookies.get('cutflow_session')
+        self.assertEqual(client.post('/api/local/session', headers={'X-Cutflow-Login': '1'},
+                                     json={'invitation': 'bad'}).status_code, 401)
+        self.assertEqual(self.auth.authenticate(old_token), self.a)
+        second_invite = self.auth.issue_invitation(self.b)
+        self.assertEqual(client.post('/api/local/session', headers={'X-Cutflow-Login': '1'},
+                                     json={'invitation': second_invite}).status_code, 200)
+        self.assertIsNone(self.auth.authenticate(old_token))
+        self.assertEqual(self.auth.authenticate(client.cookies.get('cutflow_session')), self.b)
+
+    def test_mutations_require_csrf_and_same_origin(self):
+        client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         invite = self.auth.issue_invitation(self.a)
         session = client.post('/api/local/session', json={'invitation': invite}).json()
         body = {'durationMs': 45000, 'topic': '窗边布光', 'requiredKeyword': '阴天',
@@ -183,7 +199,7 @@ class OwnedApiTest(unittest.TestCase):
 
     def test_revoked_session_and_deactivated_account_lose_access(self):
         invite = self.auth.issue_invitation(self.b)
-        client = TestClient(api.app)
+        client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         session = client.post('/api/local/session', json={'invitation': invite}).json()
         client.headers.update({'X-Cutflow-CSRF': session['csrfToken'], 'Origin': 'http://testserver'})
         self.assertEqual(client.get('/api/local/projects').status_code, 200)
