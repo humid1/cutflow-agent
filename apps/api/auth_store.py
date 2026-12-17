@@ -90,6 +90,17 @@ class AuthStore:
                        (_token_digest(token), account_id, ttl))
         return token
 
+    def revoke_invitations(self, account_id: str) -> int:
+        """Invalidate every outstanding invitation for an account in one transaction."""
+        if not _id_valid(account_id):
+            raise ValueError('Invalid account')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM accounts WHERE id=?', (account_id,)).fetchone() is None:
+                raise ValueError('Account unavailable')
+            return db.execute('DELETE FROM invitations WHERE account_id=? AND used_at IS NULL',
+                              (account_id,)).rowcount
+
     def redeem_invitation(self, token: str, session_ttl: int = SESSION_TTL,
                           previous_session: str | None = None) -> dict | None:
         _ttl(session_ttl, MAX_SESSION_TTL)

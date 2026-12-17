@@ -29,6 +29,32 @@ class AuthStoreTest(unittest.TestCase):
         self.assertEqual(sessions[0]['accountId'], self.first)
         self.assertIsNone(self.store.redeem_invitation(invite))
 
+    def test_revocation_of_pending_invites_does_not_revoke_sessions(self):
+        session = self.store.redeem_invitation(self.store.issue_invitation(self.first))
+        first = self.store.issue_invitation(self.first)
+        second = self.store.issue_invitation(self.first)
+        other = self.store.issue_invitation(self.second)
+        self.assertEqual(self.store.revoke_invitations(self.first), 2)
+        self.assertEqual(self.store.revoke_invitations(self.first), 0)
+        self.assertIsNone(self.store.redeem_invitation(first))
+        self.assertIsNone(self.store.redeem_invitation(second))
+        self.assertEqual(self.store.authenticate(session['sessionToken']), self.first)
+        self.assertEqual(self.store.redeem_invitation(other)['accountId'], self.second)
+        self.assertEqual(self.store.redeem_invitation(self.store.issue_invitation(self.first))['accountId'], self.first)
+        with self.assertRaises(ValueError):
+            self.store.revoke_invitations('f' * 32)
+
+    def test_revoke_racing_redemption_is_serialized(self):
+        invite = self.store.issue_invitation(self.first)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            redeem = pool.submit(self.store.redeem_invitation, invite)
+            revoke = pool.submit(self.store.revoke_invitations, self.first)
+            session, count = redeem.result(), revoke.result()
+        self.assertIn((session is not None, count), ((True, 0), (False, 1)))
+        self.assertIsNone(self.store.redeem_invitation(invite))
+        if session is not None:
+            self.assertEqual(self.store.authenticate(session['sessionToken']), self.first)
+
     def test_expiry_and_csrf_are_enforced(self):
         invite = self.store.issue_invitation(self.first)
         session = self.store.redeem_invitation(invite)

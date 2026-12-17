@@ -60,6 +60,22 @@ With the same `--projects`, `--uploads` and `--artifacts` locations as the API, 
 
 The seven-day period for new projects starts at creation. New requests are denied after expiry, and the worker advances cleanup at startup and on its periodic scan. No files are processed while the worker is stopped, and responses that have already started are not interrupted. Projects created before this upgrade are not automatically expired; the project list shows this and they can be submitted for cleanup manually.
 
+### Optional: local account management
+
+With authentication enabled, use the same database path as the API from the repository root. Only `init` creates or initializes a database; other commands require an existing file.
+
+```powershell
+$authDb = Join-Path $env:LOCALAPPDATA 'CutFlowDev/auth.sqlite'
+.venv/Scripts/python -m apps.api.auth_admin --db $authDb init
+.venv/Scripts/python -m apps.api.auth_admin --db $authDb create-account
+# Replace <account-id> with the identifier printed above
+.venv/Scripts/python -m apps.api.auth_admin --db $authDb issue-invitation '<account-id>'
+.venv/Scripts/python -m apps.api.auth_admin --db $authDb revoke-invitations '<account-id>'
+.venv/Scripts/python -m apps.api.auth_admin --db $authDb deactivate-account '<account-id>'
+```
+
+The issue command prints the invitation once to standard output. It expires after 24 hours by default; `--ttl` accepts 1 second to 7 days. Deliver it through a trusted channel and keep it out of logs, URLs and shared terminals. Issue a new invitation for the same account to sign in again. Revocation invalidates all unused invitations for that account without ending existing sessions; deactivation invalidates its sessions and prevents new invitations. The tool is for trusted local use and does not yet provide audit logging or self-service recovery.
+
 ### Optional: candidate reranking
 
 Run an Ollama-compatible service with an installed model. Set the following in **both** the API and worker terminals before starting them:
@@ -99,7 +115,7 @@ It uploads, analyzes, selects, previews and exports using temporary storage, whi
 
 ## Current limitations
 
-Without `CUTFLOW_AUTH_DB` the API has no sign-in, account isolation or access control. Setting it enables invitation sessions, CSRF and same-origin checks, and per-account resource filtering, but invitations can only be created through internal storage primitives: there is no issuance/revocation endpoint, rate limiting, audit log, HTTPS deployment configuration or cross-database atomic transaction yet. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication; analysis, rendering and verification subprocesses stop after the worker observes cancellation or a lost lease. Analysis jobs without `--artifacts` and older versions can leave system temporary files after forced termination; automatic cleanup only runs while the worker is running. Candidate selection uses literal transcript rules rather than semantic understanding. Similarity clues cover normalized alphanumeric phrases of 2–24 characters and scan at most 50,000 characters; they may be irrelevant or incomplete. Long captions need manual review. Internal subtitle timing uses 10 ms precision; captions shorter than 10 ms after clipping are rejected.
+Without `CUTFLOW_AUTH_DB` the API has no sign-in, account isolation or access control. Setting it enables invitation sessions, CSRF and same-origin checks, and per-account resource filtering, invitations can be issued and revoked through local operator commands, but there is no self-service recovery, rate limiting, audit log, HTTPS deployment configuration or cross-database atomic transaction yet. Bind it to localhost and use trusted test data only; do not expose it to the internet. Transcripts and media are stored locally in plaintext, without complete expiry and project-deletion support. Uploads use an internal resumable protocol, not tus, and tasks use single-host SQLite rather than a production queue. Cancellation prevents stale result publication; analysis, rendering and verification subprocesses stop after the worker observes cancellation or a lost lease. Analysis jobs without `--artifacts` and older versions can leave system temporary files after forced termination; automatic cleanup only runs while the worker is running. Candidate selection uses literal transcript rules rather than semantic understanding. Similarity clues cover normalized alphanumeric phrases of 2–24 characters and scan at most 50,000 characters; they may be irrelevant or incomplete. Long captions need manual review. Internal subtitle timing uses 10 ms precision; captions shorter than 10 ms after clipping are rejected.
 
 | Path | Purpose |
 | --- | --- |
