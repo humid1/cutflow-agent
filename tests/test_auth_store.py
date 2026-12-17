@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'apps/api'))
-from auth_store import AuthStore
+from auth_store import AuthStore, LoginRateLimited, LOGIN_FAILURE_LIMIT
 
 
 class AuthStoreTest(unittest.TestCase):
@@ -54,6 +54,35 @@ class AuthStoreTest(unittest.TestCase):
         self.assertIsNone(self.store.redeem_invitation(invite))
         if session is not None:
             self.assertEqual(self.store.authenticate(session['sessionToken']), self.first)
+
+    def test_login_failure_limit_is_shared_atomic_and_expires(self):
+        invite = self.store.issue_invitation(self.first)
+        other_store = AuthStore(self.store.database)
+        def attempt(i):
+            try:
+                (self.store if i % 2 else other_store).redeem_invitation('invalid', enforce_rate_limit=True)
+                return 'invalid'
+            except LoginRateLimited:
+                return 'limited'
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results = list(pool.map(attempt, range(LOGIN_FAILURE_LIMIT + 5)))
+        self.assertEqual(results.count('invalid'), LOGIN_FAILURE_LIMIT)
+        self.assertEqual(results.count('limited'), 5)
+        with self.assertRaises(LoginRateLimited) as limited:
+            other_store.redeem_invitation(invite, enforce_rate_limit=True)
+        self.assertGreater(limited.exception.retry_after, 0)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT failures FROM login_failure_window').fetchone()[0], LOGIN_FAILURE_LIMIT)
+            db.execute('UPDATE login_failure_window SET started_at=unixepoch()-300')
+        self.assertEqual(other_store.redeem_invitation(invite, enforce_rate_limit=True)['accountId'], self.first)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT failures FROM login_failure_window').fetchone()[0], 0)
+
+    def test_successful_login_does_not_reset_failures(self):
+        self.assertIsNone(self.store.redeem_invitation('invalid', enforce_rate_limit=True))
+        self.store.redeem_invitation(self.store.issue_invitation(self.first), enforce_rate_limit=True)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT failures FROM login_failure_window').fetchone()[0], 1)
 
     def test_expiry_and_csrf_are_enforced(self):
         invite = self.store.issue_invitation(self.first)

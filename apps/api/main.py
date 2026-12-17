@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'plann
 from planner import Sentence, select, validate_sentences, diagnose_empty
 from local_reranker import configured as configured_reranker
 from edit import EditError, build_edit
-from apps.api.auth_store import AuthStore
+from apps.api.auth_store import AuthStore, LoginRateLimited
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 from apps.api.local_jobs import LocalJobs
@@ -230,7 +230,12 @@ def get_local_session(request: Request):
 @app.post('/api/local/session')
 def create_local_session(body: LocalSessionRequest, request: Request, response: Response):
     store = auth_store()
-    session = store.redeem_invitation(body.invitation, previous_session=request.cookies.get(SESSION_COOKIE))
+    try:
+        session = store.redeem_invitation(body.invitation, previous_session=request.cookies.get(SESSION_COOKIE),
+                                          enforce_rate_limit=True)
+    except LoginRateLimited as exc:
+        raise HTTPException(status_code=429, detail={'code': 'LOGIN_RATE_LIMITED'},
+                            headers={'Retry-After': str(exc.retry_after)}) from exc
     if session is None:
         raise HTTPException(status_code=401, detail={'code': 'INVALID_INVITATION'})
     max_age = 7 * 24 * 60 * 60

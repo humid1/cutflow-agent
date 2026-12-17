@@ -14,6 +14,14 @@ SESSION_TTL = 7 * 24 * 60 * 60
 MAX_INVITATION_TTL = 7 * 24 * 60 * 60
 MAX_SESSION_TTL = 30 * 24 * 60 * 60
 RESOURCE_KINDS = frozenset({'project', 'upload', 'job'})
+LOGIN_FAILURE_LIMIT = 10
+LOGIN_FAILURE_WINDOW = 300
+
+
+class LoginRateLimited(Exception):
+    def __init__(self, retry_after: int):
+        self.retry_after = retry_after
+        super().__init__('Login temporarily rate limited')
 
 
 def _token_digest(token: object) -> str | None:
@@ -50,6 +58,9 @@ class AuthStore:
                     token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, csrf_hash TEXT NOT NULL,
                     expires_at INTEGER NOT NULL, revoked_at INTEGER,
                     FOREIGN KEY (account_id) REFERENCES accounts(id)
+                );
+                CREATE TABLE IF NOT EXISTS login_failure_window (
+                    id INTEGER PRIMARY KEY CHECK (id=1), started_at INTEGER NOT NULL, failures INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS resource_owners (
                     kind TEXT NOT NULL, resource_id TEXT NOT NULL, account_id TEXT NOT NULL,
@@ -102,18 +113,29 @@ class AuthStore:
                               (account_id,)).rowcount
 
     def redeem_invitation(self, token: str, session_ttl: int = SESSION_TTL,
-                          previous_session: str | None = None) -> dict | None:
+                          previous_session: str | None = None, enforce_rate_limit: bool = False) -> dict | None:
         _ttl(session_ttl, MAX_SESSION_TTL)
         digest = _token_digest(token)
-        if digest is None:
+        if digest is None and not enforce_rate_limit:
             return None
         session, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if enforce_rate_limit:
+                now = db.execute('SELECT unixepoch()').fetchone()[0]
+                window = db.execute('SELECT started_at, failures FROM login_failure_window WHERE id=1').fetchone()
+                if window is not None and now < window['started_at'] + LOGIN_FAILURE_WINDOW:
+                    if window['failures'] >= LOGIN_FAILURE_LIMIT:
+                        raise LoginRateLimited(max(1, window['started_at'] + LOGIN_FAILURE_WINDOW - now))
+                else:
+                    db.execute('INSERT INTO login_failure_window (id, started_at, failures) VALUES (1, ?, 0) '
+                               'ON CONFLICT(id) DO UPDATE SET started_at=excluded.started_at, failures=0', (now,))
             invite = db.execute('SELECT i.account_id FROM invitations i JOIN accounts a ON a.id=i.account_id '
                                 'WHERE i.token_hash=? AND i.used_at IS NULL AND i.expires_at>unixepoch() AND a.active=1',
                                 (digest,)).fetchone()
             if invite is None:
+                if enforce_rate_limit:
+                    db.execute('UPDATE login_failure_window SET failures=failures+1 WHERE id=1')
                 return None
             previous_digest = _token_digest(previous_session)
             if previous_digest is not None:

@@ -102,6 +102,20 @@ class OwnedApiTest(unittest.TestCase):
         self.assertIsNone(self.auth.authenticate(old_token))
         self.assertEqual(self.auth.authenticate(client.cookies.get('cutflow_session')), self.b)
 
+    def test_login_rate_limit_returns_retry_after_without_consuming_invitation(self):
+        client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
+        invite = self.auth.issue_invitation(self.a)
+        for _ in range(10):
+            self.assertEqual(client.post('/api/local/session', json={'invitation': 'bad'}).status_code, 401)
+        blocked = client.post('/api/local/session', json={'invitation': invite})
+        self.assertEqual(blocked.status_code, 429)
+        self.assertEqual(blocked.json()['detail']['code'], 'LOGIN_RATE_LIMITED')
+        self.assertGreater(int(blocked.headers['Retry-After']), 0)
+        self.assertNotIn('cutflow_session', client.cookies)
+        with self.auth.connect() as db:
+            db.execute('UPDATE login_failure_window SET started_at=unixepoch()-300')
+        self.assertEqual(client.post('/api/local/session', json={'invitation': invite}).status_code, 200)
+
     def test_mutations_require_csrf_and_same_origin(self):
         client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         invite = self.auth.issue_invitation(self.a)

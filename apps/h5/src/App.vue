@@ -167,6 +167,7 @@ async function submitInvitation() {
   try {
     const response = await fetch('/api/local/session', { method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', 'X-Cutflow-Login': '1' }, body: JSON.stringify({ invitation: invitation.value.trim() }) })
+    if (response.status === 429) throw new Error('登录尝试过多，请稍后再试。')
     if (!response.ok) throw new Error('邀请码无效、已使用或已过期。')
     invitation.value = ''
     authenticated.value = true
