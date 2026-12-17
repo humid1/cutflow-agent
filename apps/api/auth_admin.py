@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -20,6 +21,8 @@ def main(argv: list[str] | None = None) -> int:
     issue.add_argument('--ttl', type=int, default=INVITATION_TTL, help='Lifetime in seconds; default 86400')
     revoke = commands.add_parser('revoke-invitations', help='Invalidate all unused invitations for an account')
     revoke.add_argument('account_id')
+    audit = commands.add_parser('audit-events', help='Print recent authentication audit events as JSON lines')
+    audit.add_argument('--limit', type=int, default=100, help='Maximum events, 1 to 1000')
     deactivate = commands.add_parser('deactivate-account', help='Disable an account and its sessions')
     deactivate.add_argument('account_id')
     args = parser.parse_args(argv)
@@ -36,6 +39,9 @@ def main(argv: list[str] | None = None) -> int:
             print(store.issue_invitation(args.account_id, args.ttl))
         elif args.command == 'revoke-invitations':
             print(store.revoke_invitations(args.account_id))
+        elif args.command == 'audit-events':
+            for event in store.audit_events(args.limit):
+                print(json.dumps(event, ensure_ascii=False))
         elif args.command == 'deactivate-account':
             if not store.deactivate_account(args.account_id):
                 print('Account not found or already inactive.', file=sys.stderr)

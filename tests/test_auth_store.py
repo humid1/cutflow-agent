@@ -84,6 +84,40 @@ class AuthStoreTest(unittest.TestCase):
         with self.store.connect() as db:
             self.assertEqual(db.execute('SELECT failures FROM login_failure_window').fetchone()[0], 1)
 
+    def test_audit_records_events_without_secrets(self):
+        invite = self.store.issue_invitation(self.first)
+        self.assertIsNone(self.store.redeem_invitation('wrong', enforce_rate_limit=True))
+        session = self.store.redeem_invitation(invite, enforce_rate_limit=True)
+        self.store.issue_invitation(self.first)
+        self.assertEqual(self.store.revoke_invitations(self.first), 1)
+        self.assertTrue(self.store.revoke_session(session['sessionToken']))
+        self.assertTrue(self.store.deactivate_account(self.first))
+        events = self.store.audit_events()
+        self.assertEqual([e['event'] for e in events[:6]], ['account_deactivated', 'session_revoked',
+                         'invitations_revoked', 'invitation_issued', 'login_succeeded', 'login_failed'])
+        self.assertEqual(events[2]['quantity'], 1)
+        self.assertIsNone(events[5]['account_id'])
+        self.assertEqual(events[4]['account_id'], self.first)
+        serialized = repr(events)
+        for secret in (invite, session['sessionToken'], session['csrfToken']):
+            self.assertNotIn(secret, serialized)
+        self.assertEqual(len(self.store.audit_events(2)), 2)
+        with self.assertRaises(ValueError):
+            self.store.audit_events(0)
+
+    def test_audit_failure_rolls_back_invitation_redemption_and_rotation(self):
+        old = self.store.redeem_invitation(self.store.issue_invitation(self.first))
+        invite = self.store.issue_invitation(self.second)
+        with self.store.connect() as db:
+            db.execute("CREATE TRIGGER reject_login_audit BEFORE INSERT ON auth_audit_events "
+                       "WHEN NEW.event='login_succeeded' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.redeem_invitation(invite, previous_session=old['sessionToken'])
+        self.assertEqual(self.store.authenticate(old['sessionToken']), self.first)
+        with self.store.connect() as db:
+            db.execute('DROP TRIGGER reject_login_audit')
+        self.assertEqual(self.store.redeem_invitation(invite)['accountId'], self.second)
+
     def test_expiry_and_csrf_are_enforced(self):
         invite = self.store.issue_invitation(self.first)
         session = self.store.redeem_invitation(invite)

@@ -59,6 +59,10 @@ class AuthStore:
                     expires_at INTEGER NOT NULL, revoked_at INTEGER,
                     FOREIGN KEY (account_id) REFERENCES accounts(id)
                 );
+                CREATE TABLE IF NOT EXISTS auth_audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                    event TEXT NOT NULL, account_id TEXT, quantity INTEGER
+                );
                 CREATE TABLE IF NOT EXISTS login_failure_window (
                     id INTEGER PRIMARY KEY CHECK (id=1), started_at INTEGER NOT NULL, failures INTEGER NOT NULL
                 );
@@ -82,10 +86,24 @@ class AuthStore:
         finally:
             db.close()
 
+    @staticmethod
+    def _audit(db, event: str, account_id: str | None = None, quantity: int | None = None) -> None:
+        db.execute('INSERT INTO auth_audit_events (event, account_id, quantity) VALUES (?, ?, ?)',
+                   (event, account_id, quantity))
+
+    def audit_events(self, limit: int = 100) -> list[dict]:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError('Invalid audit limit')
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                'SELECT id, occurred_at, event, account_id, quantity FROM auth_audit_events ORDER BY id DESC LIMIT ?',
+                (limit,)).fetchall()]
+
     def create_account(self) -> str:
         account_id = uuid.uuid4().hex
         with self.connect() as db:
             db.execute('INSERT INTO accounts (id) VALUES (?)', (account_id,))
+            self._audit(db, 'account_created', account_id)
         return account_id
 
     def issue_invitation(self, account_id: str, ttl: int = INVITATION_TTL) -> str:
@@ -99,6 +117,7 @@ class AuthStore:
                 raise ValueError('Account unavailable')
             db.execute('INSERT INTO invitations (token_hash, account_id, expires_at) VALUES (?, ?, unixepoch()+?)',
                        (_token_digest(token), account_id, ttl))
+            self._audit(db, 'invitation_issued', account_id)
         return token
 
     def revoke_invitations(self, account_id: str) -> int:
@@ -109,8 +128,10 @@ class AuthStore:
             db.execute('BEGIN IMMEDIATE')
             if db.execute('SELECT 1 FROM accounts WHERE id=?', (account_id,)).fetchone() is None:
                 raise ValueError('Account unavailable')
-            return db.execute('DELETE FROM invitations WHERE account_id=? AND used_at IS NULL',
-                              (account_id,)).rowcount
+            count = db.execute('DELETE FROM invitations WHERE account_id=? AND used_at IS NULL',
+                               (account_id,)).rowcount
+            self._audit(db, 'invitations_revoked', account_id, count)
+            return count
 
     def redeem_invitation(self, token: str, session_ttl: int = SESSION_TTL,
                           previous_session: str | None = None, enforce_rate_limit: bool = False) -> dict | None:
@@ -136,6 +157,7 @@ class AuthStore:
             if invite is None:
                 if enforce_rate_limit:
                     db.execute('UPDATE login_failure_window SET failures=failures+1 WHERE id=1')
+                    self._audit(db, 'login_failed')
                 return None
             previous_digest = _token_digest(previous_session)
             if previous_digest is not None:
@@ -144,6 +166,7 @@ class AuthStore:
             db.execute('UPDATE invitations SET used_at=unixepoch() WHERE token_hash=?', (digest,))
             db.execute('INSERT INTO sessions (token_hash, account_id, csrf_hash, expires_at) VALUES (?, ?, ?, unixepoch()+?)',
                        (_token_digest(session), invite['account_id'], _token_digest(csrf), session_ttl))
+            self._audit(db, 'login_succeeded', invite['account_id'])
             expires_at = db.execute('SELECT expires_at FROM sessions WHERE token_hash=?', (_token_digest(session),)).fetchone()[0]
             return {'accountId': invite['account_id'], 'sessionToken': session, 'csrfToken': csrf, 'expiresAt': expires_at}
 
@@ -165,8 +188,14 @@ class AuthStore:
         if digest is None:
             return False
         with self.connect() as db:
-            return db.execute('UPDATE sessions SET revoked_at=unixepoch() WHERE token_hash=? AND revoked_at IS NULL',
-                              (digest,)).rowcount == 1
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT account_id FROM sessions WHERE token_hash=? AND revoked_at IS NULL',
+                             (digest,)).fetchone()
+            if row is None:
+                return False
+            db.execute('UPDATE sessions SET revoked_at=unixepoch() WHERE token_hash=?', (digest,))
+            self._audit(db, 'session_revoked', row['account_id'])
+            return True
 
     def deactivate_account(self, account_id: str) -> bool:
         if not _id_valid(account_id):
@@ -176,6 +205,7 @@ class AuthStore:
             changed = db.execute('UPDATE accounts SET active=0 WHERE id=? AND active=1', (account_id,)).rowcount
             if changed:
                 db.execute('UPDATE sessions SET revoked_at=COALESCE(revoked_at,unixepoch()) WHERE account_id=?', (account_id,))
+                self._audit(db, 'account_deactivated', account_id)
             return changed == 1
 
     def bind_resource(self, account_id: str, kind: str, resource_id: str) -> bool:

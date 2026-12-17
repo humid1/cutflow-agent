@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,10 @@ class AuthAdminTest(unittest.TestCase):
         self.assertIsNone(store.authenticate(session['sessionToken']))
         self.assertNotEqual(self.command('issue-invitation', account).returncode, 0)
         self.assertNotEqual(self.command('deactivate-account', account).returncode, 0)
+        events = [json.loads(line) for line in self.command('audit-events', '--limit', '2').stdout.splitlines()]
+        self.assertEqual([event['event'] for event in events], ['account_deactivated', 'invitations_revoked'])
+        self.assertTrue(all(event['account_id'] == account for event in events))
+        self.assertNotEqual(self.command('audit-events', '--limit', '0').returncode, 0)
 
     def test_invalid_lifetime_does_not_issue(self):
         self.assertEqual(self.command('init').returncode, 0)
