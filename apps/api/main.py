@@ -47,18 +47,28 @@ async def fence_expired_projects(request: Request, call_next):
 async def authenticate_local_requests(request: Request, call_next):
     """Require an active session cookie and CSRF header when auth storage is configured."""
     path = request.url.path
-    if app.state.auth is None or not path.startswith('/api/local/') or (path == '/api/local/session' and request.method in ('GET', 'POST')):
+    if app.state.auth is None or not path.startswith('/api/local/'):
+        return await call_next(request)
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        origin = request.headers.get('origin')
+        if origin:
+            try:
+                parsed = urlsplit(origin)
+                same_origin = (parsed.scheme == request.url.scheme and
+                               parsed.netloc == request.headers.get('host', '') and
+                               not parsed.path and not parsed.query and not parsed.fragment and
+                               parsed.username is None and parsed.password is None)
+            except ValueError:
+                same_origin = False
+            if not same_origin:
+                return JSONResponse(status_code=403, content={'detail': {'code': 'ORIGIN_MISMATCH'}})
+    if path == '/api/local/session' and request.method in ('GET', 'POST'):
         return await call_next(request)
     token = request.cookies.get(SESSION_COOKIE)
     account = await run_in_threadpool(app.state.auth.authenticate, token) if token else None
     if account is None:
         return JSONResponse(status_code=401, content={'detail': {'code': 'UNAUTHENTICATED'}})
     if request.method not in ('GET', 'HEAD', 'OPTIONS'):
-        origin = request.headers.get('origin')
-        if origin:
-            host = request.headers.get('host', '')
-            if urlsplit(origin).netloc != host:
-                return JSONResponse(status_code=403, content={'detail': {'code': 'ORIGIN_MISMATCH'}})
         csrf = request.headers.get('x-cutflow-csrf', '')
         verified = await run_in_threadpool(app.state.auth.authenticate, token, csrf, True)
         if verified is None:

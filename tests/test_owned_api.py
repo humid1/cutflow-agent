@@ -77,6 +77,15 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(anonymous.post('/api/local/projects', headers={'Idempotency-Key': 'x'}, json={}).status_code, 401)
         self.assertEqual(TestClient(api.app).get('/health').status_code, 200)
 
+    def test_login_rejects_cross_origin_without_consuming_invitation(self):
+        client = TestClient(api.app)
+        invite = self.auth.issue_invitation(self.a)
+        for origin in ('http://evil.example', 'https://testserver', 'null', 'http://testserver/path', 'http://[bad'):
+            response = client.post('/api/local/session', headers={'Origin': origin}, json={'invitation': invite})
+            self.assertEqual(response.status_code, 403, origin)
+        self.assertEqual(client.post('/api/local/session', headers={'Origin': 'http://testserver'},
+                                     json={'invitation': invite}).status_code, 200)
+
     def test_mutations_require_csrf_and_same_origin(self):
         client = TestClient(api.app)
         invite = self.auth.issue_invitation(self.a)

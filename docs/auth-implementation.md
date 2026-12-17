@@ -9,7 +9,7 @@
 - 项目、上传和任务的创建方法支持在各自资源写入事务内保存所有者，并对幂等键和任务去重键按所有者分域；有项目标识的样片和导出请求还按任务类型及项目分域。未知所有者和资源不匹配。旧数据保留无所有者状态，不自动认领。独立认证库中的归属登记表仍属实验原语，不作为业务资源归属的权威来源。
 - 项目、上传和任务的主要读取、修改、取消和删除发起方法支持在数据库查询或写事务内按所有者过滤；无权访问与不存在使用相同的存储层结果。后台清理、工作进程及部分内部协调方法仍是特权操作。
 - 上述方法接受内部调用者提供的所有者标识，本身不验证会话，也不验证跨数据库的上传、项目和任务引用是否同属一人。`owner_id=None` 是兼容旧版本的特权本机模式，不是匿名账号。
-- 配置认证库后，HTTP 层从有效会话取得账号并传给存储方法，不信任客户端传入的所有者；未登录返回 401，写请求缺少或错误的 `X-Cutflow-CSRF` 返回 403，跨来源 `Origin` 返回 403。会话 Cookie 为 `HttpOnly`、`SameSite=Strict`，防伪 Cookie 供同源脚本读取并与服务端哈希比对；`CUTFLOW_COOKIE_SECURE=1` 时两者加 `Secure`。退出登录会撤销会话并清除 Cookie。跨数据库引用仍只在单次请求内按所有者逐项核对，不是原子跨库事务。
+- 配置认证库后，HTTP 层从有效会话取得账号并传给存储方法，不信任客户端传入的所有者；未登录返回 401，写请求缺少或错误的 `X-Cutflow-CSRF` 返回 403，登录及其他写请求中如携带 `Origin`，必须与请求的协议和主机一致，否则返回 403；未携带 `Origin` 的本机客户端仍可调用，不能视为完整的浏览器登录 CSRF 防护。会话 Cookie 为 `HttpOnly`、`SameSite=Strict`，防伪 Cookie 供同源脚本读取并与服务端哈希比对；`CUTFLOW_COOKIE_SECURE=1` 时两者加 `Secure`。退出登录会撤销会话并清除 Cookie。跨数据库引用仍只在单次请求内按所有者逐项核对，不是原子跨库事务。
 - 防伪令牌与会话绑定；写请求必须携带。H5 已提供邀请码登录与退出入口，并在写请求中附带防伪令牌。
 
 会话标识的随机性、Cookie 与过期策略可参照 [OWASP 会话管理建议](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)；防伪令牌及来源校验可参照 [OWASP CSRF 防护建议](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)。
