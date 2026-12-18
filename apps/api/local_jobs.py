@@ -14,6 +14,12 @@ else:
     from owner_scope import require_owner_or_legacy, scoped_key, valid_owner
 
 
+def require_stopped(db, job_id: str) -> None:
+    if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
+                  (job_id,)).fetchone():
+        raise ValueError('EXECUTION_NOT_STOPPED')
+
+
 class LocalJobs:
     def __init__(self, database: Path):
         self.database = database
@@ -100,6 +106,8 @@ class LocalJobs:
                     if request_key is not None:
                         db.execute('INSERT INTO job_requests VALUES (?, ?, ?)', (request_key, digest, existing['id']))
                     return existing['id']
+                if existing is not None:
+                    require_stopped(db, existing['id'])
             db.execute('INSERT INTO jobs (id, kind, payload, state, owner_id) VALUES (?, ?, ?, ?, ?)',
                        (job_id, kind, encoded, 'QUEUED', owner_id))
             if request_key is not None:
@@ -166,9 +174,7 @@ class LocalJobs:
                 if request is None:
                     db.execute('INSERT INTO job_retry_requests VALUES (?, ?, ?, ?)', (key, job_id, retry_id, context_hash))
                 return retry_id
-            if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
-                          (job_id,)).fetchone():
-                raise ValueError('EXECUTION_NOT_STOPPED')
+            require_stopped(db, job_id)
             retry_id = None
             if dedupe is not None:
                 existing = db.execute('SELECT j.* FROM job_deduplication d JOIN jobs j ON j.id=d.job_id '
@@ -184,6 +190,8 @@ class LocalJobs:
                     else:
                         db.execute("UPDATE jobs SET state='FAILED', stage='failed', result=? WHERE id=? AND state='SUCCEEDED'",
                                    (json.dumps({'stage': 'artifact_missing'}), existing['id']))
+                if existing is not None and retry_id is None:
+                    require_stopped(db, existing['id'])
             if retry_id is None:
                 retry_id = uuid.uuid4().hex
                 db.execute('INSERT INTO jobs (id,kind,payload,state,owner_id) VALUES (?,?,?,?,?)',

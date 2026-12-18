@@ -693,14 +693,13 @@ def retry_local_job(job_id: str, request: LocalRetryRequest, http_request: Reque
                 source = upload_store().completed_path(upload_id, owner)
                 if payload.get('source') != str(source) or payload.get('document') != document:
                     raise ValueError('JOB_CONTEXT_CHANGED')
-                dedupe = None
+                dedupe = f'{kind}:{project_id}:{revision}:portrait-v1'
                 if kind == 'export':
                     preview = store.get(request.previewJobId, owner)
                     if (not preview or preview['kind'] != 'preview' or preview['state'] != 'SUCCEEDED'
                             or not isinstance(preview['result'], dict) or preview['result'].get('projectId') != project_id
                             or preview['result'].get('revision') != revision or local_media_path(preview) is None):
                         raise Conflict('PREVIEW_MISMATCH')
-                    dedupe = f'export:{project_id}:{revision}:portrait-v1'
                 return store.retry(job_id, idempotency_key, original, owner, dedupe_key=dedupe,
                                    reusable=lambda job: local_media_path(job) is not None, request_context=context)
             retry_id = revision_store().with_current_revision(project_id, intent, revision, retry_render, owner)
@@ -725,7 +724,8 @@ def create_local_preview(project_id: str, request: LocalPreviewRequest, http_req
             source = upload_store().completed_path(upload_id, owner)
             return job_store().create('preview', {'projectId': project_id, 'intentId': request.intentId,
                                       'revision': request.revision, 'source': str(source), 'document': revision},
-                                      idempotency_key, owner_id=owner)
+                                      idempotency_key, f'preview:{project_id}:{request.revision}:portrait-v1',
+                                      reusable=lambda job: local_media_path(job) is not None, owner_id=owner)
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
         raise conflict_http_error(exc) from exc

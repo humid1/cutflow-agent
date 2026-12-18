@@ -436,6 +436,10 @@ class ApiTest(unittest.TestCase):
                 export_path.unlink()
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'one'}).json()['jobId'], export)
                 self.assertEqual(api.app.state.jobs.get(export)['result']['stage'], 'artifact_missing')
+                blocked = self.client.post(url, json=body, headers={'Idempotency-Key': 'replacement'})
+                self.assertEqual(blocked.status_code, 409)
+                self.assertEqual(blocked.json()['detail']['code'], 'EXECUTION_NOT_STOPPED')
+                self.assertTrue(api.app.state.jobs.acknowledge_stopped(export, claim['token']))
                 replacement = self.client.post(url, json=body, headers={'Idempotency-Key': 'replacement'}).json()['jobId']
                 self.assertNotEqual(export, replacement)
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'another'}).json()['jobId'], replacement)

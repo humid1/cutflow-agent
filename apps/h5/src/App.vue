@@ -651,11 +651,13 @@ async function restoreHistory() {
   try {
     const response = await apiFetch(`/api/local/projects/${encodeURIComponent(project.id)}/revisions/restore`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingRestore.key }, body: pendingRestore.body })
-    const result = await response.json()
+    if (response.status >= 500) throw new Error('还原结果未知，请保持原项目并重试。')
+    const result = await response.json().catch(() => { throw new Error('还原结果未知，请保持原项目并重试。') })
     if (!response.ok) {
       pendingRestore = null
       throw new Error(response.status === 409 ? '版本或目标已变化，请重新读取项目。' : (result.detail?.message || '还原失败。'))
     }
+    if (!Number.isSafeInteger(result.revision) || result.revision <= 0) throw new Error('还原结果未知，请保持原项目并重试。')
     pendingRestore = null
     void loadProjects()
     if (inputSnapshot !== inputVersion || editSnapshot !== editVersion || analysisSnapshot !== analysisGeneration ||
@@ -689,7 +691,6 @@ watch([topic, keyword, duration, transcript], () => {
   validation.value = ''
   localProject.value = null
   pendingSave = null
-  pendingCreate = null
   saveMessage.value = ''
   savedEditVersion = -1
   previewGeneration++
@@ -806,12 +807,18 @@ async function createProject() {
     const sentences = submittedSentences.value
     const body = JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value, topic: topic.value, targetSec: duration.value,
       uploadId: uploadedId.value || null, sentences, cues: sentences })
+    if (pendingCreate && pendingCreate.body !== body) throw new Error('上次创建结果未知，请恢复原内容后重试。')
     pendingCreate ??= { key: crypto.randomUUID(), body }
     const response = await apiFetch('/api/local/projects', { method: 'POST',
       body: pendingCreate.body, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingCreate.key } })
-    if (!response.ok) throw new Error(response.status === 503 ? '本地版本存储尚未配置。' : '创建失败，请检查转写。')
-    const project = await response.json()
+    if (response.status >= 500) throw new Error('创建结果未知，请直接重试当前内容；如持续失败，请检查本地服务。')
+    if (!response.ok) { pendingCreate = null; throw new Error('创建失败，请检查转写。') }
+    const project = await response.json().catch(() => { throw new Error('创建结果未知，请直接重试当前内容。') })
     if (snapshot !== inputVersion || analysisSnapshot !== analysisGeneration) return
+    if (typeof project.id !== 'string' || !/^[0-9a-f]{32}$/.test(project.id) ||
+        typeof project.intentId !== 'string' || !/^[0-9a-f]{32}$/.test(project.intentId)) {
+      throw new Error('创建结果未知，请直接重试当前内容。')
+    }
     localProject.value = { ...project, hasCurrentRevision: false }
     rememberProject(project.id)
     void loadProjects()
@@ -845,12 +852,14 @@ async function saveRevision() {
   try {
     const response = await apiFetch(`/api/local/projects/${project.id}/revisions`, { method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingSave.key }, body: pendingSave.body })
-    const result = await response.json()
+    if (response.status >= 500) throw new Error('保存结果未知，请直接重试当前内容。')
+    const result = await response.json().catch(() => { throw new Error('保存结果未知，请直接重试当前内容。') })
     if (snapshot !== inputVersion) return
     if (!response.ok) {
       pendingSave = null
       throw new Error(response.status === 409 ? '版本或目标已变化，请重新读取项目。' : (result.detail?.message || '保存失败，请检查片段。'))
     }
+    if (!Number.isSafeInteger(result.revision) || result.revision <= 0) throw new Error('保存结果未知，请直接重试当前内容。')
     project.revision = result.revision
     project.hasCurrentRevision = true
     void loadProjects()
@@ -1043,14 +1052,16 @@ async function requestExport() {
   try {
     const response = await apiFetch(`/api/local/projects/${project.id}/exports`, { method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingExport.key }, body: pendingExport.body })
-    const result = await response.json()
+    if (response.status >= 500) throw new Error('导出请求结果未知，请直接重试。')
+    const result = await response.json().catch(() => { throw new Error('导出请求结果未知，请直接重试。') })
     if (generation !== exportGeneration) return
     if (!response.ok) {
       pendingExport = null
       const code = result.detail?.code
-      throw new Error(code === 'INTENT_CONFLICT' || code === 'REVISION_CONFLICT'
+      throw new Error(code === 'EXECUTION_NOT_STOPPED' ? '原导出任务尚未确认退出，请稍后重试。' : code === 'INTENT_CONFLICT' || code === 'REVISION_CONFLICT'
         ? '项目版本或目标已变化，请重新读取项目。' : '导出请求失败，请检查当前版本和样片。')
     }
+    if (typeof result.jobId !== 'string' || !/^[0-9a-f]{32}$/.test(result.jobId)) throw new Error('导出请求结果未知，请直接重试。')
     pendingExport = null
     exportJob.value = result.jobId
     exportRevision.value = revision
@@ -1099,14 +1110,16 @@ async function requestPreview() {
   try {
     const response = await apiFetch(`/api/local/projects/${project.id}/previews`, { method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingPreview.key }, body })
-    const result = await response.json()
+    if (response.status >= 500) throw new Error('样片请求结果未知，请直接重试。')
+    const result = await response.json().catch(() => { throw new Error('样片请求结果未知，请直接重试。') })
     if (generation !== previewGeneration) return
     if (!response.ok) {
       pendingPreview = null
       const code = result.detail?.code
-      throw new Error(code === 'UPLOAD_REQUIRED' ? '请先创建绑定上传素材的项目。' :
+      throw new Error(code === 'EXECUTION_NOT_STOPPED' ? '原样片任务尚未确认退出，请稍后重试。' : code === 'UPLOAD_REQUIRED' ? '请先创建绑定上传素材的项目。' :
         code === 'INTENT_CONFLICT' || code === 'REVISION_CONFLICT' ? '项目版本或目标已变化，请重新读取项目。' : '样片任务创建失败，请检查版本和服务配置。')
     }
+    if (typeof result.jobId !== 'string' || !/^[0-9a-f]{32}$/.test(result.jobId)) throw new Error('样片请求结果未知，请直接重试。')
     pendingPreview = null
     previewJob.value = result.jobId
     await pollPreview(result.jobId, generation, project.revision)
@@ -1306,9 +1319,11 @@ async function startAnalysis() {
   window.clearTimeout(analysisTimer)
   try {
     const response = await apiFetch('/api/local/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingAnalysis.key }, body })
-    if (!response.ok) { pendingAnalysis = null; throw new Error(response.status === 503 ? '请先配置本地任务数据库和模型。' : '无法提交分析任务。') }
-    const result = await response.json()
+    if (response.status >= 500) throw new Error('提交结果未知，请直接重试当前目标；如持续失败，请检查本地模型和任务服务。')
+    if (!response.ok) { pendingAnalysis = null; throw new Error('无法提交分析任务，请检查目标和素材。') }
+    const result = await response.json().catch(() => { throw new Error('提交结果未知，请直接重试当前目标。') })
     if (generation !== analysisGeneration) return
+    if (typeof result.jobId !== 'string' || !/^[0-9a-f]{32}$/.test(result.jobId)) throw new Error('提交结果未知，请直接重试当前目标。')
     pendingAnalysis = null
     analysisJob.value = result.jobId
     if (inputSnapshot === inputVersion) rememberAnalysis(result.jobId)

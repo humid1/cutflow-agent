@@ -585,6 +585,32 @@ class OwnedApiTest(unittest.TestCase):
                          headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
         self.assertEqual(self.client_a.post(url, headers={'Idempotency-Key': 'retry'}, json={}).status_code, 404)
 
+    def test_preview_deduplicates_concurrent_requests_and_replaces_missing_artifact(self):
+        _, project, base = self._retry_fixture()
+        version = {'intentId': project['intentId'], 'revision': 1}
+        other = self.login(self.a)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda pair: pair[0].post(base + '/previews',
+                                      headers={'Idempotency-Key': pair[1]}, json=version),
+                                      [(self.client_a, 'preview-a'), (other, 'preview-b')]))
+        self.assertEqual([r.status_code for r in responses], [202, 202])
+        self.assertEqual(responses[0].json(), responses[1].json())
+        job_id = responses[0].json()['jobId']
+        claim = api.app.state.jobs.claim(kind='preview')
+        name = f"{job_id}-{claim['token']}.mp4"
+        artifact = api.app.state.artifact_dir / name
+        artifact.write_bytes(b'preview')
+        self.assertTrue(api.app.state.jobs.finish(job_id, claim['token'],
+                        {'projectId': project['id'], 'revision': 1, 'artifact': name}))
+        self.assertTrue(api.app.state.jobs.acknowledge_stopped(job_id, claim['token']))
+        reused = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'preview-c'}, json=version)
+        self.assertEqual(reused.json()['jobId'], job_id)
+        artifact.unlink()
+        replacement = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'preview-d'}, json=version)
+        self.assertEqual(replacement.status_code, 202)
+        self.assertNotEqual(replacement.json()['jobId'], job_id)
+        self.assertEqual(api.app.state.jobs.get(job_id, self.a)['state'], 'FAILED')
+
     def test_retry_preview_rejects_stale_revision_and_reuses_one_successor(self):
         _, project, base = self._retry_fixture()
         version = {'intentId': project['intentId'], 'revision': 1}
@@ -601,6 +627,9 @@ class OwnedApiTest(unittest.TestCase):
                                       [(self.client_a, 'retry-1'), (other, 'retry-2')]))
         self.assertEqual([r.status_code for r in responses], [202, 202])
         self.assertEqual(responses[0].json(), responses[1].json())
+        duplicate = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'new-preview'}, json=version)
+        self.assertEqual(duplicate.status_code, 202)
+        self.assertEqual(duplicate.json(), responses[0].json())
         self.assertEqual(self.client_b.post(url, headers={'Idempotency-Key': 'retry-b'}, json={}).status_code, 404)
         saved = self.client_a.post(base + '/revisions', headers={'Idempotency-Key': 'second-revision'}, json={
             'intentId': project['intentId'], 'baseRevision': 1, 'firstSentenceId': 's1', 'lastSentenceId': 's1',
@@ -613,10 +642,14 @@ class OwnedApiTest(unittest.TestCase):
     def test_retry_export_requires_confirmation_valid_preview_and_deduplicates(self):
         _, project, base = self._retry_fixture()
         version = {'intentId': project['intentId'], 'revision': 1}
-        def completed_preview(key):
-            response = self.client_a.post(base + '/previews', headers={'Idempotency-Key': key}, json=version)
-            self.assertEqual(response.status_code, 202)
-            job_id = response.json()['jobId']
+        def completed_preview(key, prior=None):
+            if prior is None:
+                response = self.client_a.post(base + '/previews', headers={'Idempotency-Key': key}, json=version)
+                self.assertEqual(response.status_code, 202)
+                job_id = response.json()['jobId']
+            else:
+                payload = api.app.state.jobs.retry_source(prior, self.a)['payload']
+                job_id = api.app.state.jobs.create('preview', payload, key, owner_id=self.a)
             claim = api.app.state.jobs.claim(kind='preview')
             self.assertEqual(claim['id'], job_id)
             name = f"{job_id}-{claim['token']}.mp4"
@@ -644,7 +677,7 @@ class OwnedApiTest(unittest.TestCase):
         duplicate = self.client_a.post(base + '/exports', headers={'Idempotency-Key': 'new-export'},
                                        json={**version, 'previewJobId': preview, 'confirmed': True})
         self.assertEqual(duplicate.json()['jobId'], new_id)
-        another_preview = completed_preview('preview-two')
+        another_preview = completed_preview('preview-two', preview)
         conflict = self.client_a.post(url, headers={'Idempotency-Key': 'retry'},
                                       json={'confirmed': True, 'previewJobId': another_preview})
         self.assertEqual(conflict.status_code, 409)

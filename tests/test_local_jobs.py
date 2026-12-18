@@ -94,6 +94,37 @@ class LocalJobsTest(unittest.TestCase):
         self.assertEqual(result, replacement)
         self.assertEqual(self.jobs.create('export', payload, dedupe_key=dedupe, owner_id=owner), replacement)
 
+    def test_new_render_waits_for_cancelled_execution_to_stop(self):
+        owner, project = 'a' * 32, 'c' * 32
+        payload = {'projectId': project, 'intentId': 'd' * 32, 'revision': 1}
+        for kind in ('preview', 'export'):
+            with self.subTest(kind=kind):
+                dedupe = f'{kind}:{project}:1:portrait-v1'
+                original = self.jobs.create(kind, payload, 'original', dedupe, owner_id=owner)
+                claim = self.jobs.claim(kind=kind)
+                self.assertTrue(self.jobs.cancel(original, owner))
+                self.assertEqual(self.jobs.create(kind, payload, 'original', dedupe, owner_id=owner), original)
+                with self.assertRaisesRegex(ValueError, 'EXECUTION_NOT_STOPPED'):
+                    self.jobs.create(kind, payload, 'replacement', dedupe, owner_id=owner)
+                self.assertTrue(self.jobs.acknowledge_stopped(original, claim['token']))
+                replacement = self.jobs.create(kind, payload, 'replacement', dedupe, owner_id=owner)
+                self.assertNotEqual(replacement, original)
+
+    def test_retry_waits_for_other_cancelled_deduplicated_execution(self):
+        owner, project = 'a' * 32, 'c' * 32
+        payload = {'projectId': project, 'intentId': 'd' * 32, 'revision': 1}
+        dedupe = f'preview:{project}:1:portrait-v1'
+        original = self.jobs.create('preview', payload, owner_id=owner)
+        self.assertTrue(self.jobs.cancel(original, owner))
+        other = self.jobs.create('preview', payload, dedupe_key=dedupe, owner_id=owner)
+        claim = self.jobs.claim(kind='preview')
+        self.assertTrue(self.jobs.cancel(other, owner))
+        with self.assertRaisesRegex(ValueError, 'EXECUTION_NOT_STOPPED'):
+            self.jobs.retry(original, 'retry', self.jobs.retry_source(original, owner), owner, dedupe_key=dedupe)
+        self.assertTrue(self.jobs.acknowledge_stopped(other, claim['token']))
+        retry = self.jobs.retry(original, 'retry', self.jobs.retry_source(original, owner), owner, dedupe_key=dedupe)
+        self.assertNotIn(retry, (original, other))
+
     def test_concurrent_claim_and_reopen(self):
         job_id = self.jobs.create('analyze', {'assetId': 'a1'})
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -108,6 +139,9 @@ class LocalJobsTest(unittest.TestCase):
         old = self.jobs.create('export', {}, 'original', 'same')
         claim = self.jobs.claim()
         self.jobs.finish(old, claim['token'], {'artifact': 'missing'})
+        with self.assertRaisesRegex(ValueError, 'EXECUTION_NOT_STOPPED'):
+            self.jobs.create('export', {}, 'new-1', 'same', reusable=lambda job: False)
+        self.assertTrue(self.jobs.acknowledge_stopped(old, claim['token']))
         with ThreadPoolExecutor(max_workers=2) as pool:
             replacements = list(pool.map(lambda key: self.jobs.create('export', {}, key, 'same',
                                                                        reusable=lambda job: False), ['new-1', 'new-2']))
