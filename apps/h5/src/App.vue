@@ -34,6 +34,8 @@ const sourceUrl = computed(() => uploadedId.value ? `/api/local/uploads/${upload
 const sourceError = ref('')
 watch(sourceUrl, () => { sourceError.value = '' })
 const analysisJob = ref('')
+const analysisJobStatus = ref('')
+watch(analysisJob, () => { analysisJobStatus.value = '' }, { flush: 'sync' })
 const analysisState = ref('')
 const analysisBusy = ref(false)
 const restoreJobId = ref('')
@@ -42,6 +44,7 @@ let analysisGeneration = 0
 let analysisTimer: number | undefined
 let analysisInputSnapshot = 0
 let pendingAnalysis: { key: string; body: string } | null = null
+const pendingRetries = new Map<string, { key: string; body: string }>()
 const firstId = ref('')
 const lastId = ref('')
 const layout = ref('contain')
@@ -128,6 +131,8 @@ let sessionChannel: BroadcastChannel | null = null
 let sessionReloading = false
 let sessionIdentity: string | null | undefined = undefined
 let sessionCheckSerial = 0
+let projectCheckBusy = false
+let projectCheckTimer: number | undefined
 const authRequired = ref(false)
 const authenticated = ref(false)
 const authBusy = ref(false)
@@ -208,7 +213,10 @@ async function initializeSession() {
 }
 
 function onSessionVisibilityChange() {
-  if (sessionReady.value && document.visibilityState === 'visible' && !sessionReloading) void checkSession()
+  if (sessionReady.value && document.visibilityState === 'visible' && !sessionReloading) {
+    void checkSession()
+    void verifyCurrentProject()
+  }
 }
 
 function clearRecentSessionReferences() {
@@ -297,7 +305,7 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
     ? (!!firstId.value && (!localProject.value.hasCurrentRevision || savedEditVersion !== editVersion || selectedRange.value.outsideEdits > 0))
     : !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value)
   if (unsaved || uploadBusy.value || !!pendingCreate || !!pendingSave || !!pendingRestore || !!pendingIntent ||
-      !!pendingAnalysis || !!pendingPreview || !!pendingExport) {
+      !!pendingAnalysis || !!pendingPreview || !!pendingExport || pendingRetries.size > 0) {
     event.preventDefault()
     event.returnValue = ''
   }
@@ -337,6 +345,9 @@ onMounted(async () => {
     sessionChannel = new BroadcastChannel('cutflow.session')
     sessionChannel.onmessage = () => reloadAfterExternalSessionChange()
   } catch { /* Storage event is an alternate signal. */ }
+  projectCheckTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') void verifyCurrentProject()
+  }, 30000)
   await initializeSession()
 })
 
@@ -413,6 +424,7 @@ function forgetDeletedProject(id: string, inputSnapshot: number, editSnapshot: n
     previewJob.value = ''; previewReady.value = false; previewState.value = ''; pendingPreview = null
     exportJob.value = ''; exportReady.value = false; exportState.value = ''; pendingExport = null
     uploadedId.value = ''; recoveredAnalysis.value = null
+    pendingSave = null; pendingRestore = null; pendingIntent = null; pendingAnalysis = null
     if (unchanged) {
       topic.value = ''; keyword.value = ''; duration.value = 45; transcript.value = ''
       submittedSentences.value = []; candidates.value = null; diagnostics.value = null
@@ -438,6 +450,26 @@ function forgetDeletedProject(id: string, inputSnapshot: number, editSnapshot: n
     const activity = stored ? JSON.parse(stored) : null
     if (activity?.type === 'project' && activity.id === id) rememberUnsavedInput()
   } catch { /* Storage may be disabled or contain invalid data. */ }
+}
+
+async function verifyCurrentProject() {
+  const project = localProject.value
+  if (!project || projectCheckBusy || sessionReloading || !sessionReady.value) return
+  projectCheckBusy = true
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 10000)
+  try {
+    const response = await apiFetch(`/api/local/projects/${encodeURIComponent(project.id)}/availability`,
+                                    { cache: 'no-store', signal: controller.signal })
+    if (response.status !== 404 || localProject.value !== project || sessionReloading) return
+    forgetDeletedProject(project.id, inputVersion, editVersion, true, uploadedId.value)
+    projects.value = projects.value.filter(item => item.id !== project.id)
+    deleteTarget.value = null
+    deletionMessage.value = '当前项目已到期或不可访问，页面内容已清除；未保存的修改无法恢复。'
+    void loadDeletions()
+    void loadProjects()
+  } catch { /* A network error does not prove that the project was deleted. */ }
+  finally { window.clearTimeout(timeout); projectCheckBusy = false }
 }
 
 async function confirmDeletion() {
@@ -573,6 +605,7 @@ watch(() => [localProject.value?.id, localProject.value?.intentId, localProject.
   selectedHistory.value = 0
   historyMessage.value = ''
   if (localProject.value && localProject.value.revision > 0) void loadHistory()
+  if (localProject.value) void verifyCurrentProject()
 })
 
 async function loadHistory(append = false) {
@@ -959,7 +992,7 @@ async function uploadVideo() {
     uploadMessage.value = e instanceof TypeError ? '网络中断，请重试以恢复进度。' : (e as Error).message
   } finally { uploadBusy.value = false }
 }
-onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); window.removeEventListener('storage', onSessionStorageChange); window.removeEventListener('pageshow', onPageShow); document.removeEventListener('visibilitychange', onSessionVisibilityChange); sessionChannel?.close(); analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); window.clearInterval(projectCheckTimer); window.removeEventListener('storage', onSessionStorageChange); window.removeEventListener('pageshow', onPageShow); document.removeEventListener('visibilitychange', onSessionVisibilityChange); sessionChannel?.close(); analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
 function taskStage(stage: string, kind: 'analyze' | 'preview' | 'export') {
   const labels: Record<string, string> = {
     starting: '准备任务', probe: '检查素材', extract_audio: '提取音频', transcribe: '识别语音',
@@ -996,6 +1029,7 @@ async function pollExport(jobId: string, generation: number, revision: number) {
 async function requestExport() {
   const project = localProject.value
   if (!project || !project.hasCurrentRevision || !previewReady.value || !previewJob.value || exportBusy.value || exportCancelBusy.value) return
+  if (pendingRetries.has(exportJob.value)) { exportState.value = '上次重试结果未知，请先重试原请求。'; return }
   if (pendingIntent?.projectId === project.id) { exportState.value = '目标更新结果未知，请先重试目标更新。'; return }
   if (savedEditVersion !== editVersion) { exportState.value = '请先保存当前编辑并生成样片。'; return }
   if (!window.confirm(`确认导出第 ${project.revision} 版？成片为 1080×1920，使用当前样片的内容。`)) return
@@ -1052,6 +1086,7 @@ async function pollPreview(jobId: string, generation: number, revision: number) 
 async function requestPreview() {
   const project = localProject.value
   if (!project || !project.hasCurrentRevision || previewBusy.value || previewCancelBusy.value) return
+  if (pendingRetries.has(previewJob.value)) { previewState.value = '上次重试结果未知，请先重试原请求。'; return }
   if (pendingIntent?.projectId === project.id) { previewState.value = '目标更新结果未知，请先重试目标更新。'; return }
   if (savedEditVersion !== editVersion) { previewState.value = '请先保存当前编辑内容。'; return }
   const body = JSON.stringify({ intentId: project.intentId, revision: project.revision })
@@ -1078,6 +1113,69 @@ async function requestPreview() {
   } catch (e) {
     if (generation === previewGeneration) previewState.value = e instanceof TypeError ? '请求结果未知，请直接重试。' : (e as Error).message
   } finally { previewBusy.value = false }
+}
+
+async function submitRetry(jobId: string, body: string): Promise<string> {
+  const existing = pendingRetries.get(jobId)
+  if (existing && existing.body !== body) throw new Error('上次重试结果未知，请恢复原样片后重试。')
+  const pending = existing ?? { key: crypto.randomUUID(), body }
+  pendingRetries.set(jobId, pending)
+  const response = await apiFetch(`/api/local/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key }, body: pending.body
+  })
+  if (response.status >= 500) throw new Error('重试结果未知，请再次点击重试。')
+  const result = await response.json()
+  if (!response.ok) {
+    pendingRetries.delete(jobId)
+    const code = result.detail?.code
+    throw new Error(code === 'EXECUTION_NOT_STOPPED' ? '原任务尚未确认退出，请稍后重试。' :
+      code === 'REVISION_CONFLICT' || code === 'INTENT_CONFLICT' ? '项目版本或目标已变化，请重新读取项目。' :
+      code === 'PREVIEW_MISMATCH' ? '样片已不可用，请重新生成并确认。' :
+      code === 'JOB_CONTEXT_CHANGED' ? '素材或模型配置已变化，无法重试原任务。' :
+      response.status === 404 ? '任务或关联素材已不可访问。' : '无法重试任务，请刷新状态后检查。')
+  }
+  if (typeof result.jobId !== 'string' || !/^[a-f0-9]{32}$/.test(result.jobId)) throw new Error('重试结果未知，请再次点击重试。')
+  pendingRetries.delete(jobId)
+  return result.jobId
+}
+
+async function retryMediaJob(kind: 'preview' | 'export') {
+  const project = localProject.value
+  const jobId = kind === 'preview' ? previewJob.value : exportJob.value
+  const status = kind === 'preview' ? previewJobStatus : exportJobStatus
+  const busy = kind === 'preview' ? previewBusy : exportBusy
+  const state = kind === 'preview' ? previewState : exportState
+  if (!project || !project.hasCurrentRevision || !jobId || busy.value || saving.value ||
+      !['FAILED', 'CANCELLED'].includes(status.value)) return
+  if (savedEditVersion !== editVersion) { state.value = '请先保存当前编辑并生成样片。'; return }
+  if (pendingIntent?.projectId === project.id) { state.value = '目标更新结果未知，请先重试目标更新。'; return }
+  if (kind === 'preview' && pendingPreview) { state.value = '样片请求结果未知，请先重试原请求。'; return }
+  if (kind === 'export' && pendingExport) { state.value = '导出请求结果未知，请先重试原请求。'; return }
+  if (kind === 'export' && (!previewReady.value || !previewJob.value || exportRevision.value !== project.revision)) {
+    state.value = '请先生成并确认当前版本的样片。'; return
+  }
+  if (kind === 'export' && !window.confirm(`确认重试第 ${project.revision} 版导出？成片将使用当前样片。`)) return
+  const body = kind === 'export' ? JSON.stringify({ confirmed: true, previewJobId: previewJob.value }) : '{}'
+  busy.value = true
+  const generation = kind === 'preview' ? ++previewGeneration : ++exportGeneration
+  if (kind === 'preview') window.clearTimeout(previewTimer)
+  else window.clearTimeout(exportTimer)
+  try {
+    const newId = await submitRetry(jobId, body)
+    if (localProject.value?.id !== project.id || localProject.value.intentId !== project.intentId ||
+        localProject.value.revision !== project.revision || savedEditVersion !== editVersion ||
+        (kind === 'preview' ? generation !== previewGeneration : generation !== exportGeneration)) return
+    if (kind === 'preview') {
+      previewJob.value = newId; previewReady.value = false
+      await pollPreview(newId, generation, project.revision)
+    } else {
+      exportJob.value = newId; exportReady.value = false; exportRevision.value = project.revision
+      await pollExport(newId, generation, project.revision)
+    }
+  } catch (e) {
+    if (kind === 'preview' ? generation === previewGeneration : generation === exportGeneration)
+      state.value = e instanceof TypeError ? '重试结果未知，请再次点击重试。' : (e as Error).message
+  } finally { busy.value = false }
 }
 
 async function cancelMediaJob(kind: 'preview' | 'export') {
@@ -1125,7 +1223,8 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
     if (!response.ok) throw new Error('任务状态读取失败。')
     const job = await response.json()
     if (generation !== analysisGeneration) return
-    if (job.kind !== 'analyze') { analysisState.value = '该编号不是分析任务。'; return }
+    if (job.kind !== 'analyze') { analysisJobStatus.value = ''; analysisState.value = '该编号不是分析任务。'; return }
+    analysisJobStatus.value = job.state
     if (job.state === 'SUCCEEDED') {
       if (recovered) {
         const context = job.context
@@ -1196,6 +1295,7 @@ function applyRecoveredAnalysis() {
 }
 async function startAnalysis() {
   if (saving.value) return
+  if (pendingRetries.has(analysisJob.value)) { analysisState.value = '上次重试结果未知，请先重试原请求。'; return }
   if (!uploadedId.value || analysisBusy.value || !topic.value.trim()) { analysisState.value = '请先上传素材并填写主题。'; return }
   const body = JSON.stringify({ uploadId: uploadedId.value, topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, useLocalModel: useLocalModel.value })
   if (pendingAnalysis && pendingAnalysis.body !== body) { analysisState.value = '上次提交结果未知，请恢复原目标后重试。'; return }
@@ -1220,6 +1320,28 @@ async function startAnalysis() {
     if (generation === analysisGeneration) analysisState.value = e instanceof TypeError ? '提交结果未知，请直接重试当前目标。' : (e as Error).message
   } finally { analysisBusy.value = false }
 }
+async function retryAnalysis() {
+  const jobId = analysisJob.value
+  if (!jobId || analysisBusy.value || saving.value || !['FAILED', 'CANCELLED'].includes(analysisJobStatus.value)) return
+  if (pendingAnalysis) { analysisState.value = '上次提交结果未知，请先重试原请求。'; return }
+  analysisBusy.value = true
+  const generation = ++analysisGeneration
+  window.clearTimeout(analysisTimer)
+  try {
+    const newId = await submitRetry(jobId, '{}')
+    if (generation !== analysisGeneration || analysisJob.value !== jobId) return
+    analysisJob.value = newId
+    restoreJobId.value = newId
+    recoveredAnalysis.value = null
+    recoveringJob = true
+    analysisInputSnapshot = inputVersion
+    rememberAnalysis(newId)
+    await pollAnalysis(newId, generation, analysisInputSnapshot, true)
+  } catch (e) {
+    if (generation === analysisGeneration) analysisState.value = e instanceof TypeError ? '重试结果未知，请再次点击重试。' : (e as Error).message
+  } finally { analysisBusy.value = false }
+}
+
 async function cancelAnalysis() {
   if (!analysisJob.value) return
   const generation = analysisGeneration
@@ -1228,6 +1350,7 @@ async function cancelAnalysis() {
   if (!response?.ok) { analysisState.value = '取消失败，请刷新状态。'; return }
   analysisGeneration++
   window.clearTimeout(analysisTimer)
+  analysisJobStatus.value = 'CANCELLED'
   analysisState.value = '任务已取消，正在运行的处理可能仍需时间退出。'
 }
 function showContext(candidate: Candidate): Sentence[] {
@@ -1350,7 +1473,7 @@ async function submit() {
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration" :disabled="!!localProject"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" :readonly="!!localProject" maxlength="200" placeholder="例如：阴天"></div></div>
       <label v-if="rerankConfigured" class="consent"><input v-model="useLocalModel" type="checkbox" :disabled="busy || analysisBusy || saving">允许本机模型服务重排候选</label><p v-if="rerankConfigured" class="hint">启用后会向本机模型服务发送候选原文及上下文；请先确认该服务没有转发到外部。后台执行器也须配置同一模型。</p>
       <button v-if="localProject && !editingIntent" type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="beginIntentEdit">更改项目目标</button><div v-if="localProject && editingIntent" class="intent-editor"><p class="hint">更新后可复用原片与转写，需要重新选择片段并保存。</p><label for="intent-topic">新主题</label><input id="intent-topic" v-model="intentTopic" maxlength="200"><div class="row"><div><label for="intent-duration">新目标时长</label><select id="intent-duration" v-model.number="intentDuration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="intent-keyword">新必含原话</label><input id="intent-keyword" v-model="intentKeyword" maxlength="200"></div></div><p v-if="intentMessage" class="warning" role="status">{{ intentMessage }}</p><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="updateProjectIntent">确认更新目标</button> <button type="button" class="secondary" :disabled="saving" @click="editingIntent = false">收起</button></div>
-      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button type="button" class="secondary" @click="cancelAnalysis">取消任务</button> <button v-if="recoveredAnalysis" type="button" class="secondary" @click="applyRecoveredAnalysis">载入任务结果</button></div>
+      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy" @click="cancelAnalysis">取消任务</button> <button v-if="['FAILED', 'CANCELLED'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy || saving" @click="retryAnalysis">{{ analysisBusy ? '提交中…' : '重试分析' }}</button> <button v-if="recoveredAnalysis" type="button" class="secondary" @click="applyRecoveredAnalysis">载入任务结果</button></div>
       <label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
@@ -1365,8 +1488,8 @@ async function submit() {
     <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。新项目将在创建 7 天后撤销访问并进入清理。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !selectedRange.valid" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
       <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
     </section>
-    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
-    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob && !exportReady" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><a v-if="exportReady" class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></section>
+    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="retryMediaJob('preview')">{{ previewBusy ? '提交中…' : '重试样片' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
+    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob && !exportReady" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportBusy || exportCancelBusy || saving" @click="retryMediaJob('export')">{{ exportBusy ? '提交中…' : '重试导出' }}</button><a v-if="exportReady" class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
     </template>
   </main>

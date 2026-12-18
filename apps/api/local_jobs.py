@@ -28,6 +28,10 @@ class LocalJobs:
                 request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, job_id TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS job_deduplication (
                 dedupe_key TEXT PRIMARY KEY, job_id TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS job_retries (
+                original_job_id TEXT PRIMARY KEY, retry_job_id TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS job_retry_requests (
+                request_key PRIMARY KEY, original_job_id TEXT NOT NULL, retry_job_id TEXT NOT NULL, request_hash TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS job_executions (
                 job_id TEXT NOT NULL, token TEXT NOT NULL, stopped_at INTEGER,
                 PRIMARY KEY (job_id, token))''')
@@ -103,6 +107,92 @@ class LocalJobs:
             if dedupe_key is not None:
                 db.execute('INSERT OR REPLACE INTO job_deduplication VALUES (?, ?)', (dedupe_key, job_id))
         return job_id
+
+    def retry_source(self, job_id: str, owner_id: str | None = None) -> dict | None:
+        """Private task data for server-side validation; never return it to a client."""
+        require_owner_or_legacy(owner_id)
+        with self.connect() as db:
+            row = db.execute('SELECT kind, payload FROM jobs WHERE id=? AND (? IS NULL OR owner_id=?)',
+                             (job_id, owner_id, owner_id)).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row['payload'])
+        if not isinstance(payload, dict):
+            raise ValueError('INVALID_JOB')
+        return {'kind': row['kind'], 'payload': payload}
+
+    def retry(self, job_id: str, request_key: str, expected: dict, owner_id: str | None = None,
+              dedupe_key: str | None = None, reusable=None, request_context: dict | None = None) -> str:
+        """Create one successor for a terminal, fully stopped job under the job write lock."""
+        require_owner_or_legacy(owner_id)
+        if not isinstance(expected, dict) or not isinstance(expected.get('payload'), dict):
+            raise ValueError('INVALID_JOB')
+        key = scoped_key(request_key, owner_id, 'job-retry')
+        if key is None:
+            raise ValueError('Invalid key')
+        if request_context is not None and not isinstance(request_context, dict):
+            raise ValueError('INVALID_JOB')
+        context_hash = hashlib.sha256(json.dumps(request_context or {}, ensure_ascii=False, sort_keys=True,
+                                                 separators=(',', ':')).encode('utf-8')).hexdigest()
+        payload = expected['payload']
+        kind = expected.get('kind')
+        if kind not in ('analyze', 'preview', 'export'):
+            raise ValueError('INVALID_JOB')
+        project_id = payload.get('projectId') if kind in ('preview', 'export') else None
+        suffix = ':' + project_id if valid_owner(project_id) else ''
+        dedupe = scoped_key(dedupe_key, owner_id, 'job-deduplication:' + str(kind) + suffix)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            original = db.execute('SELECT * FROM jobs WHERE id=? AND (? IS NULL OR owner_id=?)',
+                                  (job_id, owner_id, owner_id)).fetchone()
+            if original is None:
+                raise ValueError('JOB_NOT_FOUND')
+            if original['owner_id'] != owner_id or original['kind'] != kind or json.loads(original['payload']) != payload:
+                raise ValueError('INVALID_JOB')
+            request = db.execute('SELECT original_job_id, retry_job_id, request_hash FROM job_retry_requests WHERE request_key=?',
+                                 (key,)).fetchone()
+            if request and (request['original_job_id'] != job_id or request['request_hash'] != context_hash):
+                raise ValueError('IDEMPOTENCY_CONFLICT')
+            if original['state'] not in ('FAILED', 'CANCELLED'):
+                raise ValueError('JOB_NOT_RETRYABLE')
+            previous = db.execute('SELECT retry_job_id FROM job_retries WHERE original_job_id=?', (job_id,)).fetchone()
+            if request and not previous:
+                raise ValueError('INVALID_JOB')
+            if request or previous:
+                retry_id = request['retry_job_id'] if request else previous['retry_job_id']
+                successor = db.execute('SELECT owner_id FROM jobs WHERE id=?', (retry_id,)).fetchone()
+                if successor is None or successor['owner_id'] != owner_id or (previous and previous['retry_job_id'] != retry_id):
+                    raise ValueError('INVALID_JOB')
+                if request is None:
+                    db.execute('INSERT INTO job_retry_requests VALUES (?, ?, ?, ?)', (key, job_id, retry_id, context_hash))
+                return retry_id
+            if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
+                          (job_id,)).fetchone():
+                raise ValueError('EXECUTION_NOT_STOPPED')
+            retry_id = None
+            if dedupe is not None:
+                existing = db.execute('SELECT j.* FROM job_deduplication d JOIN jobs j ON j.id=d.job_id '
+                                      'WHERE d.dedupe_key=?', (dedupe,)).fetchone()
+                if existing and (existing['owner_id'] != owner_id or existing['kind'] != kind or
+                                 json.loads(existing['payload']) != payload):
+                    raise ValueError('IDEMPOTENCY_CONFLICT')
+                if existing and existing['state'] in ('QUEUED', 'RUNNING', 'SUCCEEDED'):
+                    candidate = dict(existing)
+                    candidate['result'] = json.loads(candidate['result']) if candidate['result'] else None
+                    if existing['state'] != 'SUCCEEDED' or (reusable is not None and reusable(candidate)):
+                        retry_id = existing['id']
+                    else:
+                        db.execute("UPDATE jobs SET state='FAILED', stage='failed', result=? WHERE id=? AND state='SUCCEEDED'",
+                                   (json.dumps({'stage': 'artifact_missing'}), existing['id']))
+            if retry_id is None:
+                retry_id = uuid.uuid4().hex
+                db.execute('INSERT INTO jobs (id,kind,payload,state,owner_id) VALUES (?,?,?,?,?)',
+                           (retry_id, kind, original['payload'], 'QUEUED', owner_id))
+                if dedupe is not None:
+                    db.execute('INSERT OR REPLACE INTO job_deduplication VALUES (?, ?)', (dedupe, retry_id))
+            db.execute('INSERT INTO job_retries VALUES (?, ?)', (job_id, retry_id))
+            db.execute('INSERT INTO job_retry_requests VALUES (?, ?, ?, ?)', (key, job_id, retry_id, context_hash))
+            return retry_id
 
     def owned_by(self, job_id: str, owner_id: str) -> bool:
         if not valid_owner(job_id) or not valid_owner(owner_id):
@@ -243,6 +333,8 @@ class LocalJobs:
                               (row['id'],)).fetchone():
                     return False
             for row in rows:
+                for table in ('job_retries', 'job_retry_requests'):
+                    db.execute(f'DELETE FROM {table} WHERE original_job_id=? OR retry_job_id=?', (row['id'], row['id']))
                 for table in ('job_requests', 'job_deduplication', 'job_executions'):
                     db.execute(f'DELETE FROM {table} WHERE job_id=?', (row['id'],))
                 db.execute('DELETE FROM jobs WHERE id=?', (row['id'],))
@@ -282,6 +374,8 @@ class LocalJobs:
                               (row['id'],)).fetchone():
                     return False
             for row in rows:
+                for table in ('job_retries', 'job_retry_requests'):
+                    db.execute(f'DELETE FROM {table} WHERE original_job_id=? OR retry_job_id=?', (row['id'], row['id']))
                 for table in ('job_requests', 'job_deduplication', 'job_executions'):
                     db.execute(f'DELETE FROM {table} WHERE job_id=?', (row['id'],))
                 db.execute('DELETE FROM jobs WHERE id=?', (row['id'],))

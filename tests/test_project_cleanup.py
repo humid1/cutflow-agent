@@ -76,6 +76,19 @@ class ProjectCleanupTest(unittest.TestCase):
         self.assertTrue(self.revisions.project_deleting(project_id))
         self.assertTrue(self.cleanup())
 
+    def test_project_cleanup_removes_retry_relationships(self):
+        job = self.jobs.create('preview', {'projectId': self.project['id']})
+        self.assertTrue(self.jobs.cancel(job))
+        retry = self.jobs.retry(job, 'retry', self.jobs.retry_source(job))
+        self.assertNotEqual(job, retry)
+        self.revisions.begin_deletion(self.project['id'])
+        self.assertTrue(self.cleanup())
+        self.assertIsNone(self.jobs.get(job))
+        self.assertIsNone(self.jobs.get(retry))
+        with self.jobs.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM job_retries').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM job_retry_requests').fetchone()[0], 0)
+
     def test_multiple_attempts_must_all_acknowledge_even_after_lease_expiry(self):
         job = self.jobs.create('preview', {'projectId': self.project['id']})
         first = self.jobs.claim()

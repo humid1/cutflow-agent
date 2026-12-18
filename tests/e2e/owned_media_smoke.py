@@ -76,9 +76,22 @@ def run() -> dict:
                 if job['state'] != 'SUCCEEDED':
                     raise RuntimeError(f"{job['kind']} failed: {job['result']}")
             preview = call(first, 'POST', base + '/previews', headers={'Idempotency-Key': 'owned-smoke-preview'}, json=version)
+            call(first, 'POST', f"/api/local/jobs/{preview['jobId']}/cancel")
+            retry_url = f"/api/local/jobs/{preview['jobId']}/retry"
+            preview = call(first, 'POST', retry_url, headers={'Idempotency-Key': 'owned-smoke-preview-retry'}, json={})
+            repeated = call(first, 'POST', retry_url, headers={'Idempotency-Key': 'owned-smoke-preview-retry-again'}, json={})
+            if repeated != preview or second.post(retry_url, headers={'Idempotency-Key': 'foreign-retry'}, json={}).status_code != 404:
+                raise RuntimeError('Preview retry deduplication or ownership failed')
             execute(preview['jobId'])
             export = call(first, 'POST', base + '/exports', headers={'Idempotency-Key': 'owned-smoke-export'},
                           json={**version, 'previewJobId': preview['jobId'], 'confirmed': True})
+            call(first, 'POST', f"/api/local/jobs/{export['jobId']}/cancel")
+            retry_url = f"/api/local/jobs/{export['jobId']}/retry"
+            confirmation = {'previewJobId': preview['jobId'], 'confirmed': True}
+            export = call(first, 'POST', retry_url, headers={'Idempotency-Key': 'owned-smoke-export-retry'}, json=confirmation)
+            repeated = call(first, 'POST', retry_url, headers={'Idempotency-Key': 'owned-smoke-export-retry'}, json=confirmation)
+            if repeated != export:
+                raise RuntimeError('Export retry idempotency failed')
             execute(export['jobId'])
             media_url = f"/api/local/jobs/{export['jobId']}/media"
             media = first.get(media_url, headers={'Range': 'bytes=0-31'})
@@ -97,7 +110,7 @@ def run() -> dict:
                     api.app.state.jobs.get(export['jobId']) is not None or any(api.app.state.artifact_dir.iterdir())):
                 raise RuntimeError('Known managed files or task records remain after cleanup')
             return {'sourceDurationMs': 60000, 'candidateCount': len(plan['candidates']),
-                    'preview': 'SUCCEEDED', 'export': 'SUCCEEDED', 'rangeStatus': media.status_code,
+                    'previewRetry': 'SUCCEEDED', 'exportRetry': 'SUCCEEDED', 'rangeStatus': media.status_code,
                     'crossAccount': 'DENIED', 'cleanup': receipts[0]['state']}
 
 

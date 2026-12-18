@@ -191,6 +191,25 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(self.client_b.get('/api/local/projects').json()['projects'], [])
         self.assertEqual(self.client_a.get(f'/api/local/projects/{project_id}').status_code, 200)
 
+    def test_project_availability_respects_owner_and_lifecycle(self):
+        project = self.create_project(self.client_a, 'availability')
+        url = f"/api/local/projects/{project['id']}/availability"
+        live = self.client_a.get(url)
+        self.assertEqual(live.status_code, 204)
+        self.assertEqual(live.content, b'')
+        self.assertEqual(live.headers['Cache-Control'], 'no-store')
+        self.assertEqual(self.client_b.get(url).status_code, 404)
+        self.assertEqual(self.client_a.get('/api/local/projects/' + 'f' * 32 + '/availability').status_code, 404)
+        with api.app.state.revisions.connect() as db:
+            db.execute('UPDATE projects SET expires_at=unixepoch()-1 WHERE id=?', (project['id'],))
+        self.assertEqual(self.client_a.get(url).status_code, 404)
+        another = self.create_project(self.client_a, 'availability-delete')
+        deleted_url = f"/api/local/projects/{another['id']}/availability"
+        self.assertEqual(self.client_a.get(deleted_url).status_code, 204)
+        self.assertEqual(self.client_a.delete(f"/api/local/projects/{another['id']}",
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        self.assertEqual(self.client_a.get(deleted_url).status_code, 404)
+
     def test_owner_scoped_jobs_media_cancel_and_deletion_receipts(self):
         data = b'video'
         upload = self.client_a.post('/api/local/uploads', json={'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()['id']
@@ -519,6 +538,118 @@ class OwnedApiTest(unittest.TestCase):
             thread.join(10)
             listener.close()
         self.assertFalse(thread.is_alive())
+
+    def _retry_fixture(self):
+        data = b'retry test video'
+        upload = self.client_a.post('/api/local/uploads', json={
+            'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()['id']
+        self.client_a.patch(f'/api/local/uploads/{upload}', headers={
+            'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}, content=data)
+        self.client_a.post(f'/api/local/uploads/{upload}/finish')
+        project = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'retry-project'}, json={
+            'durationMs': 45000, 'uploadId': upload, 'topic': '窗边布光', 'requiredKeyword': '阴天',
+            'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天窗边布光'}],
+            'cues': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天窗边布光'}]}).json()
+        base = f"/api/local/projects/{project['id']}"
+        saved = self.client_a.post(base + '/revisions', headers={'Idempotency-Key': 'retry-save'}, json={
+            'intentId': project['intentId'], 'baseRevision': 0, 'firstSentenceId': 's1', 'lastSentenceId': 's1',
+            'layout': 'contain', 'captionOverrides': []})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        return upload, project, base
+
+    def test_retry_analysis_checks_owner_stopped_execution_and_context(self):
+        upload, project, _ = self._retry_fixture()
+        api.app.state.model = Path(self.tmp.name)
+        body = {'uploadId': upload, 'topic': '窗边布光', 'targetSec': 45, 'requiredKeyword': '阴天'}
+        response = self.client_a.post('/api/local/analyses', headers={'Idempotency-Key': 'analysis'}, json=body)
+        self.assertEqual(response.status_code, 202, response.text)
+        job = response.json()['jobId']
+        attempt = api.app.state.jobs.claim(kind='analyze')
+        self.assertEqual(self.client_a.post(f'/api/local/jobs/{job}/cancel').status_code, 200)
+        url = f'/api/local/jobs/{job}/retry'
+        self.assertEqual(self.client_b.post(url, headers={'Idempotency-Key': 'retry'}, json={}).status_code, 404)
+        blocked = self.client_a.post(url, headers={'Idempotency-Key': 'retry'}, json={})
+        self.assertEqual(blocked.status_code, 409)
+        self.assertEqual(blocked.json()['detail']['code'], 'EXECUTION_NOT_STOPPED')
+        self.assertTrue(api.app.state.jobs.acknowledge_stopped(job, attempt['token']))
+        retry = self.client_a.post(url, headers={'Idempotency-Key': 'retry'}, json={})
+        self.assertEqual(retry.status_code, 202, retry.text)
+        new_id = retry.json()['jobId']
+        self.assertNotEqual(new_id, job)
+        self.assertEqual(self.client_a.post(url, headers={'Idempotency-Key': 'retry'}, json={}).json()['jobId'], new_id)
+        self.assertEqual(self.client_a.post(url, headers={'Idempotency-Key': 'other'}, json={}).json()['jobId'], new_id)
+        self.assertFalse(api.app.state.jobs.finish(job, attempt['token'], {'stale': True}))
+        self.assertEqual(self.client_a.get(f'/api/local/jobs/{new_id}').json()['state'], 'QUEUED')
+        self.assertEqual(self.client_b.get(f'/api/local/jobs/{new_id}').status_code, 404)
+        self.assertEqual(self.client_a.delete(f"/api/local/projects/{project['id']}",
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        self.assertEqual(self.client_a.post(url, headers={'Idempotency-Key': 'retry'}, json={}).status_code, 404)
+
+    def test_retry_preview_rejects_stale_revision_and_reuses_one_successor(self):
+        _, project, base = self._retry_fixture()
+        version = {'intentId': project['intentId'], 'revision': 1}
+        created = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'preview'}, json=version)
+        self.assertEqual(created.status_code, 202)
+        job = created.json()['jobId']
+        attempt = api.app.state.jobs.claim(kind='preview')
+        self.assertTrue(api.app.state.jobs.fail(job, attempt['token'], 'render'))
+        self.assertTrue(api.app.state.jobs.acknowledge_stopped(job, attempt['token']))
+        url = f'/api/local/jobs/{job}/retry'
+        other = self.login(self.a)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda pair: pair[0].post(url, headers={'Idempotency-Key': pair[1]}, json={}),
+                                      [(self.client_a, 'retry-1'), (other, 'retry-2')]))
+        self.assertEqual([r.status_code for r in responses], [202, 202])
+        self.assertEqual(responses[0].json(), responses[1].json())
+        self.assertEqual(self.client_b.post(url, headers={'Idempotency-Key': 'retry-b'}, json={}).status_code, 404)
+        saved = self.client_a.post(base + '/revisions', headers={'Idempotency-Key': 'second-revision'}, json={
+            'intentId': project['intentId'], 'baseRevision': 1, 'firstSentenceId': 's1', 'lastSentenceId': 's1',
+            'layout': 'cover', 'captionOverrides': []})
+        self.assertEqual(saved.status_code, 200)
+        stale = self.client_a.post(url, headers={'Idempotency-Key': 'retry-1'}, json={})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json()['detail']['code'], 'REVISION_CONFLICT')
+
+    def test_retry_export_requires_confirmation_valid_preview_and_deduplicates(self):
+        _, project, base = self._retry_fixture()
+        version = {'intentId': project['intentId'], 'revision': 1}
+        def completed_preview(key):
+            response = self.client_a.post(base + '/previews', headers={'Idempotency-Key': key}, json=version)
+            self.assertEqual(response.status_code, 202)
+            job_id = response.json()['jobId']
+            claim = api.app.state.jobs.claim(kind='preview')
+            self.assertEqual(claim['id'], job_id)
+            name = f"{job_id}-{claim['token']}.mp4"
+            (api.app.state.artifact_dir / name).write_bytes(b'preview')
+            self.assertTrue(api.app.state.jobs.finish(job_id, claim['token'],
+                            {'projectId': project['id'], 'revision': 1, 'artifact': name}))
+            self.assertTrue(api.app.state.jobs.acknowledge_stopped(job_id, claim['token']))
+            return job_id
+        preview = completed_preview('preview-one')
+        response = self.client_a.post(base + '/exports', headers={'Idempotency-Key': 'export'},
+                                      json={**version, 'previewJobId': preview, 'confirmed': True})
+        self.assertEqual(response.status_code, 202, response.text)
+        job = response.json()['jobId']
+        self.assertEqual(self.client_a.post(f'/api/local/jobs/{job}/cancel').status_code, 200)
+        url = f'/api/local/jobs/{job}/retry'
+        self.assertEqual(self.client_a.post(url, headers={'Idempotency-Key': 'retry'}, json={}).status_code, 422)
+        bad = self.client_a.post(url, headers={'Idempotency-Key': 'retry'},
+                                 json={'confirmed': True, 'previewJobId': 'f' * 32})
+        self.assertEqual(bad.status_code, 409)
+        retry_body = {'confirmed': True, 'previewJobId': preview}
+        retry = self.client_a.post(url, headers={'Idempotency-Key': 'retry'}, json=retry_body)
+        self.assertEqual(retry.status_code, 202, retry.text)
+        new_id = retry.json()['jobId']
+        self.assertEqual(self.client_a.post(url, headers={'Idempotency-Key': 'retry'}, json=retry_body).json()['jobId'], new_id)
+        duplicate = self.client_a.post(base + '/exports', headers={'Idempotency-Key': 'new-export'},
+                                       json={**version, 'previewJobId': preview, 'confirmed': True})
+        self.assertEqual(duplicate.json()['jobId'], new_id)
+        another_preview = completed_preview('preview-two')
+        conflict = self.client_a.post(url, headers={'Idempotency-Key': 'retry'},
+                                      json={'confirmed': True, 'previewJobId': another_preview})
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()['detail']['code'], 'IDEMPOTENCY_CONFLICT')
+        self.assertEqual(self.client_b.post(url, headers={'Idempotency-Key': 'retry'}, json=retry_body).status_code, 404)
 
     def test_revoked_session_and_deactivated_account_lose_access(self):
         invite = self.auth.issue_invitation(self.b)

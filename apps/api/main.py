@@ -172,6 +172,11 @@ class LocalPreviewRequest(BaseModel):
     revision: int = Field(gt=0)
 
 
+class LocalRetryRequest(BaseModel):
+    confirmed: bool = False
+    previewJobId: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class LocalExportRequest(LocalPreviewRequest):
     previewJobId: str
     confirmed: bool
@@ -484,6 +489,13 @@ def get_local_project(project_id: str, http_request: Request):
     return project
 
 
+@app.get('/api/local/projects/{project_id}/availability', status_code=204)
+def get_local_project_availability(project_id: str, http_request: Request):
+    if not revision_store().project_active(project_id, owner_of(http_request)):
+        raise HTTPException(status_code=404, detail='Project not found')
+    return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+
+
 @app.get('/api/local/projects/{project_id}/jobs')
 def get_local_project_jobs(project_id: str, http_request: Request):
     owner = owner_of(http_request)
@@ -640,6 +652,68 @@ def cancel_local_job(job_id: str, http_request: Request):
     if not job_store().cancel(job_id, owner):
         raise HTTPException(status_code=409, detail='Job cannot be cancelled')
     return {'state': 'CANCELLED'}
+
+
+@app.post('/api/local/jobs/{job_id}/retry', status_code=202)
+def retry_local_job(job_id: str, request: LocalRetryRequest, http_request: Request,
+                    idempotency_key: str = Header(min_length=1, max_length=128)):
+    owner = owner_of(http_request)
+    accessible_job(job_id, owner)
+    store = job_store()
+    try:
+        original = store.retry_source(job_id, owner)
+        if original is None:
+            raise HTTPException(status_code=404, detail={'code': 'JOB_NOT_FOUND'})
+        kind, payload = original['kind'], original['payload']
+        context = request.model_dump()
+        if kind == 'analyze':
+            if request.confirmed or request.previewJobId is not None:
+                raise HTTPException(status_code=422, detail={'code': 'INVALID_RETRY_REQUEST'})
+            upload_id = payload.get('uploadId')
+            if not isinstance(upload_id, str) or not upload_id:
+                raise ValueError('INVALID_JOB')
+            if app.state.model is None or not app.state.model.is_dir():
+                raise HTTPException(status_code=503, detail='Local model is not configured')
+            def retry_analysis():
+                source = upload_store().completed_path(upload_id, owner)
+                if payload.get('source') != str(source) or payload.get('model') != str(app.state.model):
+                    raise ValueError('JOB_CONTEXT_CHANGED')
+                return store.retry(job_id, idempotency_key, original, owner, request_context=context)
+            retry_id = (app.state.revisions.with_available_upload(upload_id, retry_analysis)
+                        if app.state.revisions is not None else retry_analysis())
+        elif kind in ('preview', 'export'):
+            project_id, intent, revision = payload.get('projectId'), payload.get('intentId'), payload.get('revision')
+            if not isinstance(project_id, str) or not isinstance(intent, str) or type(revision) is not int or revision <= 0:
+                raise ValueError('INVALID_JOB')
+            if kind == 'export' and (not request.confirmed or not request.previewJobId):
+                raise HTTPException(status_code=422, detail={'code': 'CONFIRMATION_REQUIRED'})
+            if kind == 'preview' and (request.confirmed or request.previewJobId is not None):
+                raise HTTPException(status_code=422, detail={'code': 'INVALID_RETRY_REQUEST'})
+            def retry_render(upload_id, document):
+                source = upload_store().completed_path(upload_id, owner)
+                if payload.get('source') != str(source) or payload.get('document') != document:
+                    raise ValueError('JOB_CONTEXT_CHANGED')
+                dedupe = None
+                if kind == 'export':
+                    preview = store.get(request.previewJobId, owner)
+                    if (not preview or preview['kind'] != 'preview' or preview['state'] != 'SUCCEEDED'
+                            or not isinstance(preview['result'], dict) or preview['result'].get('projectId') != project_id
+                            or preview['result'].get('revision') != revision or local_media_path(preview) is None):
+                        raise Conflict('PREVIEW_MISMATCH')
+                    dedupe = f'export:{project_id}:{revision}:portrait-v1'
+                return store.retry(job_id, idempotency_key, original, owner, dedupe_key=dedupe,
+                                   reusable=lambda job: local_media_path(job) is not None, request_context=context)
+            retry_id = revision_store().with_current_revision(project_id, intent, revision, retry_render, owner)
+        else:
+            raise ValueError('INVALID_JOB')
+        return {'jobId': retry_id}
+    except Conflict as exc:
+        raise conflict_http_error(exc) from exc
+    except UploadError as exc:
+        raise upload_http_error(exc) from exc
+    except ValueError as exc:
+        code = str(exc)
+        raise HTTPException(status_code=404 if code == 'JOB_NOT_FOUND' else 409, detail={'code': code}) from exc
 
 
 @app.post('/api/local/projects/{project_id}/previews', status_code=202)

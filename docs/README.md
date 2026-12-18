@@ -24,6 +24,8 @@
 
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
+任务进展：[本机任务重试基础](job-retry-implementation.md)。
+
 ## 立项时优先验证
 
 | 当前假设 | 需要的证据 | 推翻后的选择 |

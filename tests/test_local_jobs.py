@@ -1,5 +1,7 @@
 import importlib.util
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 import tempfile
 import unittest
@@ -16,6 +18,81 @@ class LocalJobsTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.jobs = module.LocalJobs(Path(self.tmp.name) / 'jobs.sqlite')
+
+    def test_retry_is_idempotent_across_concurrent_requests_and_fenced_until_stopped(self):
+        owner, other = 'a' * 32, 'b' * 32
+        job = self.jobs.create('analyze', {'uploadId': 'c' * 32}, owner_id=owner)
+        claim = self.jobs.claim()
+        self.assertTrue(self.jobs.cancel(job, owner))
+        expected = self.jobs.retry_source(job, owner)
+        self.assertIsNone(self.jobs.retry_source(job, other))
+        with self.assertRaisesRegex(ValueError, 'JOB_NOT_FOUND'):
+            self.jobs.retry(job, 'key', expected, other)
+        with self.assertRaisesRegex(ValueError, 'EXECUTION_NOT_STOPPED'):
+            self.jobs.retry(job, 'key', expected, owner)
+        self.assertFalse(self.jobs.finish(job, claim['token'], {'ok': True}))
+        self.assertTrue(self.jobs.acknowledge_stopped(job, claim['token']))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            retries = list(pool.map(lambda key: self.jobs.retry(job, key, expected, owner), ['a', 'b', 'a', 'c']))
+        self.assertEqual(len(set(retries)), 1)
+        self.assertNotEqual(job, retries[0])
+        self.assertEqual(self.jobs.get(retries[0], owner)['state'], 'QUEUED')
+        self.assertIsNone(self.jobs.get(retries[0], other))
+        self.assertEqual(self.jobs.retry(job, 'a', expected, owner), retries[0])
+        with self.assertRaisesRegex(ValueError, 'INVALID_JOB'):
+            self.jobs.retry(job, 'new', {'kind': 'analyze', 'payload': {}}, owner)
+        other_job = self.jobs.create('analyze', {'uploadId': 'd' * 32}, owner_id=owner)
+        self.assertTrue(self.jobs.cancel(other_job, owner))
+        with self.assertRaisesRegex(ValueError, 'IDEMPOTENCY_CONFLICT'):
+            self.jobs.retry(other_job, 'a', self.jobs.retry_source(other_job, owner), owner)
+        self.assertTrue(self.jobs.cancel(retries[0], owner))
+        chained = self.jobs.retry(retries[0], 'chain', self.jobs.retry_source(retries[0], owner), owner)
+        self.assertNotIn(chained, (job, retries[0]))
+
+    def test_retry_request_body_is_bound_to_idempotency_key(self):
+        owner = 'a' * 32
+        job = self.jobs.create('preview', {'projectId': 'c' * 32}, owner_id=owner)
+        self.assertTrue(self.jobs.cancel(job, owner))
+        expected = self.jobs.retry_source(job, owner)
+        first = self.jobs.retry(job, 'key', expected, owner, request_context={'previewJobId': 'one'})
+        self.assertEqual(self.jobs.retry(job, 'key', expected, owner, request_context={'previewJobId': 'one'}), first)
+        with self.assertRaisesRegex(ValueError, 'IDEMPOTENCY_CONFLICT'):
+            self.jobs.retry(job, 'key', expected, owner, request_context={'previewJobId': 'two'})
+        self.assertEqual(self.jobs.retry(job, 'other-key', expected, owner,
+                                         request_context={'previewJobId': 'two'}), first)
+        with self.assertRaisesRegex(ValueError, 'JOB_NOT_RETRYABLE'):
+            self.jobs.retry(first, 'active', self.jobs.retry_source(first, owner), owner)
+
+    def test_retry_is_deduplicated_across_processes(self):
+        owner = 'a' * 32
+        job = self.jobs.create('analyze', {'uploadId': 'c' * 32}, owner_id=owner)
+        self.assertTrue(self.jobs.cancel(job, owner))
+        script = (
+            'import sys; from apps.api.local_jobs import LocalJobs; '
+            'store=LocalJobs(sys.argv[1]); job,owner,key=sys.argv[2:]; '
+            'print(store.retry(job,key,store.retry_source(job,owner),owner))'
+        )
+        processes = [subprocess.Popen([sys.executable, '-c', script, str(self.jobs.database), job, owner, str(key)],
+                                      cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) for key in range(4)]
+        results = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 0, stderr)
+            results.append(stdout.strip())
+        self.assertEqual(len(set(results)), 1)
+        self.assertEqual(self.jobs.get(results[0], owner)['state'], 'QUEUED')
+
+    def test_retry_export_reuses_concurrent_deduplicated_successor(self):
+        owner, project = 'a' * 32, 'c' * 32
+        payload = {'projectId': project, 'intentId': 'd' * 32, 'revision': 1}
+        dedupe = f'export:{project}:1:portrait-v1'
+        original = self.jobs.create('export', payload, dedupe_key=dedupe, owner_id=owner)
+        self.assertTrue(self.jobs.cancel(original, owner))
+        replacement = self.jobs.create('export', payload, dedupe_key=dedupe, owner_id=owner)
+        result = self.jobs.retry(original, 'retry', self.jobs.retry_source(original, owner), owner, dedupe_key=dedupe)
+        self.assertEqual(result, replacement)
+        self.assertEqual(self.jobs.create('export', payload, dedupe_key=dedupe, owner_id=owner), replacement)
 
     def test_concurrent_claim_and_reopen(self):
         job_id = self.jobs.create('analyze', {'assetId': 'a1'})
