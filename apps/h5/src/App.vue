@@ -69,7 +69,7 @@ const selectedRange = computed(() => {
 const validation = ref('')
 const validationError = ref('')
 const validating = ref(false)
-const localProject = ref<{ id: string; intentId: string; revision: number; hasCurrentRevision: boolean } | null>(null)
+const localProject = ref<{ id: string; intentId: string; revision: number; hasCurrentRevision: boolean; expiresAt?: number | null } | null>(null)
 const editingIntent = ref(false)
 const intentTopic = ref('')
 const intentKeyword = ref('')
@@ -110,10 +110,11 @@ const exportJob = ref('')
 const exportRevision = ref(0)
 const exportState = ref('')
 const exportReady = ref(false)
+const exportPlaybackError = ref(false)
 const exportBusy = ref(false)
 const exportJobStatus = ref('')
 const exportCancelBusy = ref(false)
-watch(exportJob, () => { exportJobStatus.value = '' }, { flush: 'sync' })
+watch(exportJob, () => { exportJobStatus.value = ''; exportPlaybackError.value = false }, { flush: 'sync' })
 let exportGeneration = 0
 let exportTimer: number | undefined
 let pendingExport: { key: string; body: string } | null = null
@@ -505,6 +506,13 @@ function expiryLabel(expiresAt: number | null) {
   return expiresAt ? `到期：${new Date(expiresAt * 1000).toLocaleString()}` : '旧项目未启用自动到期'
 }
 
+function exportConfirmation(revision: number, expiresAt: number | null | undefined, retry = false) {
+  const duration = selectedRange.value.durationMs
+  const durationText = duration === undefined ? '时长未知，请重新读取项目' : `时长 ${secondsText(duration)} 秒`
+  const expiry = expiresAt === undefined ? '到期时间请在项目列表查看' : expiryLabel(expiresAt)
+  return `确认${retry ? '重试' : ''}导出第 ${revision} 版？\n${durationText} · 1080×1920\n${expiry}\n成片使用当前样片的内容。`
+}
+
 async function restoreProject() {
   if (!restoreId.value.trim() || saving.value || uploadBusy.value || analysisBusy.value) return
   saving.value = true
@@ -559,7 +567,7 @@ async function restoreProject() {
     exportState.value = ''
     pendingExport = null
     localProject.value = { id: project.id, intentId: project.intentId, revision: project.revision,
-      hasCurrentRevision: project.hasCurrentRevision }
+      hasCurrentRevision: project.hasCurrentRevision, expiresAt: project.expiresAt }
     editingIntent.value = false
     selectedFile.value = null
     if (videoFileInput.value) videoFileInput.value.value = ''
@@ -1021,10 +1029,11 @@ async function pollExport(jobId: string, generation: number, revision: number) {
     if (job.state === 'SUCCEEDED') {
       const media = await apiFetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
       if (generation !== exportGeneration) return
-      if (!media.ok) { exportState.value = '成片文件无法读取，请重新导出。'; return }
+      if (!media.ok) { exportReady.value = false; exportState.value = '成片文件无法读取，请重新导出。'; return }
       exportReady.value = true; exportState.value = `第 ${revision} 版导出完成。`; return
     }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') {
+      exportReady.value = false
       exportState.value = job.result?.stage === 'artifact_missing' ? '之前的成片文件已丢失，请重新导出。' : `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`
       return
     }
@@ -1041,7 +1050,7 @@ async function requestExport() {
   if (pendingRetries.has(exportJob.value)) { exportState.value = '上次重试结果未知，请先重试原请求。'; return }
   if (pendingIntent?.projectId === project.id) { exportState.value = '目标更新结果未知，请先重试目标更新。'; return }
   if (savedEditVersion !== editVersion) { exportState.value = '请先保存当前编辑并生成样片。'; return }
-  if (!window.confirm(`确认导出第 ${project.revision} 版？成片为 1080×1920，使用当前样片的内容。`)) return
+  if (!window.confirm(exportConfirmation(project.revision, project.expiresAt))) return
   const body = JSON.stringify({ intentId: project.intentId, revision: project.revision, previewJobId: previewJob.value, confirmed: true })
   if (pendingExport && pendingExport.body !== body) { exportState.value = '上次导出请求结果未知，请先恢复原版本后重试。'; return }
   pendingExport ??= { key: crypto.randomUUID(), body }
@@ -1167,7 +1176,7 @@ async function retryMediaJob(kind: 'preview' | 'export') {
   if (kind === 'export' && (!previewReady.value || !previewJob.value || exportRevision.value !== project.revision)) {
     state.value = '请先生成并确认当前版本的样片。'; return
   }
-  if (kind === 'export' && !window.confirm(`确认重试第 ${project.revision} 版导出？成片将使用当前样片。`)) return
+  if (kind === 'export' && !window.confirm(exportConfirmation(project.revision, project.expiresAt, true))) return
   const body = kind === 'export' ? JSON.stringify({ confirmed: true, previewJobId: previewJob.value }) : '{}'
   busy.value = true
   const generation = kind === 'preview' ? ++previewGeneration : ++exportGeneration
@@ -1504,7 +1513,7 @@ async function submit() {
       <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
     </section>
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="retryMediaJob('preview')">{{ previewBusy ? '提交中…' : '重试样片' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
-    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob && !exportReady" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportBusy || exportCancelBusy || saving" @click="retryMediaJob('export')">{{ exportBusy ? '提交中…' : '重试导出' }}</button><a v-if="exportReady" class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></section>
+    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportBusy || exportCancelBusy || saving" @click="retryMediaJob('export')">{{ exportBusy ? '提交中…' : '重试导出' }}</button><template v-if="exportReady"><video class="player" :src="`/api/local/jobs/${exportJob}/media`" controls playsinline preload="metadata" :aria-label="`第 ${exportRevision} 版成片播放器`" @error="exportPlaybackError = true" @loadedmetadata="exportPlaybackError = false"></video><p v-if="exportPlaybackError" class="warning" role="status">成片无法播放，请刷新导出状态或在支持的浏览器中打开。</p><a class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></template></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
     </template>
   </main>

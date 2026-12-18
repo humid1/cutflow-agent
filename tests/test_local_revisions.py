@@ -35,6 +35,14 @@ class LocalRevisionsTest(unittest.TestCase):
         self.assertIn('REVISION_CONFLICT', results)
         self.assertEqual(self.store.get(self.project['id'], 1)['edit']['source']['outMs'], 45000)
 
+    def test_creation_and_idempotent_replay_include_actual_expiry(self):
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天'}]
+        created = self.store.create(sentences, [], 45000, '阴天', request_key='expiry-create')
+        repeated = self.store.create(sentences, [], 45000, '阴天', request_key='expiry-create')
+        self.assertEqual(created, repeated)
+        self.assertIsInstance(created['expiresAt'], int)
+        self.assertEqual(created['expiresAt'], self.store.get_project(created['id'])['expiresAt'])
+
     def test_changed_intent_invalidates_old_writer(self):
         new_intent = self.store.change_intent(self.project['id'], self.project['intentId'], '晴天')
         with self.assertRaisesRegex(module.Conflict, 'INTENT_CONFLICT'):

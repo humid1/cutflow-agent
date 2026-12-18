@@ -217,8 +217,43 @@ class MediaTest(unittest.TestCase):
                 info = json.loads(probe.stdout)
                 video = next(s for s in info['streams'] if s['codec_type'] == 'video')
                 self.assertEqual((video['width'], video['height']), dimensions)
+                self.assertEqual(video['sample_aspect_ratio'], '1:1')
                 self.assertTrue(any(s['codec_type'] == 'audio' for s in info['streams']))
                 self.assertAlmostEqual(float(info['format']['duration']), 2, delta=0.1)
+
+    def test_non_square_pixels_preserve_display_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source, output = folder / 'source.mp4', folder / 'preview.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=white:s=320x180:r=30:d=2',
+                            '-f', 'lavfi', '-i', 'sine=duration=2', '-vf', 'setsar=2/1', '-c:v', 'libx264',
+                            '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(source)], check=True)
+            module.render(source, output, {'inMs': 0, 'outMs': 2000, 'layout': 'contain', 'cues': []}, 'preview')
+            probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                                    'stream=width,height,sample_aspect_ratio', '-of', 'json', str(output)],
+                                   check=True, capture_output=True, text=True)
+            video = json.loads(probe.stdout)['streams'][0]
+            self.assertEqual((video['width'], video['height'], video['sample_aspect_ratio']), (540, 960, '1:1'))
+            def brightness(y):
+                return subprocess.run(['ffmpeg', '-v', 'error', '-ss', '1', '-i', str(output), '-frames:v', '1',
+                                       '-vf', f'crop=2:2:268:{y},format=gray', '-f', 'rawvideo', '-'],
+                                      check=True, capture_output=True).stdout[0]
+            self.assertGreater(brightness(480), 200)
+            self.assertLess(brightness(380), 30)
+            from workers.media.quality import check_output
+            check_output(output, 2000, 'preview')
+            invalid = folder / 'non-square-output.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(output), '-vf', 'setsar=2/1',
+                            '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'copy', str(invalid)], check=True)
+            with self.assertRaisesRegex(ValueError, 'failed validation'):
+                check_output(invalid, 2000, 'preview')
+            covered = folder / 'cover.mp4'
+            module.render(source, covered, {'inMs': 0, 'outMs': 2000, 'layout': 'cover', 'cues': []}, 'preview')
+            check_output(covered, 2000, 'preview')
+            pixels = subprocess.run(['ffmpeg', '-v', 'error', '-ss', '1', '-i', str(covered), '-frames:v', '1',
+                                     '-vf', 'crop=2:2:268:20,format=gray', '-f', 'rawvideo', '-'],
+                                    check=True, capture_output=True).stdout
+            self.assertGreater(pixels[0], 200)
 
 
 if __name__ == '__main__':

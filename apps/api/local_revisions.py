@@ -154,7 +154,8 @@ class LocalRevisions:
                         raise Conflict('IDEMPOTENCY_CONFLICT')
                     if upload_id is not None and self._upload_unavailable(db, upload_id):
                         raise Conflict('UPLOAD_UNAVAILABLE')
-                    return {'id': old['project_id'], 'intentId': old['intent_id'], 'revision': 0}
+                    return {'id': old['project_id'], 'intentId': old['intent_id'], 'revision': 0,
+                            'expiresAt': state['expires_at'] if state['expiry_enabled'] else None}
             if upload_id is not None and self._upload_unavailable(db, upload_id):
                 raise Conflict('UPLOAD_UNAVAILABLE')
             db.execute('INSERT INTO projects (id, intent_id, revision, transcript, cues, duration_ms, keyword, topic, target_sec, upload_id, created_at, updated_at, expires_at, expiry_enabled, owner_id) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch(), unixepoch()+?, 1, ?)',
@@ -162,7 +163,8 @@ class LocalRevisions:
                         json.dumps(cues, ensure_ascii=False), duration_ms, keyword, topic, target_sec, upload_id, PROJECT_TTL_SECONDS, owner_id))
             if request_key is not None:
                 db.execute('INSERT INTO project_requests VALUES (?, ?, ?, ?)', (request_key, digest, project_id, intent_id))
-        return {'id': project_id, 'intentId': intent_id, 'revision': 0}
+            expires_at = db.execute('SELECT expires_at FROM projects WHERE id=?', (project_id,)).fetchone()['expires_at']
+        return {'id': project_id, 'intentId': intent_id, 'revision': 0, 'expiresAt': expires_at}
 
     def owned_by(self, project_id: str, owner_id: str) -> bool:
         if not valid_owner(project_id) or not valid_owner(owner_id):

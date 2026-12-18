@@ -27,6 +27,7 @@ def check_output(path: Path, expected_duration_ms: int, quality: str, check_canc
         expected_size = (540, 960) if quality == 'preview' else (1080, 1920)
         if (len(videos) != 1 or len(audios) != 1 or videos[0]['codec_name'] != 'h264'
                 or audios[0]['codec_name'] != 'aac' or (videos[0]['width'], videos[0]['height']) != expected_size
+                or videos[0].get('sample_aspect_ratio') != '1:1'
                 or Fraction(videos[0]['avg_frame_rate']) != 30
                 or not math.isfinite(duration) or abs(duration * 1000 - expected_duration_ms) > 100):
             raise ValueError('Rendered output does not match profile')

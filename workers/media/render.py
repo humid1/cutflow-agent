@@ -87,8 +87,18 @@ def render(source: Path, target: Path, edit: dict, quality: str, check_cancel=No
             raise ValueError('Overlapping subtitles')
     width, height = (540, 960) if quality == 'preview' else (1080, 1920)
     mode = 'decrease' if edit.get('layout', 'contain') == 'contain' else 'increase'
-    fit = f'scale={width}:{height}:force_original_aspect_ratio={mode}'
-    fit += f',pad={width}:{height}:(ow-iw)/2:(oh-ih)/2' if mode == 'decrease' else f',crop={width}:{height}'
+    # Scale according to display aspect ratio (including non-square source pixels),
+    # then mark the output square-pixel before padding or cropping.
+    wider = f'gt(dar,{width}/{height})'
+    if mode == 'decrease':
+        scaled_width = f'if({wider},{width},max(2,trunc({height}*dar/2)*2))'
+        scaled_height = f'if({wider},max(2,trunc({width}/dar/2)*2),{height})'
+        fit = f"scale=w='{scaled_width}':h='{scaled_height}',setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+    else:
+        # Crop in source coordinates first to keep intermediate sizes bounded.
+        cropped_width = f'if({wider},max(2,trunc(ih*{width}/{height}/sar/2)*2),iw)'
+        cropped_height = f'if({wider},ih,max(2,trunc(iw*sar*{height}/{width}/2)*2))'
+        fit = f"crop=w='{cropped_width}':h='{cropped_height}',scale={width}:{height},setsar=1"
     with (nullcontext(str(work_dir)) if work_dir is not None else tempfile.TemporaryDirectory()) as temp:
         subtitle = Path(temp) / 'captions.ass'
         subtitle.write_text(ass_document(cues), encoding='utf-8')
