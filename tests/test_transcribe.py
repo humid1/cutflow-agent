@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -46,6 +47,18 @@ class TranscriptTest(unittest.TestCase):
     def test_missing_model_is_rejected_before_import(self):
         with self.assertRaises(ValueError):
             transcribe.transcribe(Path('input.mp4'), 10000, Path('missing-model'))
+
+    def test_child_no_speech_is_distinct_from_other_process_failures(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            audio = root / 'speech.wav'
+            audio.write_bytes(b'audio')
+            with patch.object(transcribe, 'run_cancellable', side_effect=subprocess.CalledProcessError(42, 'test')):
+                with self.assertRaises(transcribe.NoSpeechDetected):
+                    transcribe.transcribe(audio, 1000, root, check_cancel=lambda: None)
+            with patch.object(transcribe, 'run_cancellable', side_effect=subprocess.CalledProcessError(1, 'test')):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    transcribe.transcribe(audio, 1000, root, check_cancel=lambda: None)
 
     def test_existing_transcript_output_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as folder:

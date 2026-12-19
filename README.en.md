@@ -121,7 +121,7 @@ With a supported test video and local model, optionally run the real-model end-t
 .venv/Scripts/python tests/e2e/real_model_smoke.py --video 'test-video.mp4' --model 'model-directory' --topic 'phrase in recognized transcript'
 ```
 
-It uploads, analyzes, selects, previews and exports using temporary storage, which is removed afterward. The topic must literally match the recognized transcript or there may be no candidate. Add `--analysis-only` to inspect real-model analysis results for clips that intentionally have no candidates. This check does not replace human quality assessment.
+It uploads, analyzes, selects, previews and exports using temporary storage, which is removed afterward. The topic must literally match the recognized transcript or there may be no candidate. Add `--analysis-only` to inspect analysis results for clips that intentionally have no candidates, or `--expect-no-speech` to verify a silent-clip failure. This check does not replace human quality assessment.
 
 ## Current limitations
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import subprocess
 import sys
 import tempfile
 from contextlib import nullcontext
@@ -20,6 +21,10 @@ class Segment(Protocol):
     start: float
     end: float
     text: str
+
+
+class NoSpeechDetected(ValueError):
+    """The recognizer returned no usable speech segments."""
 
 
 def transcript_from_segments(segments: Iterable[Segment], duration_ms: int, check_cancel=None) -> dict:
@@ -52,7 +57,7 @@ def transcript_from_segments(segments: Iterable[Segment], duration_ms: int, chec
         sentences.append({'id': f's{len(sentences) + 1}', 'startMs': start, 'endMs': end, 'text': text})
         previous_end = end
     if not sentences:
-        raise ValueError('No speech detected')
+        raise NoSpeechDetected('No speech detected')
     return {'sentences': sentences}
 
 
@@ -70,9 +75,14 @@ def transcribe(path: Path, duration_ms: int, model_dir: Path, device: str = 'cpu
         with (nullcontext(None) if result_path else tempfile.TemporaryDirectory(prefix='cutflow-transcript-', dir=path.resolve().parent)) as temp:
             output = result_path if result_path else Path(temp) / 'transcript.json'
             try:
-                run_cancellable([sys.executable, str(Path(__file__).resolve()), str(path.resolve()),
-                                 str(model_dir.resolve()), str(duration_ms), str(output), '--device', device],
-                                check_cancel=check_cancel, capture_output=True)
+                try:
+                    run_cancellable([sys.executable, str(Path(__file__).resolve()), str(path.resolve()),
+                                     str(model_dir.resolve()), str(duration_ms), str(output), '--device', device],
+                                    check_cancel=check_cancel, capture_output=True)
+                except subprocess.CalledProcessError as exc:
+                    if exc.returncode == 42:
+                        raise NoSpeechDetected('No speech detected') from exc
+                    raise
                 check_cancel()
                 return json.loads(output.read_text(encoding='utf-8'))
             finally:
@@ -97,7 +107,10 @@ def main() -> None:
     parser.add_argument('output', type=Path)
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cpu')
     args = parser.parse_args()
-    result = transcribe(args.source, args.duration_ms, args.model, args.device)
+    try:
+        result = transcribe(args.source, args.duration_ms, args.model, args.device)
+    except NoSpeechDetected:
+        raise SystemExit(42) from None
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
 
 

@@ -1019,8 +1019,13 @@ async function uploadVideo() {
     if (!finish.ok) {
       const result = await finish.json()
       if (finish.status === 422) {
-        const discarded = await apiFetch(`/api/local/uploads/${id}`, { method: 'DELETE' })
-        if (discarded.ok || discarded.status === 404) localStorage.removeItem(key)
+        try {
+          const discarded = await apiFetch(`/api/local/uploads/${id}`, { method: 'DELETE' })
+          if (discarded.ok || discarded.status === 404) localStorage.removeItem(key)
+          else throw new Error('cleanup failed')
+        } catch {
+          throw new Error(`${result.detail?.message || '素材检查失败，请确认文件格式。'} 临时上传清理未完成，可重试上传以再次清理。`)
+        }
       }
       throw new Error(result.detail?.message || '素材检查失败，请确认文件格式。')
     }
@@ -1303,7 +1308,7 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
       analysisState.value = '分析完成，请检查原文和候选。'
       return
     }
-    if (job.state === 'FAILED' || job.state === 'CANCELLED') { analysisState.value = job.state === 'FAILED' ? `${taskStage(job.result?.stage, 'analyze')}失败，请检查素材和模型配置后重试。` : '任务已取消。'; return }
+    if (job.state === 'FAILED' || job.state === 'CANCELLED') { analysisState.value = job.state === 'FAILED' ? (job.result?.code === 'NO_SPEECH' ? '未检测到可识别的语音，请检查音轨或更换素材。' : `${taskStage(job.result?.stage, 'analyze')}失败，请检查素材和模型配置后重试。`) : '任务已取消。'; return }
     analysisState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'analyze')}。` :
       job.stage === 'waiting_retry' ? '分析任务等待自动重试。' : '任务排队中。'
     analysisTimer = window.setTimeout(() => pollAnalysis(jobId, generation, inputSnapshot, recovered), 2000)

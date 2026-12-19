@@ -36,6 +36,12 @@ class ProbeTest(unittest.TestCase):
         with self.assertRaises(probe.MediaError) as exc: probe.inspect_metadata(self.data, 100)
         self.assertEqual(exc.exception.code, 'STREAM_UNSUPPORTED')
 
+    def test_rejects_empty_and_over_limit_sizes(self):
+        for size in (0, 1024 ** 3 + 1):
+            with self.subTest(size=size), self.assertRaises(probe.MediaError) as exc:
+                probe.inspect_metadata(self.data, size)
+            self.assertEqual(exc.exception.code, 'SIZE_UNSUPPORTED')
+
     def test_probe_real_corrupt_and_short_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             bad = Path(tmp) / 'bad.mp4'

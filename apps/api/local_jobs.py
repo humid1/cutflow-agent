@@ -389,14 +389,19 @@ class LocalJobs:
                 db.execute('DELETE FROM jobs WHERE id=?', (row['id'],))
             return True
 
-    def fail(self, job_id: str, token: str, stage: str, retryable: bool = False) -> bool:
+    def fail(self, job_id: str, token: str, stage: str, retryable: bool = False, code: str | None = None) -> bool:
+        if code is not None and (code != 'NO_SPEECH' or stage != 'transcribe' or retryable):
+            raise ValueError('Invalid failure code')
+        result = {'stage': stage}
+        if code is not None:
+            result['code'] = code
         with self.connect() as db:
             return db.execute("UPDATE jobs SET state=CASE WHEN ? AND attempt<3 THEN 'QUEUED' ELSE 'FAILED' END, "
                               "stage=CASE WHEN ? AND attempt<3 THEN 'waiting_retry' ELSE 'failed' END, "
                               "available_at=CASE WHEN ? AND attempt<3 THEN unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END ELSE 0 END, "
                               "result=?, token=NULL, lease_until=NULL "
                               "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
-                              (retryable, retryable, retryable, json.dumps({'stage': stage}), job_id, token)).rowcount == 1
+                              (retryable, retryable, retryable, json.dumps(result), job_id, token)).rowcount == 1
 
     def get(self, job_id: str, owner_id: str | None = None) -> dict | None:
         require_owner_or_legacy(owner_id)

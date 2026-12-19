@@ -17,7 +17,8 @@ from apps.api import main as api
 from local_worker import run_one
 
 
-def run(source: Path, model: Path, topic: str, keyword: str, analysis_only: bool = False) -> dict:
+def run(source: Path, model: Path, topic: str, keyword: str, analysis_only: bool = False,
+        expect_no_speech: bool = False) -> dict:
     if not source.is_file() or not model.is_dir():
         raise ValueError('A video file and a local model directory are required')
     with tempfile.TemporaryDirectory(prefix='cutflow-smoke-') as temp:
@@ -58,6 +59,13 @@ def run(source: Path, model: Path, topic: str, keyword: str, analysis_only: bool
 
             analysis = call('POST', '/api/local/analyses', headers={'Idempotency-Key': 'smoke-analysis'},
                             json={'uploadId': upload, 'topic': topic, 'targetSec': 45, 'requiredKeyword': keyword})
+            if expect_no_speech:
+                if not run_one(api.app.state.jobs, artifact_dir=api.app.state.artifact_dir):
+                    raise RuntimeError('Worker did not claim the task')
+                job = call('GET', f"/api/local/jobs/{analysis['jobId']}")
+                if job['state'] != 'FAILED' or job['result'] != {'stage': 'transcribe', 'code': 'NO_SPEECH'}:
+                    raise RuntimeError(f"Expected NO_SPEECH, got {job['state']}: {job['result']}")
+                return {'analysis': job['state'], 'failure': job['result']}
             result = execute(analysis['jobId'])
             sentences, candidates = result['transcript']['sentences'], result['candidates']
             if analysis_only:
@@ -96,10 +104,12 @@ def main() -> None:
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--topic', required=True, help='Literal phrase expected in the recognized transcript')
     parser.add_argument('--keyword', default='')
-    parser.add_argument('--analysis-only', action='store_true',
-                        help='Stop after real-model analysis; useful when a test clip intentionally has no candidates')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--analysis-only', action='store_true',
+                      help='Stop after real-model analysis; useful when a test clip intentionally has no candidates')
+    mode.add_argument('--expect-no-speech', action='store_true', help='Expect the NO_SPEECH failure for a silent clip')
     args = parser.parse_args()
-    print(json.dumps(run(args.video, args.model, args.topic, args.keyword, args.analysis_only),
+    print(json.dumps(run(args.video, args.model, args.topic, args.keyword, args.analysis_only, args.expect_no_speech),
                      ensure_ascii=False, indent=2))
 
 

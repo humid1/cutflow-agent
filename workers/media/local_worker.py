@@ -17,12 +17,14 @@ from local_uploads import LocalUploads
 from local_revisions import LocalRevisions
 if __package__:
     from .analyze import analyze, AnalysisError
+    from .transcribe import NoSpeechDetected
     from .revision_render import render_verified
     from .artifact_cleanup import cleanup_artifacts
     from .project_cleanup import cleanup_project_jobs, scrub_pending_project
     from .cancellable_process import ChildStillRunning
 else:
     from analyze import analyze, AnalysisError
+    from transcribe import NoSpeechDetected
     from revision_render import render_verified
     from artifact_cleanup import cleanup_artifacts
     from project_cleanup import cleanup_project_jobs, scrub_pending_project
@@ -114,7 +116,8 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
             if isinstance(current, ChildStillRunning):
                 can_acknowledge = False
             pending.extend((current.__cause__, current.__context__))
-        jobs.fail(job['id'], job['token'], stage, retryable=isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)))
+        code = 'NO_SPEECH' if stage == 'transcribe' and isinstance(cause, NoSpeechDetected) else None
+        jobs.fail(job['id'], job['token'], stage, retryable=isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)), code=code)
     finally:
         stop.set()
         thread.join()
