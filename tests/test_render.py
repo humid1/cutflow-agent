@@ -139,6 +139,54 @@ class MediaTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.render(Path('missing.mp4'), Path('out.mp4'), {'inMs': 5, 'outMs': 5}, 'preview')
 
+    def test_rotation_and_non_square_pixels_in_both_layouts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            original, source = folder / 'original.mp4', folder / 'rotated.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=red:s=320x180:r=30:d=2',
+                            '-itsoffset', '0.35', '-f', 'lavfi', '-i', 'sine=duration=1.65', '-vf',
+                            'drawbox=x=160:y=0:w=160:h=180:color=green:t=fill,setsar=2/1',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(original)], check=True)
+            help_text = subprocess.run(['ffmpeg', '-hide_banner', '-h', 'full'], check=True, capture_output=True, text=True).stdout
+            if '-display_rotation' in help_text:
+                command = ['ffmpeg', '-v', 'error', '-y', '-display_rotation', '90', '-i', str(original), '-map', '0', '-c', 'copy', str(source)]
+            else:
+                command = ['ffmpeg', '-v', 'error', '-y', '-i', str(original), '-map', '0', '-c', 'copy',
+                           '-metadata:s:v:0', 'rotate=90', str(source)]
+            subprocess.run(command, check=True)
+            probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_streams',
+                                    '-of', 'json', str(source)], check=True, capture_output=True, text=True)
+            stream = json.loads(probe.stdout)['streams'][0]
+            rotation = next((x.get('rotation') for x in stream.get('side_data_list', []) if 'rotation' in x), None)
+            if rotation is None:
+                self.skipTest('This FFmpeg build cannot write rotation metadata for the fixture')
+            self.assertEqual(abs(rotation), 90)
+            self.assertEqual(stream['sample_aspect_ratio'], '2:1')
+            for layout in ('contain', 'cover'):
+                colors = []
+                for quality in ('preview', 'export'):
+                    output = folder / f'{layout}-{quality}.mp4'
+                    module.render(source, output, {'inMs': 0, 'outMs': 2000, 'layout': layout, 'cues': []}, quality)
+                    from workers.media.quality import check_output
+                    check_output(output, 2000, quality)
+                    decoded = folder / f'{layout}-{quality}.wav'
+                    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(output), '-vn', '-ac', '1',
+                                    '-ar', '16000', '-c:a', 'pcm_s16le', str(decoded)], check=True)
+                    with wave.open(str(decoded), 'rb') as audio:
+                        samples_audio = array('h', audio.readframes(audio.getnframes()))
+                    first_audio = next(i / 16000 for i, value in enumerate(samples_audio) if abs(value) > 1000)
+                    self.assertAlmostEqual(first_audio, 0.35, delta=0.08)
+                    samples = []
+                    for y in ('ih*0.1', 'ih*0.9'):
+                        sample = subprocess.run(['ffmpeg', '-v', 'error', '-ss', '1', '-i', str(output), '-frames:v', '1',
+                                                 '-vf', f'crop=2:2:(iw-2)/2:{y},scale=1:1,format=rgb24', '-f', 'rawvideo', '-'],
+                                                check=True, capture_output=True).stdout
+                        self.assertGreater(max(sample), 80)
+                        samples.append(sample.index(max(sample)))
+                    self.assertNotEqual(samples[0], samples[1])
+                    colors.append(samples)
+                self.assertEqual(colors[0], colors[1])
+
     def test_refuses_source_overwrite_and_invalid_quality(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'source.mp4'

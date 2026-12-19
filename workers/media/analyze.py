@@ -27,6 +27,14 @@ class AnalysisError(Exception):
         self.cause = cause
 
 
+def transcript_warnings(sentences: list[dict]) -> list[str]:
+    """Flag conspicuous repetition for human review without changing source text."""
+    text = ''.join(ch for sentence in sentences for ch in sentence['text'] if ch.isalnum())
+    if re.search(r'(.{1,12})\1{7,}', text):
+        return ['repeated_transcript']
+    return []
+
+
 def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
             required_keyword: str = '', device: str = 'cpu', check_cancel=None, on_stage=None,
             work_root: Path | None = None, attempt_id: str | None = None, reorder=None) -> dict:
@@ -78,7 +86,8 @@ def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
         diagnostics = None if candidates else diagnose_empty(sentences, topic, required_keyword)
     except Exception as exc:
         raise AnalysisError('select', exc) from exc
-    return {'media': metadata, 'transcript': transcript, 'candidates': candidates, 'diagnostics': diagnostics, 'ranking': ranking}
+    return {'media': metadata, 'transcript': transcript, 'candidates': candidates, 'diagnostics': diagnostics,
+            'ranking': ranking, 'warnings': transcript_warnings(transcript['sentences'])}
 
 
 def main() -> None:

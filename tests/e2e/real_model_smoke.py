@@ -17,7 +17,7 @@ from apps.api import main as api
 from local_worker import run_one
 
 
-def run(source: Path, model: Path, topic: str, keyword: str) -> dict:
+def run(source: Path, model: Path, topic: str, keyword: str, analysis_only: bool = False) -> dict:
     if not source.is_file() or not model.is_dir():
         raise ValueError('A video file and a local model directory are required')
     with tempfile.TemporaryDirectory(prefix='cutflow-smoke-') as temp:
@@ -60,6 +60,10 @@ def run(source: Path, model: Path, topic: str, keyword: str) -> dict:
                             json={'uploadId': upload, 'topic': topic, 'targetSec': 45, 'requiredKeyword': keyword})
             result = execute(analysis['jobId'])
             sentences, candidates = result['transcript']['sentences'], result['candidates']
+            if analysis_only:
+                return {'sourceDurationMs': result['media']['durationMs'], 'sentenceCount': len(sentences),
+                        'candidateCount': len(candidates), 'warnings': result.get('warnings', []),
+                        'diagnostic': (result.get('diagnostics') or {}).get('code')}
             if not candidates:
                 raise RuntimeError('No candidate: inspect the transcript and choose a matching topic/keyword')
             project = call('POST', '/api/local/projects', headers={'Idempotency-Key': 'smoke-project'},
@@ -82,7 +86,8 @@ def run(source: Path, model: Path, topic: str, keyword: str) -> dict:
                 raise RuntimeError('Export range read failed')
             return {'sourceDurationMs': result['media']['durationMs'], 'sentenceCount': len(sentences),
                     'candidateCount': len(candidates), 'clipDurationMs': candidate['outMs'] - candidate['inMs'],
-                    'preview': 'SUCCEEDED', 'export': 'SUCCEEDED', 'rangeStatus': media.status_code}
+                    'preview': 'SUCCEEDED', 'export': 'SUCCEEDED', 'rangeStatus': media.status_code,
+                    'warnings': result.get('warnings', [])}
 
 
 def main() -> None:
@@ -91,8 +96,11 @@ def main() -> None:
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--topic', required=True, help='Literal phrase expected in the recognized transcript')
     parser.add_argument('--keyword', default='')
+    parser.add_argument('--analysis-only', action='store_true',
+                        help='Stop after real-model analysis; useful when a test clip intentionally has no candidates')
     args = parser.parse_args()
-    print(json.dumps(run(args.video, args.model, args.topic, args.keyword), ensure_ascii=False, indent=2))
+    print(json.dumps(run(args.video, args.model, args.topic, args.keyword, args.analysis_only),
+                     ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

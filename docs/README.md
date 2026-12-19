@@ -26,6 +26,8 @@
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。
 
+语音验证：[真实模型与公开语音链路冒烟记录](real-speech-verification.md)。
+
 ## 立项时优先验证
 
 | 当前假设 | 需要的证据 | 推翻后的选择 |

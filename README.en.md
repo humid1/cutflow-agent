@@ -7,7 +7,7 @@ CutFlow helps creators find a continuous clip in a Chinese spoken video, review 
 ## What works today
 
 - Upload a local video and resume an interrupted upload after selecting the same file again.
-- Enter a timestamped transcript, or configure a local faster-whisper model and submit a background transcription job. Find candidates by topic, target duration and an optional required phrase, or select a continuous range manually.
+- Enter a timestamped transcript, or configure a local faster-whisper model and submit a background transcription job. Find candidates by topic, target duration and an optional required phrase, or select a continuous range manually. Conspicuous repetition in an automatic transcript triggers a listening warning without rewriting the source text; manual edits are not checked again automatically.
 - When a required phrase is absent, show up to three source sentences with a one-character difference as listening clues; these clues never satisfy the required-phrase rule.
 - When the complete topic is absent, candidates may use partial literal topic clues from the transcript, showing the matched clues and a listening warning. This is not semantic understanding and needs review.
 - Update a saved project's topic, target duration and required phrase while reusing its source and transcript. Once the update is confirmed, pages holding the old intent cannot save, request a preview or export.
@@ -105,7 +105,7 @@ cd apps/h5
 npm run build
 ```
 
-Automated tests cover synthetic media, uploads, jobs and rendering. The transcription integration test uses a stub. A real model was also run once on synthetic Chinese speech and made recognition errors; see the [local verification record](docs/asr-local-verification.md) (Chinese). This does not establish real-world accuracy. Synthetic checks of timing, rotation and variable frame rates are described in the [media verification record](docs/media-sync-verification.md) (Chinese). Mobile devices, other timestamp combinations, full caption presentation and real footage still need the [acceptance plan](docs/07-delivery.md).
+Automated tests cover synthetic media, uploads, jobs and rendering. The transcription integration test uses a stub. A real model was also run once on synthetic Chinese speech and made recognition errors; see the [local verification record](docs/asr-local-verification.md) (Chinese). The repeated-transcript warning was also smoke-checked with a real model and public speech; see the [real-speech verification record](docs/real-speech-verification.md) (Chinese). Neither check establishes real-world accuracy. Synthetic checks of timing, rotation and variable frame rates are described in the [media verification record](docs/media-sync-verification.md) (Chinese). Mobile devices, other timestamp combinations, full caption presentation and real footage still need the [acceptance plan](docs/07-delivery.md).
 
 Optionally run the two-account media smoke test with synthetic video, a manual transcript and real FFmpeg (no speech model required):
 
@@ -121,7 +121,7 @@ With a supported test video and local model, optionally run the real-model end-t
 .venv/Scripts/python tests/e2e/real_model_smoke.py --video 'test-video.mp4' --model 'model-directory' --topic 'phrase in recognized transcript'
 ```
 
-It uploads, analyzes, selects, previews and exports using temporary storage, which is removed afterward. The topic must literally match the recognized transcript or there may be no candidate. This check does not replace human quality assessment.
+It uploads, analyzes, selects, previews and exports using temporary storage, which is removed afterward. The topic must literally match the recognized transcript or there may be no candidate. Add `--analysis-only` to inspect real-model analysis results for clips that intentionally have no candidates. This check does not replace human quality assessment.
 
 ## Current limitations
 

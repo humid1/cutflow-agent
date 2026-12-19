@@ -35,11 +35,12 @@ const sourceError = ref('')
 watch(sourceUrl, () => { sourceError.value = '' })
 const analysisJob = ref('')
 const analysisJobStatus = ref('')
-watch(analysisJob, () => { analysisJobStatus.value = '' }, { flush: 'sync' })
+const analysisWarning = ref('')
+watch(analysisJob, () => { analysisJobStatus.value = ''; analysisWarning.value = '' }, { flush: 'sync' })
 const analysisState = ref('')
 const analysisBusy = ref(false)
 const restoreJobId = ref('')
-const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[]; diagnostics?: Diagnostics | null; ranking?: Ranking; context: AnalysisContext } | null>(null)
+const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidates: Candidate[]; diagnostics?: Diagnostics | null; ranking?: Ranking; warnings?: string[]; context: AnalysisContext } | null>(null)
 let analysisGeneration = 0
 let analysisTimer: number | undefined
 let analysisInputSnapshot = 0
@@ -365,6 +366,24 @@ function rankingLabel(ranking: Ranking | undefined) {
   return '本次使用规则排序。'
 }
 
+function repeatedTranscriptWarning(warnings: unknown) {
+  return Array.isArray(warnings) && warnings.includes('repeated_transcript')
+    ? '转写中检测到大量重复内容，可能存在识别错误；请回听原声并核对原文。' : ''
+}
+
+function validAnalysisResult(result: unknown): result is { transcript: { sentences: Sentence[] }; candidates: Candidate[]; diagnostics?: Diagnostics | null; ranking?: Ranking; warnings?: string[] } {
+  if (!result || typeof result !== 'object') return false
+  const value = result as { transcript?: { sentences?: unknown }; candidates?: unknown; warnings?: unknown }
+  if (!value.transcript || !Array.isArray(value.transcript.sentences) || !value.transcript.sentences.length) return false
+  if (!Array.isArray(value.candidates)) return false
+  if (value.warnings !== undefined && !Array.isArray(value.warnings)) return false
+  return value.transcript.sentences.every(sentence =>
+    sentence && typeof sentence.id === 'string' && sentence.id.length > 0 &&
+    Number.isInteger(sentence.startMs) && sentence.startMs >= 0 &&
+    Number.isInteger(sentence.endMs) && sentence.endMs > sentence.startMs &&
+    typeof sentence.text === 'string' && sentence.text.length > 0)
+}
+
 watch(useLocalModel, () => {
   inputVersion++
   candidates.value = null
@@ -430,7 +449,7 @@ function forgetDeletedProject(id: string, inputSnapshot: number, editSnapshot: n
       topic.value = ''; keyword.value = ''; duration.value = 45; transcript.value = ''
       submittedSentences.value = []; candidates.value = null; diagnostics.value = null
       firstId.value = ''; lastId.value = ''; captionEdits.value = {}
-      analysisJob.value = ''; analysisState.value = ''; restoreJobId.value = ''
+      analysisJob.value = ''; analysisState.value = ''; restoreJobId.value = ''; analysisWarning.value = ''
       selectedFile.value = null
       if (videoFileInput.value) videoFileInput.value.value = ''
       if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
@@ -537,6 +556,7 @@ async function restoreProject() {
     analysisGeneration++
     window.clearTimeout(analysisTimer)
     recoveredAnalysis.value = null
+    analysisWarning.value = ''
     if (analysisJob.value) {
       recoveringJob = true
       analysisState.value = '已切换项目，分析任务未取消；如需查看请重新读取任务。'
@@ -713,6 +733,7 @@ watch([topic, keyword, duration, transcript], () => {
   exportState.value = ''
   pendingExport = null
 }, { flush: 'sync' })
+watch(transcript, () => { analysisWarning.value = '' }, { flush: 'sync' })
 watch([firstId, lastId, layout, captionEdits], () => {
   editVersion++
   validation.value = ''
@@ -927,6 +948,7 @@ function selectVideo(event: Event) {
   window.clearTimeout(analysisTimer)
   analysisJob.value = ''
   analysisState.value = ''
+  analysisWarning.value = ''
   recoveredAnalysis.value = null
   pendingAnalysis = null
   if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
@@ -1255,17 +1277,27 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
           analysisState.value = '该旧任务缺少素材或目标信息，请重新提交分析。'
           return
         }
+        if (!validAnalysisResult(job.result)) {
+          analysisState.value = '任务结果格式不完整，无法载入，请重新提交分析。'
+          return
+        }
         recoveredAnalysis.value = { ...job.result, context }
+        analysisWarning.value = repeatedTranscriptWarning(job.result.warnings)
         analysisState.value = `任务已完成，主题：${context.topic}。载入将替换当前目标、素材和编辑内容。`
         return
       }
       if (inputSnapshot !== inputVersion) { analysisState.value = '任务已完成，但目标或转写已更改，请重新提交。'; return }
+      if (!validAnalysisResult(job.result)) {
+        analysisState.value = '任务结果格式不完整，无法载入，请重新提交分析。'
+        return
+      }
       const sentences: Sentence[] = job.result.transcript.sentences
       transcript.value = sentences.map(s => `${s.startMs / 1000}-${s.endMs / 1000} ${s.text}`).join('\n')
       submittedSentences.value = sentences
       candidates.value = job.result.candidates
       diagnostics.value = job.result.diagnostics ?? null
       rankingMessage.value = rankingLabel(job.result.ranking)
+      analysisWarning.value = repeatedTranscriptWarning(job.result.warnings)
       rememberAnalysis(jobId)
       analysisInputSnapshot = inputVersion
       analysisState.value = '分析完成，请检查原文和候选。'
@@ -1289,12 +1321,19 @@ function restoreAnalysis() {
   rememberAnalysis(id)
   recoveringJob = true
   recoveredAnalysis.value = null
+  analysisWarning.value = ''
   analysisInputSnapshot = inputVersion
   pollAnalysis(id, analysisGeneration, analysisInputSnapshot, true)
 }
 function applyRecoveredAnalysis() {
   if (!recoveredAnalysis.value) return
   const result = recoveredAnalysis.value
+  if (!validAnalysisResult(result)) {
+    recoveredAnalysis.value = null
+    analysisWarning.value = ''
+    analysisState.value = '任务结果格式不完整，无法载入，请重新提交分析。'
+    return
+  }
   inputVersion++
   topic.value = result.context.topic
   keyword.value = result.context.requiredKeyword
@@ -1312,6 +1351,7 @@ function applyRecoveredAnalysis() {
   rankingMessage.value = rankingLabel(result.ranking)
   rememberAnalysis(analysisJob.value)
   recoveredAnalysis.value = null
+  analysisWarning.value = repeatedTranscriptWarning(result.warnings)
   analysisInputSnapshot = inputVersion
   analysisState.value = '已载入任务结果，请检查原文和候选。'
 }
@@ -1323,6 +1363,7 @@ async function startAnalysis() {
   if (pendingAnalysis && pendingAnalysis.body !== body) { analysisState.value = '上次提交结果未知，请恢复原目标后重试。'; return }
   pendingAnalysis ??= { key: crypto.randomUUID(), body }
   analysisBusy.value = true
+  analysisWarning.value = ''
   const generation = ++analysisGeneration
   const inputSnapshot = inputVersion
   window.clearTimeout(analysisTimer)
@@ -1498,7 +1539,7 @@ async function submit() {
       <label v-if="rerankConfigured" class="consent"><input v-model="useLocalModel" type="checkbox" :disabled="busy || analysisBusy || saving">允许本机模型服务重排候选</label><p v-if="rerankConfigured" class="hint">启用后会向本机模型服务发送候选原文及上下文；请先确认该服务没有转发到外部。后台执行器也须配置同一模型。</p>
       <button v-if="localProject && !editingIntent" type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="beginIntentEdit">更改项目目标</button><div v-if="localProject && editingIntent" class="intent-editor"><p class="hint">更新后可复用原片与转写，需要重新选择片段并保存。</p><label for="intent-topic">新主题</label><input id="intent-topic" v-model="intentTopic" maxlength="200"><div class="row"><div><label for="intent-duration">新目标时长</label><select id="intent-duration" v-model.number="intentDuration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="intent-keyword">新必含原话</label><input id="intent-keyword" v-model="intentKeyword" maxlength="200"></div></div><p v-if="intentMessage" class="warning" role="status">{{ intentMessage }}</p><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="updateProjectIntent">确认更新目标</button> <button type="button" class="secondary" :disabled="saving" @click="editingIntent = false">收起</button></div>
       <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy" @click="cancelAnalysis">取消任务</button> <button v-if="['FAILED', 'CANCELLED'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy || saving" @click="retryAnalysis">{{ analysisBusy ? '提交中…' : '重试分析' }}</button> <button v-if="recoveredAnalysis" type="button" class="secondary" @click="applyRecoveredAnalysis">载入任务结果</button></div>
-      <label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
+      <p v-if="analysisWarning" class="warning" role="status">{{ analysisWarning }}</p><label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>

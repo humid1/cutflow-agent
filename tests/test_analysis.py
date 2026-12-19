@@ -33,8 +33,34 @@ class AnalysisTest(unittest.TestCase):
             with patch.object(analysis, 'transcribe', side_effect=fake_transcribe):
                 result = analysis.analyze(source, Path(tmp), '窗边布光', required_keyword='阴天', on_stage=stages.append)
             self.assertEqual(result['candidates'][0]['evidenceSentenceIds'], ['s1'])
+            self.assertEqual(result['warnings'], [])
             self.assertEqual(stages, ['probe', 'extract_audio', 'transcribe', 'select'])
             self.assertFalse(seen[0].exists())
+
+    def test_repetition_warning_preserves_the_transcript(self):
+        original = '长城，' * 12
+        transcript = {'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': original}]}
+        with patch.object(analysis, 'probe', return_value={'durationMs': 60000}), \
+             patch.object(analysis, 'extract_audio'), \
+             patch.object(analysis, 'transcribe', return_value=transcript):
+            result = analysis.analyze(Path('source'), Path('model'), '长城', required_keyword='长城')
+        self.assertEqual(result['warnings'], ['repeated_transcript'])
+        self.assertEqual(result['transcript']['sentences'][0]['text'], original)
+        self.assertTrue(result['candidates'])
+
+    def test_short_repetition_does_not_trigger_warning(self):
+        self.assertEqual(analysis.transcript_warnings([{'text': '哈哈，好好说，看看窗边。'}]), [])
+
+    def test_repetition_warning_detects_repetition_across_sentences(self):
+        sentences = [{'text': text} for text in ('长', '城') * 8]
+        self.assertEqual(analysis.transcript_warnings(sentences), ['repeated_transcript'])
+
+    def test_repetition_warning_ignores_seven_repetitions(self):
+        self.assertEqual(analysis.transcript_warnings([{'text': '测试' * 7}]), [])
+
+    def test_repetition_warning_ignores_unrelated_sentences(self):
+        sentences = [{'text': text} for text in ('今天天气很好。', '我们去公园散步。', '明天还要上班。')]
+        self.assertEqual(analysis.transcript_warnings(sentences), [])
 
     def test_failure_reports_stage_and_cleans_intermediate(self):
         seen = []
