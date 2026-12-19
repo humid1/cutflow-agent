@@ -20,6 +20,8 @@
 2. [第二轮 · 技术和异常路径](audits/02-technical.md)
 3. [第三轮 · 交付和一致性](audits/03-release.md)
 
+附加实现文档：[字错率评测工具三轮自查](audits/04-asr-evaluation.md)。
+
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
@@ -27,6 +29,8 @@
 任务进展：[本机任务重试基础](job-retry-implementation.md)。
 
 语音验证：[真实模型与公开语音链路冒烟记录](real-speech-verification.md)。
+
+评测工具：[转写字错率单样本与多样本计算](asr-evaluation.md)。
 
 ## 立项时优先验证
 
