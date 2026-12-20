@@ -44,6 +44,7 @@ const recoveredAnalysis = ref<{ transcript: { sentences: Sentence[] }; candidate
 let analysisGeneration = 0
 let analysisTimer: number | undefined
 let analysisInputSnapshot = 0
+let analysisEditSnapshot = 0
 let pendingAnalysis: { key: string; body: string } | null = null
 const pendingRetries = new Map<string, { key: string; body: string }>()
 const firstId = ref('')
@@ -743,7 +744,14 @@ watch([firstId, lastId, layout, captionEdits], () => {
   previewReady.value = false
   previewState.value = previewJob.value ? '编辑内容已变化，请保存后重新生成样片。' : ''
 }, { deep: true, flush: 'sync' })
+function confirmSelectionReplacement(first: string, last: string) {
+  if (!firstId.value) return true
+  const editedCaption = submittedSentences.value.some(s => captionEdits.value[s.id] !== undefined && captionEdits.value[s.id] !== s.text)
+  if (firstId.value === first && lastId.value === last && !editedCaption) return false
+  return window.confirm(`切换片段会重置当前首尾句和字幕修改。${localProject.value ? '已保存的版本不会改变。' : ''}继续吗？`)
+}
 function choose(candidate: Candidate) {
+  if (!confirmSelectionReplacement(candidate.firstSentenceId, candidate.lastSentenceId)) return
   firstId.value = candidate.firstSentenceId
   lastId.value = candidate.lastSentenceId
   captionEdits.value = Object.fromEntries(submittedSentences.value.map(s => [s.id, s.text]))
@@ -751,6 +759,7 @@ function choose(candidate: Candidate) {
 function chooseManually() {
   const sentences = submittedSentences.value
   if (!sentences.length) return
+  if (!confirmSelectionReplacement(sentences[0]!.id, sentences[sentences.length - 1]!.id)) return
   firstId.value = sentences[0]!.id
   lastId.value = sentences[sentences.length - 1]!.id
   captionEdits.value = Object.fromEntries(sentences.map(s => [s.id, s.text]))
@@ -1275,7 +1284,8 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
     if (job.kind !== 'analyze') { analysisJobStatus.value = ''; analysisState.value = '该编号不是分析任务。'; return }
     analysisJobStatus.value = job.state
     if (job.state === 'SUCCEEDED') {
-      if (recovered) {
+      if (recovered || inputSnapshot !== inputVersion || analysisEditSnapshot !== editVersion) {
+        recoveringJob = true
         const context = job.context
         if (!context || !/^[0-9a-f]{32}$/.test(context.uploadId || '') || typeof context.topic !== 'string' ||
             ![30, 45, 60].includes(context.targetSec) || typeof context.requiredKeyword !== 'string') {
@@ -1291,7 +1301,6 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
         analysisState.value = `任务已完成，主题：${context.topic}。载入将替换当前目标、素材和编辑内容。`
         return
       }
-      if (inputSnapshot !== inputVersion) { analysisState.value = '任务已完成，但目标或转写已更改，请重新提交。'; return }
       if (!validAnalysisResult(job.result)) {
         analysisState.value = '任务结果格式不完整，无法载入，请重新提交分析。'
         return
@@ -1302,6 +1311,7 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
       candidates.value = job.result.candidates
       diagnostics.value = job.result.diagnostics ?? null
       rankingMessage.value = rankingLabel(job.result.ranking)
+      recoveredAnalysis.value = null
       analysisWarning.value = repeatedTranscriptWarning(job.result.warnings)
       rememberAnalysis(jobId)
       analysisInputSnapshot = inputVersion
@@ -1331,6 +1341,8 @@ function restoreAnalysis() {
   pollAnalysis(id, analysisGeneration, analysisInputSnapshot, true)
 }
 function applyRecoveredAnalysis() {
+  if (analysisBusy.value || saving.value) return
+  if (pendingAnalysis) { analysisState.value = '上次分析提交结果未知，请先重试原请求。'; return }
   if (!recoveredAnalysis.value) return
   const result = recoveredAnalysis.value
   if (!validAnalysisResult(result)) {
@@ -1339,6 +1351,8 @@ function applyRecoveredAnalysis() {
     analysisState.value = '任务结果格式不完整，无法载入，请重新提交分析。'
     return
   }
+  if ((localProject.value || firstId.value || transcript.value.trim() || topic.value.trim() || keyword.value.trim() || selectedFile.value) &&
+      !window.confirm(`载入分析结果会替换当前目标、转写和片段编辑。${localProject.value ? '已保存的项目不会改变。' : ''}继续吗？`)) return
   inputVersion++
   topic.value = result.context.topic
   keyword.value = result.context.requiredKeyword
@@ -1369,8 +1383,10 @@ async function startAnalysis() {
   pendingAnalysis ??= { key: crypto.randomUUID(), body }
   analysisBusy.value = true
   analysisWarning.value = ''
+  const shouldRecover = !!(localProject.value || firstId.value || transcript.value.trim())
   const generation = ++analysisGeneration
   const inputSnapshot = inputVersion
+  const editSnapshot = editVersion
   window.clearTimeout(analysisTimer)
   try {
     const response = await apiFetch('/api/local/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingAnalysis.key }, body })
@@ -1380,12 +1396,14 @@ async function startAnalysis() {
     if (generation !== analysisGeneration) return
     if (typeof result.jobId !== 'string' || !/^[0-9a-f]{32}$/.test(result.jobId)) throw new Error('提交结果未知，请直接重试当前目标。')
     pendingAnalysis = null
+    recoveredAnalysis.value = null
     analysisJob.value = result.jobId
     if (inputSnapshot === inputVersion) rememberAnalysis(result.jobId)
-    recoveringJob = false
+    recoveringJob = shouldRecover
     restoreJobId.value = result.jobId
     analysisInputSnapshot = inputSnapshot
-    await pollAnalysis(result.jobId, generation, inputSnapshot)
+    analysisEditSnapshot = editSnapshot
+    await pollAnalysis(result.jobId, generation, inputSnapshot, shouldRecover)
   } catch (e) {
     if (generation === analysisGeneration) analysisState.value = e instanceof TypeError ? '提交结果未知，请直接重试当前目标。' : (e as Error).message
   } finally { analysisBusy.value = false }
@@ -1458,13 +1476,11 @@ function preciseClock(ms: number) {
 }
 
 async function submit() {
+  if (busy.value) return
+  if (firstId.value && !window.confirm(`重新查找会替换当前片段和字幕编辑。${localProject.value ? '已保存的版本不会改变。' : ''}继续吗？`)) return
   error.value = ''
-  candidates.value = null
-  diagnostics.value = null
-  rankingMessage.value = ''
-  firstId.value = ''
-  submittedSentences.value = []
   const requestVersion = inputVersion
+  const editSnapshot = editVersion
   try {
     const sentences = parseTranscript(transcript.value)
     if (!topic.value.trim() || !sentences.length) throw new Error('请填写主题并至少输入一句转写。')
@@ -1472,7 +1488,12 @@ async function submit() {
     const response = await apiFetch('/api/local/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, sentences, useLocalModel: useLocalModel.value }) })
     if (!response.ok) throw new Error(response.status === 422 ? '请检查时间顺序、句子范围和目标时长。' : '服务暂时不可用，请稍后重试。')
     const result = await response.json()
-    if (requestVersion !== inputVersion) return
+    if (requestVersion !== inputVersion || editSnapshot !== editVersion) {
+      error.value = '页面内容已变化，请确认后重新查找。'
+      return
+    }
+    if (!result || !Array.isArray(result.candidates)) throw new Error('候选结果格式不完整，请稍后重试。')
+    firstId.value = ''
     submittedSentences.value = sentences
     candidates.value = result.candidates
     diagnostics.value = result.diagnostics ?? null
@@ -1543,7 +1564,7 @@ async function submit() {
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration" :disabled="!!localProject"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" :readonly="!!localProject" maxlength="200" placeholder="例如：阴天"></div></div>
       <label v-if="rerankConfigured" class="consent"><input v-model="useLocalModel" type="checkbox" :disabled="busy || analysisBusy || saving">允许本机模型服务重排候选</label><p v-if="rerankConfigured" class="hint">启用后会向本机模型服务发送候选原文及上下文；请先确认该服务没有转发到外部。后台执行器也须配置同一模型。</p>
       <button v-if="localProject && !editingIntent" type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="beginIntentEdit">更改项目目标</button><div v-if="localProject && editingIntent" class="intent-editor"><p class="hint">更新后可复用原片与转写，需要重新选择片段并保存。</p><label for="intent-topic">新主题</label><input id="intent-topic" v-model="intentTopic" maxlength="200"><div class="row"><div><label for="intent-duration">新目标时长</label><select id="intent-duration" v-model.number="intentDuration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="intent-keyword">新必含原话</label><input id="intent-keyword" v-model="intentKeyword" maxlength="200"></div></div><p v-if="intentMessage" class="warning" role="status">{{ intentMessage }}</p><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="updateProjectIntent">确认更新目标</button> <button type="button" class="secondary" :disabled="saving" @click="editingIntent = false">收起</button></div>
-      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy" @click="cancelAnalysis">取消任务</button> <button v-if="['FAILED', 'CANCELLED'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy || saving" @click="retryAnalysis">{{ analysisBusy ? '提交中…' : '重试分析' }}</button> <button v-if="recoveredAnalysis" type="button" class="secondary" @click="applyRecoveredAnalysis">载入任务结果</button></div>
+      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy" @click="cancelAnalysis">取消任务</button> <button v-if="['FAILED', 'CANCELLED'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy || saving" @click="retryAnalysis">{{ analysisBusy ? '提交中…' : '重试分析' }}</button> <button v-if="recoveredAnalysis" type="button" class="secondary" :disabled="analysisBusy || saving" @click="applyRecoveredAnalysis">载入任务结果</button></div>
       <p v-if="analysisWarning" class="warning" role="status">{{ analysisWarning }}</p><label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>

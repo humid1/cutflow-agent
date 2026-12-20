@@ -22,6 +22,8 @@
 
 附加实现文档：[字错率评测工具三轮自查](audits/04-asr-evaluation.md)。
 
+审片保护：[编辑保护三轮自查](audits/05-draft-protection.md)。
+
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
