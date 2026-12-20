@@ -25,6 +25,10 @@ const mediaUrl = ref('')
 const video = ref<HTMLVideoElement | null>(null)
 const videoFileInput = ref<HTMLInputElement | null>(null)
 const selectedFile = ref<File | null>(null)
+const selectedDuration = ref<number | null>(null)
+const selectedSizeError = computed(() => selectedFile.value && (selectedFile.value.size < 1 || selectedFile.value.size > 1024 ** 3)
+  ? '文件大小需大于 0 且不超过 1 GiB，请重新选择。' : '')
+const selectedSize = computed(() => selectedFile.value ? `${selectedFile.value.size.toLocaleString()} 字节（${(selectedFile.value.size / 1024 ** 2).toFixed(2)} MiB）` : '')
 const uploadBusy = ref(false)
 const uploadAuthorized = ref(false)
 const uploadMessage = ref('')
@@ -32,7 +36,7 @@ const uploadProgress = ref(0)
 const uploadedId = ref('')
 const sourceUrl = computed(() => uploadedId.value ? `/api/local/uploads/${uploadedId.value}/media` : mediaUrl.value)
 const sourceError = ref('')
-watch(sourceUrl, () => { sourceError.value = '' })
+watch(sourceUrl, () => { sourceError.value = ''; selectedDuration.value = null })
 const analysisJob = ref('')
 const analysisJobStatus = ref('')
 const analysisWarning = ref('')
@@ -408,18 +412,28 @@ async function loadProjects(append = false) {
   } finally { projectsLoading.value = false }
 }
 
+function uncertainRequestWarning() {
+  const requests = [
+    pendingCreate && '创建项目', pendingSave && '保存片段', pendingRestore && '还原版本', pendingIntent && '更新目标',
+    pendingAnalysis && '提交分析', pendingPreview && '生成样片', pendingExport && '导出', pendingRetries.size && '重试任务'
+  ].filter(Boolean)
+  return requests.length
+    ? `\n\n以下请求的结果尚未确认：${requests.join('、')}。切换后无法在此页面使用原请求安全重试；它们可能已在服务端成功。建议先取消切换并重试原请求。`
+    : ''
+}
+
+function discardPendingRequests() {
+  pendingCreate = null; pendingSave = null; pendingRestore = null; pendingIntent = null
+  pendingAnalysis = null; pendingPreview = null; pendingExport = null; pendingRetries.clear()
+}
+
 function openProject(id: string) {
-  if (saving.value || uploadBusy.value || analysisBusy.value || deleteBusy.value || !id.trim()) return
+  if (saving.value || uploadBusy.value || analysisBusy.value || deleteBusy.value || previewBusy.value || exportBusy.value || previewCancelBusy.value || exportCancelBusy.value || !id.trim()) return
   const hasContent = !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value || uploadedId.value || localProject.value)
-  if (hasContent && !window.confirm('读取项目会替换当前页面内容，未保存的修改将丢失。继续吗？')) return
-  analysisGeneration++
-  window.clearTimeout(analysisTimer)
-  if (analysisJob.value) {
-    recoveringJob = true
-    analysisState.value = '正在读取项目；分析任务未取消，可再次读取任务。'
-  }
+  const warning = uncertainRequestWarning()
+  if ((hasContent || warning) && !window.confirm(`读取项目会替换当前页面内容，未保存的修改将丢失。${warning}\n\n继续吗？`)) return
   restoreId.value = id.trim()
-  void restoreProject()
+  void restoreProject(true)
 }
 
 async function loadDeletions() {
@@ -533,7 +547,7 @@ function exportConfirmation(revision: number, expiresAt: number | null | undefin
   return `确认${retry ? '重试' : ''}导出第 ${revision} 版？\n${durationText} · 1080×1920\n${expiry}\n成片使用当前样片的内容。`
 }
 
-async function restoreProject() {
+async function restoreProject(discardPending = false) {
   if (!restoreId.value.trim() || saving.value || uploadBusy.value || analysisBusy.value) return
   saving.value = true
   restoreMessage.value = ''
@@ -554,6 +568,7 @@ async function restoreProject() {
       c.id !== project.sentences[i].id || c.startMs !== project.sentences[i].startMs || c.endMs !== project.sentences[i].endMs || c.text !== project.sentences[i].text)) {
       throw new Error('该项目的字幕结构暂不支持在此页面恢复。')
     }
+    if (discardPending) discardPendingRequests()
     analysisGeneration++
     window.clearTimeout(analysisTimer)
     recoveredAnalysis.value = null
@@ -937,17 +952,37 @@ async function validateEdit() {
   } finally { validating.value = false }
 }
 function selectVideo(event: Event) {
-  const file = (event.target as HTMLInputElement).files?.[0]
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  if (saving.value || uploadBusy.value || analysisBusy.value || previewBusy.value || exportBusy.value || previewCancelBusy.value || exportCancelBusy.value) {
+    input.value = ''
+    return
+  }
+  const uncertainWarning = uncertainRequestWarning()
+  const hasWork = !!(selectedFile.value || uploadedId.value || transcript.value || localProject.value || analysisJob.value || uncertainWarning)
+  if (hasWork && !window.confirm(`更换视频会清除当前转写、片段编辑和项目关联，未保存的修改将丢失。已保存的项目可从列表重新打开，后台任务不会自动取消。${uncertainWarning}\n\n继续吗？`)) {
+    input.value = ''
+    return
+  }
   inputVersion++
   transcript.value = ''
   submittedSentences.value = []
   candidates.value = null
   diagnostics.value = null
   firstId.value = ''
+  lastId.value = ''
+  captionEdits.value = {}
   localProject.value = null
+  editingIntent.value = false
+  previewGeneration++; exportGeneration++
+  window.clearTimeout(previewTimer); window.clearTimeout(exportTimer)
+  previewJob.value = ''; previewReady.value = false; previewState.value = ''; pendingPreview = null
+  exportJob.value = ''; exportReady.value = false; exportState.value = ''; pendingExport = null
+  discardPendingRequests()
+  saveMessage.value = ''
   try { localStorage.removeItem(recentProjectKey); localStorage.removeItem(recentAnalysisKey) } catch { /* Storage may be disabled. */ }
-  pendingCreate = null
-  selectedFile.value = file ?? null
+  selectedFile.value = file
   rememberUnsavedInput()
   uploadAuthorized.value = false
   uploadMessage.value = ''
@@ -959,9 +994,19 @@ function selectVideo(event: Event) {
   analysisState.value = ''
   analysisWarning.value = ''
   recoveredAnalysis.value = null
-  pendingAnalysis = null
   if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value)
-  mediaUrl.value = file ? URL.createObjectURL(file) : ''
+  mediaUrl.value = URL.createObjectURL(file)
+}
+function sourceMetadata(event: Event) {
+  sourceError.value = ''
+  const seconds = (event.target as HTMLVideoElement).duration
+  selectedDuration.value = selectedFile.value && Number.isFinite(seconds) && seconds > 0 ? seconds : null
+}
+function sourcePlaybackError() {
+  selectedDuration.value = null
+  sourceError.value = selectedFile.value && !uploadedId.value
+    ? (selectedSizeError.value ? '无法在本机读取或播放该视频。' : '无法在本机读取或播放该视频；仍可上传，由服务端检查格式。')
+    : '原片无法播放，请检查素材是否存在及浏览器是否支持该格式。'
 }
 function hashFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1341,7 +1386,7 @@ function restoreAnalysis() {
   pollAnalysis(id, analysisGeneration, analysisInputSnapshot, true)
 }
 function applyRecoveredAnalysis() {
-  if (analysisBusy.value || saving.value) return
+  if (analysisBusy.value || saving.value || uploadBusy.value || previewBusy.value || exportBusy.value || previewCancelBusy.value || exportCancelBusy.value) return
   if (pendingAnalysis) { analysisState.value = '上次分析提交结果未知，请先重试原请求。'; return }
   if (!recoveredAnalysis.value) return
   const result = recoveredAnalysis.value
@@ -1351,9 +1396,20 @@ function applyRecoveredAnalysis() {
     analysisState.value = '任务结果格式不完整，无法载入，请重新提交分析。'
     return
   }
-  if ((localProject.value || firstId.value || transcript.value.trim() || topic.value.trim() || keyword.value.trim() || selectedFile.value) &&
-      !window.confirm(`载入分析结果会替换当前目标、转写和片段编辑。${localProject.value ? '已保存的项目不会改变。' : ''}继续吗？`)) return
+  const warning = uncertainRequestWarning()
+  if ((localProject.value || firstId.value || transcript.value.trim() || topic.value.trim() || keyword.value.trim() || selectedFile.value || warning) &&
+      !window.confirm(`载入分析结果会替换当前目标、转写和片段编辑。${localProject.value ? '已保存的项目不会改变。' : ''}${warning}\n\n继续吗？`)) return
+  discardPendingRequests()
   inputVersion++
+  localProject.value = null
+  editingIntent.value = false
+  firstId.value = ''; lastId.value = ''; captionEdits.value = {}
+  validation.value = ''; validationError.value = ''; saveMessage.value = ''
+  savedEditVersion = -1
+  previewGeneration++; exportGeneration++
+  window.clearTimeout(previewTimer); window.clearTimeout(exportTimer)
+  previewJob.value = ''; previewReady.value = false; previewState.value = ''
+  exportJob.value = ''; exportReady.value = false; exportState.value = ''
   topic.value = result.context.topic
   keyword.value = result.context.requiredKeyword
   duration.value = result.context.targetSec
@@ -1535,7 +1591,7 @@ async function submit() {
         <ul v-if="projects.length" class="project-list">
           <li v-for="project in projects" :key="project.id">
             <div><strong>{{ project.topic || '未命名项目' }}</strong><p class="hint">第 {{ project.revision }} 版 · {{ updatedLabel(project.updatedAt) }}</p><p class="hint">{{ expiryLabel(project.expiresAt) }}</p></div>
-            <div class="project-actions"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy || deleteBusy" @click="openProject(project.id)">打开</button>
+            <div class="project-actions"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy || deleteBusy || previewBusy || exportBusy || previewCancelBusy || exportCancelBusy" @click="openProject(project.id)">打开</button>
               <button type="button" class="secondary danger" :disabled="saving || uploadBusy || analysisBusy || deleteBusy || projectsLoading" :aria-label="`清理项目 ${project.topic || project.id}`" @click="deleteTarget = project; deletionMessage = ''">清理</button></div>
           </li>
         </ul>
@@ -1556,15 +1612,24 @@ async function submit() {
         <button type="button" class="secondary" :disabled="deletionsLoading" @click="loadDeletions()">刷新清理状态</button>
       </details>
       <p v-if="deletionMessage" class="warning" role="status">{{ deletionMessage }}</p>
-      <label for="restore-id">按编号恢复项目</label><div class="row"><input id="restore-id" v-model="restoreId" placeholder="输入本地项目编号"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy || deleteBusy" @click="openProject(restoreId)">读取项目</button></div><p v-if="restoreMessage" role="status" class="hint">{{ restoreMessage }}</p>
+      <label for="restore-id">按编号恢复项目</label><div class="row"><input id="restore-id" v-model="restoreId" placeholder="输入本地项目编号"><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy || deleteBusy || previewBusy || exportBusy || previewCancelBusy || exportCancelBusy" @click="openProject(restoreId)">读取项目</button></div><p v-if="restoreMessage" role="status" class="hint">{{ restoreMessage }}</p>
     </section>
     <div class="layout"><section class="card"><div class="section-head"><div><span class="step">01</span><h2>描述你的目标</h2></div><p>支持带时间码的逐句转写</p></div>
-      <label for="video-file">选择视频 <small>选填</small></label><input id="video-file" ref="videoFileInput" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy" @change="selectVideo"><video v-if="sourceUrl" ref="video" class="player" :src="sourceUrl" controls playsinline preload="metadata" aria-label="原片播放器" @error="sourceError = '原片无法播放，请检查素材是否存在及浏览器是否支持该格式。'" @loadedmetadata="sourceError = ''"></video><p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p><label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label><button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button><progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
+      <label for="video-file">选择视频 <small>选填</small></label>
+      <input id="video-file" ref="videoFileInput" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy || saving || analysisBusy || previewBusy || exportBusy || previewCancelBusy || exportCancelBusy" @change="selectVideo">
+      <p v-if="selectedFile" class="hint file-info">当前选择：{{ selectedFile.name }} · {{ selectedSize }}<template v-if="selectedDuration !== null"> · {{ clock(selectedDuration * 1000) }}</template></p>
+      <p v-if="selectedSizeError" class="error" role="status">{{ selectedSizeError }}</p>
+      <p class="hint">支持 MP4/MOV、H.264/AAC、1–20 分钟、最大 1 GiB。也可在电脑上传，稍后在手机审片。</p>
+      <video v-if="sourceUrl" ref="video" class="player" :src="sourceUrl" controls playsinline preload="metadata" aria-label="原片播放器" @error="sourcePlaybackError" @loadedmetadata="sourceMetadata"></video>
+      <p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p>
+      <label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label>
+      <button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy || !!selectedSizeError" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button>
+      <progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" :readonly="!!localProject" maxlength="200" placeholder="例如：窗边布光" required>
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration" :disabled="!!localProject"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" :readonly="!!localProject" maxlength="200" placeholder="例如：阴天"></div></div>
       <label v-if="rerankConfigured" class="consent"><input v-model="useLocalModel" type="checkbox" :disabled="busy || analysisBusy || saving">允许本机模型服务重排候选</label><p v-if="rerankConfigured" class="hint">启用后会向本机模型服务发送候选原文及上下文；请先确认该服务没有转发到外部。后台执行器也须配置同一模型。</p>
       <button v-if="localProject && !editingIntent" type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="beginIntentEdit">更改项目目标</button><div v-if="localProject && editingIntent" class="intent-editor"><p class="hint">更新后可复用原片与转写，需要重新选择片段并保存。</p><label for="intent-topic">新主题</label><input id="intent-topic" v-model="intentTopic" maxlength="200"><div class="row"><div><label for="intent-duration">新目标时长</label><select id="intent-duration" v-model.number="intentDuration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="intent-keyword">新必含原话</label><input id="intent-keyword" v-model="intentKeyword" maxlength="200"></div></div><p v-if="intentMessage" class="warning" role="status">{{ intentMessage }}</p><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="updateProjectIntent">确认更新目标</button> <button type="button" class="secondary" :disabled="saving" @click="editingIntent = false">收起</button></div>
-      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy" @click="cancelAnalysis">取消任务</button> <button v-if="['FAILED', 'CANCELLED'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy || saving" @click="retryAnalysis">{{ analysisBusy ? '提交中…' : '重试分析' }}</button> <button v-if="recoveredAnalysis" type="button" class="secondary" :disabled="analysisBusy || saving" @click="applyRecoveredAnalysis">载入任务结果</button></div>
+      <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy" @click="cancelAnalysis">取消任务</button> <button v-if="['FAILED', 'CANCELLED'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy || saving" @click="retryAnalysis">{{ analysisBusy ? '提交中…' : '重试分析' }}</button> <button v-if="recoveredAnalysis" type="button" class="secondary" :disabled="analysisBusy || saving || uploadBusy || previewBusy || exportBusy || previewCancelBusy || exportCancelBusy" @click="applyRecoveredAnalysis">载入任务结果</button></div>
       <p v-if="analysisWarning" class="warning" role="status">{{ analysisWarning }}</p><label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
