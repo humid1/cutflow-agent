@@ -24,11 +24,15 @@
 
 审片保护：[编辑保护三轮自查](audits/05-draft-protection.md)。
 
+选段与回听：[手选与上下文回听三轮自查](audits/06-selection-review.md)。
+
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。
+
+选段校验：[必含原话预检查实现与边界](keyword-check-implementation.md)。
 
 语音验证：[真实模型与公开语音链路冒烟记录](real-speech-verification.md)。
 

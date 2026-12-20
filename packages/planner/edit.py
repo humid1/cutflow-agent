@@ -10,6 +10,11 @@ class EditError(ValueError):
         self.code = code
 
 
+def keyword_matches(sentences: list[Sentence], keyword: str) -> bool:
+    keyword = normalize(keyword)
+    return not keyword or any(keyword in normalize(sentence.text) for sentence in sentences)
+
+
 def build_edit(sentences: list[Sentence], cues: list[dict], duration_ms: int,
                first_id: str, last_id: str, keyword: str, overrides: list[dict],
                layout: str) -> dict:
@@ -25,8 +30,7 @@ def build_edit(sentences: list[Sentence], cues: list[dict], duration_ms: int,
         raise EditError('INVALID_DURATION', '片段时长需在 20 至 75 秒之间。')
     if layout not in ('contain', 'cover'):
         raise EditError('INVALID_LAYOUT', '不支持的画面布局。')
-    keyword = normalize(keyword)
-    if keyword and not any(keyword in normalize(s.text) for s in selected):
+    if not keyword_matches(selected, keyword):
         raise EditError('KEYWORD_MISSING', '所选原文不包含必含词。')
     cue_map = {}
     previous_end = 0

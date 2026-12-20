@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'packages' / 'planner'))
 from planner import Sentence, select, validate_sentences, diagnose_empty
 from local_reranker import configured as configured_reranker
-from edit import EditError, build_edit
+from edit import EditError, build_edit, keyword_matches
 from apps.api.auth_store import AuthStore, LoginRateLimited
 from apps.api.guarded_media import GuardedMediaResponse
 from apps.api.local_revisions import LocalRevisions, Conflict
@@ -120,6 +120,13 @@ class EditRequest(BaseModel):
     sentences: list[TranscriptSentence] = Field(max_length=2000)
     cues: list[Caption] = Field(max_length=5000)
     captionOverrides: list[CaptionOverride] = Field(default_factory=list, max_length=5000)
+
+
+class KeywordCheckRequest(BaseModel):
+    firstSentenceId: str = Field(min_length=1, max_length=100)
+    lastSentenceId: str = Field(min_length=1, max_length=100)
+    requiredKeyword: str = Field(default='', max_length=200)
+    sentences: list[TranscriptSentence] = Field(min_length=1, max_length=2000)
 
 
 class LocalProjectRequest(BaseModel):
@@ -343,6 +350,20 @@ def validate_edit(request: EditRequest):
         raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={'code': 'INVALID_TRANSCRIPT', 'message': str(exc)}) from exc
+
+
+@app.post('/api/local/edit/keyword-check')
+def check_edit_keyword(request: KeywordCheckRequest):
+    sentences = [Sentence(s.id, s.startMs, s.endMs, s.text) for s in request.sentences]
+    try:
+        validate_sentences(sentences)
+        positions = {sentence.id: index for index, sentence in enumerate(sentences)}
+        first, last = positions[request.firstSentenceId], positions[request.lastSentenceId]
+        if first > last:
+            raise ValueError('Invalid range')
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=422, detail={'code': 'INVALID_RANGE', 'message': '请检查转写和首尾句。'}) from exc
+    return {'matched': keyword_matches(sentences[first:last + 1], request.requiredKeyword)}
 
 
 @app.post('/api/local/projects', status_code=201)

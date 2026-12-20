@@ -36,7 +36,10 @@ const uploadProgress = ref(0)
 const uploadedId = ref('')
 const sourceUrl = computed(() => uploadedId.value ? `/api/local/uploads/${uploadedId.value}/media` : mediaUrl.value)
 const sourceError = ref('')
-watch(sourceUrl, () => { sourceError.value = ''; selectedDuration.value = null })
+const contextPlaybackEnd = ref<number | null>(null)
+const contextPlaybackMessage = ref('')
+let contextPlaybackGeneration = 0
+watch(sourceUrl, () => { sourceError.value = ''; selectedDuration.value = null; contextPlaybackEnd.value = null; contextPlaybackMessage.value = ''; contextPlaybackGeneration++ })
 const analysisJob = ref('')
 const analysisJobStatus = ref('')
 const analysisWarning = ref('')
@@ -72,6 +75,11 @@ const selectedRange = computed(() => {
   return { valid: true, startMs, endMs, durationMs, outsideEdits,
     message: Math.abs(differenceMs) > 5000 ? `与目标相差 ${secondsText(Math.abs(differenceMs))} 秒，请检查切点。` : '' }
 })
+const keywordCheckState = ref<'idle' | 'checking' | 'matched' | 'missing' | 'error'>('idle')
+const canSaveSelection = computed(() => selectedRange.value.valid && (!keyword.value || keywordCheckState.value === 'matched'))
+let keywordCheckGeneration = 0
+let keywordCheckTimer: number | undefined
+let keywordCheckController: AbortController | null = null
 const validation = ref('')
 const validationError = ref('')
 const validating = ref(false)
@@ -220,6 +228,11 @@ async function initializeSession() {
 }
 
 function onSessionVisibilityChange() {
+  if (document.visibilityState === 'hidden' && contextPlaybackEnd.value !== null && video.value && !video.value.paused) {
+    contextPlaybackGeneration++
+    video.value.pause()
+    contextPlaybackMessage.value = '页面进入后台，回听已暂停；返回后可在播放器继续。'
+  }
   if (sessionReady.value && document.visibilityState === 'visible' && !sessionReloading) {
     void checkSession()
     void verifyCurrentProject()
@@ -759,6 +772,35 @@ watch([firstId, lastId, layout, captionEdits], () => {
   previewReady.value = false
   previewState.value = previewJob.value ? '编辑内容已变化，请保存后重新生成样片。' : ''
 }, { deep: true, flush: 'sync' })
+function checkSelectedKeyword() {
+  const generation = ++keywordCheckGeneration
+  window.clearTimeout(keywordCheckTimer)
+  keywordCheckController?.abort()
+  keywordCheckController = null
+  if (!keyword.value || !selectedRange.value.valid) { keywordCheckState.value = 'idle'; return }
+  keywordCheckState.value = 'checking'
+  const body = JSON.stringify({ firstSentenceId: firstId.value, lastSentenceId: lastId.value,
+    requiredKeyword: keyword.value, sentences: submittedSentences.value })
+  keywordCheckTimer = window.setTimeout(async () => {
+    const controller = new AbortController()
+    keywordCheckController = controller
+    const timeout = window.setTimeout(() => controller.abort(), 10000)
+    try {
+      const response = await apiFetch('/api/local/edit/keyword-check', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body, signal: controller.signal })
+      const result = await response.json()
+      if (generation !== keywordCheckGeneration) return
+      if (!response.ok || typeof result?.matched !== 'boolean') throw new Error('Keyword check failed')
+      keywordCheckState.value = result.matched ? 'matched' : 'missing'
+    } catch {
+      if (generation === keywordCheckGeneration) keywordCheckState.value = 'error'
+    } finally {
+      window.clearTimeout(timeout)
+      if (keywordCheckController === controller) keywordCheckController = null
+    }
+  }, 200)
+}
+watch([firstId, lastId, keyword, submittedSentences], checkSelectedKeyword, { flush: 'sync' })
 function confirmSelectionReplacement(first: string, last: string) {
   if (!firstId.value) return true
   const editedCaption = submittedSentences.value.some(s => captionEdits.value[s.id] !== undefined && captionEdits.value[s.id] !== s.text)
@@ -884,7 +926,7 @@ async function createProject() {
 }
 async function saveRevision() {
   const project = localProject.value
-  if (!project || !firstId.value || saving.value || !selectedRange.value.valid) return
+  if (!project || !firstId.value || saving.value || !canSaveSelection.value) return
   if (pendingRestore?.projectId === project.id || pendingIntent?.projectId === project.id) { saveMessage.value = '上次请求结果未知，请先重试原请求。'; return }
   if (selectedRange.value.outsideEdits && !window.confirm(`有 ${selectedRange.value.outsideEdits} 条已修改的字幕不在所选范围内，本次保存不会包含这些修改。继续吗？`)) return
   const sentences = submittedSentences.value
@@ -1004,6 +1046,9 @@ function sourceMetadata(event: Event) {
 }
 function sourcePlaybackError() {
   selectedDuration.value = null
+  contextPlaybackGeneration++
+  contextPlaybackEnd.value = null
+  contextPlaybackMessage.value = ''
   sourceError.value = selectedFile.value && !uploadedId.value
     ? (selectedSizeError.value ? '无法在本机读取或播放该视频。' : '无法在本机读取或播放该视频；仍可上传，由服务端检查格式。')
     : '原片无法播放，请检查素材是否存在及浏览器是否支持该格式。'
@@ -1090,7 +1135,7 @@ async function uploadVideo() {
     uploadMessage.value = e instanceof TypeError ? '网络中断，请重试以恢复进度。' : (e as Error).message
   } finally { uploadBusy.value = false }
 }
-onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); window.clearInterval(projectCheckTimer); window.removeEventListener('storage', onSessionStorageChange); window.removeEventListener('pageshow', onPageShow); document.removeEventListener('visibilitychange', onSessionVisibilityChange); sessionChannel?.close(); analysisGeneration++; previewGeneration++; exportGeneration++; window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); window.clearInterval(projectCheckTimer); window.removeEventListener('storage', onSessionStorageChange); window.removeEventListener('pageshow', onPageShow); document.removeEventListener('visibilitychange', onSessionVisibilityChange); sessionChannel?.close(); analysisGeneration++; previewGeneration++; exportGeneration++; keywordCheckGeneration++; keywordCheckController?.abort(); window.clearTimeout(keywordCheckTimer); window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
 function taskStage(stage: string, kind: 'analyze' | 'preview' | 'export') {
   const labels: Record<string, string> = {
     starting: '准备任务', probe: '检查素材', extract_audio: '提取音频', transcribe: '识别语音',
@@ -1505,8 +1550,49 @@ function showContext(candidate: Candidate): Sentence[] {
 }
 function seek(ms: number) {
   if (!video.value) return
-  video.value.currentTime = ms / 1000
-  video.value.focus()
+  contextPlaybackGeneration++
+  contextPlaybackEnd.value = null
+  try {
+    video.value.currentTime = ms / 1000
+    video.value.focus()
+    contextPlaybackMessage.value = '已定位原片，请使用播放器回听。'
+  } catch {
+    contextPlaybackMessage.value = '暂时无法定位，请等待原片加载后重试。'
+  }
+}
+function playContext(candidate: Candidate) {
+  const player = video.value
+  const context = showContext(candidate)
+  if (!player || !context.length) return
+  const start = context[0]!.startMs / 1000
+  const end = context[context.length - 1]!.endMs / 1000
+  const generation = ++contextPlaybackGeneration
+  try {
+    player.currentTime = start
+    contextPlaybackEnd.value = end
+    contextPlaybackMessage.value = `正在回听原片 ${clock(start * 1000)} — ${clock(end * 1000)}。`
+    player.focus()
+    void player.play().catch(() => {
+      if (generation !== contextPlaybackGeneration) return
+      contextPlaybackMessage.value = '无法自动播放，请在原片播放器中点击播放；到达上下文结尾后会暂停。'
+    })
+  } catch {
+    contextPlaybackEnd.value = null
+    contextPlaybackMessage.value = '暂时无法定位，请等待原片加载后重试。'
+  }
+}
+function stopContextAtEnd() {
+  if (video.value && contextPlaybackEnd.value !== null && video.value.currentTime >= contextPlaybackEnd.value) {
+    video.value.pause()
+    contextPlaybackEnd.value = null
+    contextPlaybackMessage.value = '已播放完这段上下文。'
+  }
+}
+function onSourceEnded() {
+  if (contextPlaybackEnd.value !== null) {
+    contextPlaybackEnd.value = null
+    contextPlaybackMessage.value = '原片已播放结束，请核对转写时间。'
+  }
 }
 
 function parseTranscript(value: string): Sentence[] {
@@ -1620,8 +1706,8 @@ async function submit() {
       <p v-if="selectedFile" class="hint file-info">当前选择：{{ selectedFile.name }} · {{ selectedSize }}<template v-if="selectedDuration !== null"> · {{ clock(selectedDuration * 1000) }}</template></p>
       <p v-if="selectedSizeError" class="error" role="status">{{ selectedSizeError }}</p>
       <p class="hint">支持 MP4/MOV、H.264/AAC、1–20 分钟、最大 1 GiB。也可在电脑上传，稍后在手机审片。</p>
-      <video v-if="sourceUrl" ref="video" class="player" :src="sourceUrl" controls playsinline preload="metadata" aria-label="原片播放器" @error="sourcePlaybackError" @loadedmetadata="sourceMetadata"></video>
-      <p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p>
+      <video v-if="sourceUrl" ref="video" class="player" :src="sourceUrl" controls playsinline preload="metadata" aria-label="原片播放器" @error="sourcePlaybackError" @loadedmetadata="sourceMetadata" @timeupdate="stopContextAtEnd" @ended="onSourceEnded"></video>
+      <p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p><p v-if="contextPlaybackMessage" class="hint" role="status">{{ contextPlaybackMessage }}</p>
       <label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label>
       <button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy || !!selectedSizeError" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button>
       <progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
@@ -1635,13 +1721,14 @@ async function submit() {
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
       <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p v-if="diagnostics?.code === 'KEYWORD_NOT_FOUND'">转写中没有准确找到必含原话，请回听并核对。手选时仍会按原文严格校验。</p><p v-else-if="diagnostics?.code === 'TOPIC_NOT_FOUND'">转写中没有找到足够的主题线索，请检查主题或原文后重试。</p><p v-else>没有找到符合条件的连续片段，可以调整条件或手选句子。</p><div v-if="diagnostics?.suggestions?.length" class="similar-cues"><p>以下是有一处字符差异的原文线索，仅供回听，不代表必含词已命中。</p><ul class="context"><li v-for="item in diagnostics.suggestions" :key="item.sentenceId"><button type="button" class="time-link" :disabled="!sourceUrl || !!sourceError" @click="seek(item.startMs)">{{ clock(item.startMs) }}</button><span>{{ item.text }}</span></li></ul><p v-if="!sourceUrl" class="hint">关联原片后可点击时间回听。</p></div><p v-if="diagnostics?.scanTruncated" class="hint">仅检查了部分转写，请继续人工核对。</p></div>
-      <div v-else class="candidate-list"><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
+      <div v-else class="candidate-list"><p v-if="sourceUrl" class="hint">回听在上下文结尾附近暂停，精确切点以保存的时间为准。</p><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" :disabled="!sourceUrl || !!sourceError" @click="playContext(item)">回听前后文</button> <button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>
       <div class="range-summary" aria-live="polite"><p v-if="selectedRange.startMs !== undefined && selectedRange.endMs !== undefined && selectedRange.durationMs !== undefined">{{ preciseClock(selectedRange.startMs) }} — {{ preciseClock(selectedRange.endMs) }} · {{ secondsText(selectedRange.durationMs) }} 秒</p><p v-if="selectedRange.message" :class="selectedRange.valid ? 'warning' : 'error'">{{ selectedRange.message }}</p><p v-if="selectedRange.outsideEdits" class="warning">{{ selectedRange.outsideEdits }} 条已修改字幕在片段范围外，本次保存不会包含。</p></div>
+      <p v-if="keywordCheckState === 'checking'" class="hint" role="status">正在核对所选原文中的必含词…</p><p v-else-if="keywordCheckState === 'missing'" class="error" role="status">所选原文不包含必含词；修改字幕不能改变原声，请调整片段或先移除必含词。</p><div v-else-if="keywordCheckState === 'error'"><p class="warning" role="status">暂时无法核对必含词，请检查连接并重试。</p><button type="button" class="secondary" @click="checkSelectedKeyword">重试核对</button></div>
       <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，可能遮挡画面。请在样片中检查，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
-    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。新项目将在创建 7 天后撤销访问并进入清理。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !selectedRange.valid" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
+    <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。新项目将在创建 7 天后撤销访问并进入清理。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !canSaveSelection" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
       <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
     </section>
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="retryMediaJob('preview')">{{ previewBusy ? '提交中…' : '重试样片' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>

@@ -57,3 +57,21 @@ class EditTest(unittest.TestCase):
         self.assertEqual(exc.exception.code, 'OVERRIDE_OUTSIDE_RANGE')
         with self.assertRaises(EditError):
             build_edit(self.sentences, self.cues, 60000, 's2', 's1', '', [], 'contain')
+
+    def test_range_duration_boundaries_and_unknown_sentence(self):
+        for length, accepted in [(19999, False), (20000, True), (75000, True), (75001, False)]:
+            with self.subTest(length=length):
+                sentences = [Sentence('s1', 0, length, '测试原文')]
+                if accepted:
+                    edit = build_edit(sentences, [], length, 's1', 's1', '', [], 'contain')
+                    self.assertEqual(edit['source']['outMs'], length)
+                else:
+                    with self.assertRaises(EditError) as exc:
+                        build_edit(sentences, [], length, 's1', 's1', '', [], 'contain')
+                    self.assertEqual(exc.exception.code, 'INVALID_DURATION')
+        with self.assertRaises(EditError) as exc:
+            build_edit(self.sentences, self.cues, 60000, 'missing', 's2', '', [], 'contain')
+        self.assertEqual(exc.exception.code, 'INVALID_RANGE')
+        with self.assertRaises(EditError) as exc:
+            build_edit(self.sentences, self.cues, 54000, 's1', 's2', '', [], 'contain')
+        self.assertEqual(exc.exception.code, 'INVALID_TRANSCRIPT')

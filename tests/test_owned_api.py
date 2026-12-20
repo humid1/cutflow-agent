@@ -61,6 +61,31 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
+    def test_keyword_precheck_is_not_authority_for_saving_project(self):
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 20000, 'text': '阴天的窗边。'},
+                     {'id': 's2', 'startMs': 20000, 'endMs': 40000, 'text': '窗边布光。'}]
+        response = self.client_a.post('/api/local/projects', headers={'Idempotency-Key': 'keyword-project'}, json={
+            'durationMs': 40000, 'topic': '窗边', 'requiredKeyword': '阴天', 'targetSec': 30,
+            'sentences': sentences, 'cues': sentences})
+        self.assertEqual(response.status_code, 201, response.text)
+        project = response.json()
+        fake = [{'id': 's2', 'startMs': 20000, 'endMs': 40000, 'text': '阴天的窗边布光。'}]
+        check = {'firstSentenceId': 's2', 'lastSentenceId': 's2', 'requiredKeyword': '阴天', 'sentences': fake}
+        self.assertEqual(TestClient(api.app).post('/api/local/edit/keyword-check', json=check).status_code, 401)
+        no_csrf = TestClient(api.app)
+        no_csrf.cookies.update(self.client_a.cookies)
+        self.assertEqual(no_csrf.post('/api/local/edit/keyword-check', json=check).status_code, 403)
+        self.assertEqual(self.client_a.post('/api/local/edit/keyword-check', json=check).json(), {'matched': True})
+        path = f"/api/local/projects/{project['id']}/revisions"
+        body = {'intentId': project['intentId'], 'baseRevision': 0, 'firstSentenceId': 's2', 'lastSentenceId': 's2',
+                'layout': 'contain', 'captionOverrides': [{'cueId': 's2', 'text': '阴天的窗边布光。'}]}
+        other = self.client_b.post(path, headers={'Idempotency-Key': 'other-save'}, json=body)
+        self.assertEqual(other.status_code, 404)
+        rejected = self.client_a.post(path, headers={'Idempotency-Key': 'own-save'}, json=body)
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        self.assertEqual(rejected.json()['detail']['code'], 'KEYWORD_MISSING')
+        self.assertEqual(self.client_a.get(f"/api/local/projects/{project['id']}").json()['revision'], 0)
+
     def test_session_status_and_csrf_cookie(self):
         client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         self.assertEqual(client.get('/api/local/session').json(), {'authRequired': True, 'authenticated': False})

@@ -96,6 +96,36 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json()['detail']['code'], 'KEYWORD_MISSING')
 
+    def test_keyword_check_matches_save_rules_and_rejects_invalid_range(self):
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 20000, 'text': '阴天与 Straße。'},
+                     {'id': 's2', 'startMs': 20000, 'endMs': 40000, 'text': '窗边布光。'}]
+        body = {'firstSentenceId': 's1', 'lastSentenceId': 's1', 'requiredKeyword': 'STRASSE', 'sentences': sentences}
+        response = self.client.post('/api/local/edit/keyword-check', json=body)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'matched': True})
+        body.update(firstSentenceId='s2', lastSentenceId='s2', requiredKeyword='阴天')
+        self.assertEqual(self.client.post('/api/local/edit/keyword-check', json=body).json(), {'matched': False})
+        body.update(firstSentenceId='s2', lastSentenceId='s1')
+        self.assertEqual(self.client.post('/api/local/edit/keyword-check', json=body).status_code, 422)
+        body.update(firstSentenceId='missing', lastSentenceId='s2')
+        self.assertEqual(self.client.post('/api/local/edit/keyword-check', json=body).status_code, 422)
+
+    def test_keyword_precheck_agrees_with_edit_validation(self):
+        cases = [('Straße', 'STRASSE', True), ('Ａ Ｂ', 'ab', True),
+                 ('阴天窗边', '晴天', False), ('阴天', ' \t ', True), ('窗边', '', True)]
+        for text, keyword, expected in cases:
+            with self.subTest(text=text, keyword=keyword):
+                sentences = [{'id': 's1', 'startMs': 0, 'endMs': 20000, 'text': text}]
+                check = {'firstSentenceId': 's1', 'lastSentenceId': 's1',
+                         'requiredKeyword': keyword, 'sentences': sentences}
+                preview = self.client.post('/api/local/edit/keyword-check', json=check)
+                validation = self.client.post('/api/local/edit/validate', json={**check, 'durationMs': 20000, 'cues': sentences})
+                self.assertEqual(preview.status_code, 200)
+                self.assertEqual(preview.json()['matched'], expected)
+                self.assertEqual(validation.status_code, 200 if expected else 422)
+                if not expected:
+                    self.assertEqual(validation.json()['detail']['code'], 'KEYWORD_MISSING')
+
     def test_edit_validation_rejects_duplicate_cue_ids(self):
         cue = {'id': 'c1', 'startMs': 0, 'endMs': 1000, 'text': '阴天'}
         request = {'durationMs': 45000, 'firstSentenceId': 's1', 'lastSentenceId': 's1',
