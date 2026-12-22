@@ -107,6 +107,8 @@ npm run build
 
 自动测试包含合成媒体、上传、任务和渲染回归；语音识别集成测试使用模拟转写。真实模型已在一段合成中文语音上运行，识别出现错字，详见 [本地验证记录](docs/asr-local-verification.md)；重复转写提示已用真实模型和公开语音冒烟复核，见 [真实语音验证记录](docs/real-speech-verification.md)，两者均不能证明真实素材识别质量。双分辨率时间映射、旋转和可变帧率的合成检查见 [媒体验证记录](docs/media-sync-verification.md)。移动真机、其他音画时间戳组合、完整字幕视觉质量和真实素材仍需按 [验收计划](docs/07-delivery.md) 验证。
 
+窄屏布局和字幕视口的桌面模拟检查及限制见 [移动端适配自查](docs/audits/07-mobile-review.md)；这些模拟不替代手机真机验证。
+
 可选运行双账号媒体闭环冒烟测试（使用合成视频、手工转写和真实 FFmpeg，无需语音模型）：
 
 ```powershell

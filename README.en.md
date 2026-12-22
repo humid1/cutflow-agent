@@ -107,6 +107,8 @@ npm run build
 
 Automated tests cover synthetic media, uploads, jobs and rendering. The transcription integration test uses a stub. A real model was also run once on synthetic Chinese speech and made recognition errors; see the [local verification record](docs/asr-local-verification.md) (Chinese). The repeated-transcript warning was also smoke-checked with a real model and public speech; see the [real-speech verification record](docs/real-speech-verification.md) (Chinese). Neither check establishes real-world accuracy. Synthetic checks of timing, rotation and variable frame rates are described in the [media verification record](docs/media-sync-verification.md) (Chinese). Mobile devices, other timestamp combinations, full caption presentation and real footage still need the [acceptance plan](docs/07-delivery.md).
 
+See the [mobile layout review](docs/audits/07-mobile-review.md) (Chinese) for desktop simulations and their limits; these do not replace testing on phones.
+
 Optionally run the two-account media smoke test with synthetic video, a manual transcript and real FFmpeg (no speech model required):
 
 ```powershell

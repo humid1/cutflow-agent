@@ -26,6 +26,8 @@
 
 选段与回听：[手选与上下文回听三轮自查](audits/06-selection-review.md)。
 
+移动端适配：[H5 窄屏与输入适配三轮自查](audits/07-mobile-review.md)。
+
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
