@@ -28,6 +28,8 @@
 
 移动端适配：[H5 窄屏与输入适配三轮自查](audits/07-mobile-review.md)。
 
+候选重排：[候选池去重三轮自查](audits/08-rerank-diversity.md)。
+
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。

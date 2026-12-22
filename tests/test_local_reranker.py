@@ -25,6 +25,8 @@ class LocalRerankerTest(unittest.TestCase):
             def do_POST(self):
                 received.append((self.path, json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
                 answer = answers[min(len(received) - 1, len(answers) - 1)]
+                if callable(answer):
+                    answer = answer(received[-1][1])
                 body = json.dumps({'message': {'content': json.dumps(answer)}}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
@@ -100,3 +102,37 @@ class LocalRerankerTest(unittest.TestCase):
         self.assertEqual(result['ranking']['mode'], 'model')
         self.assertEqual([(c['inMs'], c['outMs']) for c in result['candidates']], [(50000, 95000), (0, 45000)])
         self.assertEqual(len(received), 1)
+
+    def test_diverse_candidates_reach_real_child_and_invalid_output_falls_back(self):
+        from fastapi.testclient import TestClient
+        from apps.api import main as api
+        def reverse(body):
+            request = json.loads(body['messages'][1]['content'])
+            return {'windowIds': [window['id'] for window in reversed(request['windows'])]}
+        port, received = self.server([reverse])
+        body = {'topic': '窗边', 'requiredKeyword': '阴天', 'targetSec': 45,
+                'sentences': [{'id': f's{i}', 'startMs': i * 5000, 'endMs': (i + 1) * 5000,
+                               'text': '阴天窗边。'} for i in range(15)]}
+        with patch.dict(os.environ, {'CUTFLOW_RERANK_MODEL': 'local-model', 'CUTFLOW_RERANK_PORT': str(port)}):
+            client = TestClient(api.app)
+            rules = client.post('/api/local/plan', json=body).json()
+            result = client.post('/api/local/plan', json={**body, 'useLocalModel': True}).json()
+        self.assertEqual(result['ranking']['mode'], 'model')
+        request = json.loads(received[0][1]['messages'][1]['content'])
+        windows = request['windows']
+        self.assertGreater(len(windows), 1)
+        self.assertLessEqual(len(windows), 8)
+        spans = [(int(window['sentences'][0]['id'][1:]) * 5000,
+                  (int(window['sentences'][-1]['id'][1:]) + 1) * 5000) for window in windows]
+        for index, (start, end) in enumerate(spans):
+            for earlier_start, earlier_end in spans[:index]:
+                intersection = max(0, min(end, earlier_end) - max(start, earlier_start))
+                self.assertLessEqual(intersection / (max(end, earlier_end) - min(start, earlier_start)), .60)
+        self.assertEqual((result['candidates'][0]['inMs'], result['candidates'][0]['outMs']), spans[-1])
+        self.assertTrue(all(candidate['evidenceSentenceIds'] for candidate in result['candidates']))
+        invalid_port, invalid_received = self.server([{'windowIds': ['invented']}])
+        with patch.dict(os.environ, {'CUTFLOW_RERANK_MODEL': 'local-model', 'CUTFLOW_RERANK_PORT': str(invalid_port)}):
+            fallback = client.post('/api/local/plan', json={**body, 'useLocalModel': True}).json()
+        self.assertEqual(fallback['ranking']['mode'], 'rules_fallback')
+        self.assertEqual(fallback['candidates'], rules['candidates'])
+        self.assertEqual(len(invalid_received), 2)

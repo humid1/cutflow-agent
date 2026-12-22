@@ -59,6 +59,12 @@ def validate_sentences(sentences: list[Sentence]) -> None:
         previous_end = s.end_ms
 
 
+def _window_overlap(start: int, end: int, other_start: int, other_end: int) -> float:
+    intersection = max(0, min(end, other_end) - max(start, other_start))
+    union = max(end, other_end) - min(start, other_start)
+    return intersection / union
+
+
 def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
            required_keyword: str = '', reorder=None, ranking_info: dict | None = None) -> list[dict]:
     """Return up to three source-grounded windows, with half-open millisecond times."""
@@ -113,10 +119,18 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
     if ranking_info is not None:
         ranking_info['mode'] = 'rules'
     if reorder is not None and len(candidates) > 1:
-        pool = candidates[:8]
+        # Give the model distinct valid windows rather than near-duplicates of the
+        # highest scoring passage. The rule ordering remains the fallback.
+        pool = []
+        for candidate in candidates:
+            if all(_window_overlap(candidate[2], candidate[3], item[2], item[3]) <= .60
+                   for item in pool):
+                pool.append(candidate)
+                if len(pool) == 8:
+                    break
         windows = []
         size = 0
-        for index, (_, _, start, end, left, right, _, _) in enumerate(pool):
+        for index, (_, _, start, end, left, right, _, _) in enumerate(pool if len(pool) > 1 else []):
             context = sentences[max(0, left - 1):min(len(sentences), right + 2)]
             size += sum(len(sentence.text) + len(sentence.id) for sentence in context)
             if len(context) > 80 or size > 16000:
@@ -131,18 +145,15 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
         if (isinstance(order, list) and len(order) == len(ids) and all(isinstance(item, str) for item in order)
                 and len(set(order)) == len(ids) and set(order) == set(ids)):
             by_id = dict(zip(ids, pool))
-            candidates = [by_id[item] for item in order] + candidates[len(pool):]
+            chosen = set(pool)
+            candidates = [by_id[item] for item in order] + [candidate for candidate in candidates if candidate not in chosen]
             if ranking_info is not None:
                 ranking_info['mode'] = 'model'
-        elif ranking_info is not None:
+        elif ranking_info is not None and len(pool) > 1:
             ranking_info['mode'] = 'rules_fallback'
     selected = []
     for score, duration_delta, start, end, left, right, exact_topic, mask in candidates:
-        def overlap(other: dict) -> float:
-            intersection = max(0, min(end, other['outMs']) - max(start, other['inMs']))
-            union = max(end, other['outMs']) - min(start, other['inMs'])
-            return intersection / union
-        if all(overlap(existing) <= 0.60 for existing in selected):
+        if all(_window_overlap(start, end, existing['inMs'], existing['outMs']) <= 0.60 for existing in selected):
             topic_ids = ([sentences[i].id for i in range(left, right + 1) if topic_matches[i]] if exact_topic
                          else [sentences[i].id for i in range(left, right + 1) if topic_masks[i] & mask])
             keyword_ids = [sentences[i].id for i in range(left, right + 1) if keyword_matches[i]]
@@ -155,8 +166,14 @@ def select(sentences: list[Sentence], topic: str, target_sec: int = 45,
                 warnings.append('开头可能依赖上文，请回听')
             if left and re.search(r'如果|但是|不过|前提|只有|除非', sentences[left - 1].text):
                 warnings.append('前一句可能包含限定条件，请回听')
+            evidence_ids = set(topic_ids) | set(keyword_ids)
             candidate = {'firstSentenceId': sentences[left].id, 'lastSentenceId': sentences[right].id,
-                         'inMs': start, 'outMs': end, 'evidenceSentenceIds': list(dict.fromkeys(topic_ids + keyword_ids)),
+                         'inMs': start, 'outMs': end,
+                         'evidenceSentenceIds': [sentences[i].id for i in range(left, right + 1)
+                                                 if sentences[i].id in evidence_ids],
+                         'topicEvidenceSentenceIds': topic_ids,
+                         'keywordEvidenceSentenceIds': keyword_ids,
+                         'topicMatch': 'exact' if exact_topic else 'clues',
                          'reason': '原文包含主题' + ('和必含词' if keyword else ''), 'warnings': warnings, 'score': score}
             if not exact_topic:
                 matched = [clue for index, clue in enumerate(clues) if mask & (1 << index)]

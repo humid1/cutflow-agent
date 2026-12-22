@@ -2,7 +2,7 @@
 import { ref, computed, watch, onBeforeUnmount, onMounted } from 'vue'
 
 type Sentence = { id: string; startMs: number; endMs: number; text: string }
-type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[] }
+type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[]; topicEvidenceSentenceIds?: string[]; keywordEvidenceSentenceIds?: string[]; topicMatch?: 'exact' | 'clues' }
 type Diagnostics = { code: string; suggestions: { sentenceId: string; startMs: number; endMs: number; text: string }[]; scanTruncated: boolean }
 type Ranking = { mode: 'rules' | 'model' | 'rules_fallback' }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
@@ -1564,6 +1564,17 @@ function showContext(candidate: Candidate): Sentence[] {
   const end = all.findIndex(s => s.id === candidate.lastSentenceId)
   return start < 0 || end < start ? [] : all.slice(Math.max(0, start - 1), Math.min(all.length, end + 2))
 }
+function evidenceLabel(candidate: Candidate, sentenceId: string): string {
+  const labels: string[] = []
+  if (Array.isArray(candidate.topicEvidenceSentenceIds) && candidate.topicEvidenceSentenceIds.includes(sentenceId)) {
+    labels.push(candidate.topicMatch === 'exact' ? '主题命中' : '主题线索')
+  }
+  if (Array.isArray(candidate.keywordEvidenceSentenceIds) && candidate.keywordEvidenceSentenceIds.includes(sentenceId)) {
+    labels.push('必含原话')
+  }
+  if (labels.length) return labels.join(' · ')
+  return Array.isArray(candidate.evidenceSentenceIds) && candidate.evidenceSentenceIds.includes(sentenceId) ? '依据' : ''
+}
 function seek(ms: number) {
   if (!video.value) return
   contextPlaybackGeneration++
@@ -1737,7 +1748,7 @@ async function submit() {
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
       <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p v-if="diagnostics?.code === 'KEYWORD_NOT_FOUND'">转写中没有准确找到必含原话，请回听并核对。手选时仍会按原文严格校验。</p><p v-else-if="diagnostics?.code === 'TOPIC_NOT_FOUND'">转写中没有找到足够的主题线索，请检查主题或原文后重试。</p><p v-else>没有找到符合条件的连续片段，可以调整条件或手选句子。</p><div v-if="diagnostics?.suggestions?.length" class="similar-cues"><p>以下是有一处字符差异的原文线索，仅供回听，不代表必含词已命中。</p><ul class="context"><li v-for="item in diagnostics.suggestions" :key="item.sentenceId"><button type="button" class="time-link" :aria-label="`定位原片 ${clock(item.startMs)}`" :disabled="!sourceUrl || !!sourceError" @click="seek(item.startMs)">{{ clock(item.startMs) }}</button><span>{{ item.text }}</span></li></ul><p v-if="!sourceUrl" class="hint">关联原片后可点击时间回听。</p></div><p v-if="diagnostics?.scanTruncated" class="hint">仅检查了部分转写，请继续人工核对。</p></div>
-      <div v-else class="candidate-list"><p v-if="sourceUrl" class="hint">回听在上下文结尾附近暂停，精确切点以保存的时间为准。</p><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :aria-label="`定位原片 ${clock(sentence.startMs)}`" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="item.evidenceSentenceIds.includes(sentence.id)">依据</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" :disabled="!sourceUrl || !!sourceError" @click="playContext(item)">回听前后文</button> <button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
+      <div v-else class="candidate-list"><p v-if="sourceUrl" class="hint">回听在上下文结尾附近暂停，精确切点以保存的时间为准。</p><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :aria-label="`定位原片 ${clock(sentence.startMs)}`" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="evidenceLabel(item, sentence.id)">{{ evidenceLabel(item, sentence.id) }}</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" :disabled="!sourceUrl || !!sourceError" @click="playContext(item)">回听前后文</button> <button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>

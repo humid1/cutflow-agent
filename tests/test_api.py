@@ -25,6 +25,21 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['candidates'][0]['evidenceSentenceIds'], ['s1'])
 
+    def test_evidence_ids_follow_source_order_and_are_deduplicated(self):
+        self.data['topic'] = '窗边'
+        self.data['sentences'] = [
+            {'id': 'a', 'startMs': 0, 'endMs': 15000, 'text': '阴天的窗边。'},
+            {'id': 'b', 'startMs': 15000, 'endMs': 30000, 'text': '阴天。'},
+            {'id': 'c', 'startMs': 30000, 'endMs': 45000, 'text': '窗边。'},
+        ]
+        response = self.client.post('/api/local/plan', json=self.data)
+        self.assertEqual(response.status_code, 200)
+        candidate = response.json()['candidates'][0]
+        self.assertEqual(candidate['evidenceSentenceIds'], ['a', 'b', 'c'])
+        self.assertEqual(candidate['topicEvidenceSentenceIds'], ['a', 'c'])
+        self.assertEqual(candidate['keywordEvidenceSentenceIds'], ['a', 'b'])
+        self.assertEqual(candidate['topicMatch'], 'exact')
+
     def test_missing_keyword_and_invalid_time(self):
         self.data['requiredKeyword'] = '晴天'
         empty = self.client.post('/api/local/plan', json=self.data).json()
@@ -40,6 +55,9 @@ class ApiTest(unittest.TestCase):
         candidate = response.json()['candidates'][0]
         self.assertEqual(candidate['matchedTopicClues'], ['窗边', '布光'])
         self.assertEqual(candidate['evidenceSentenceIds'], ['s1'])
+        self.assertEqual(candidate['topicEvidenceSentenceIds'], ['s1'])
+        self.assertEqual(candidate['keywordEvidenceSentenceIds'], ['s1'])
+        self.assertEqual(candidate['topicMatch'], 'clues')
         self.assertIn('回听核对', candidate['warnings'][0])
         self.data['requiredKeyword'] = '晴天'
         self.assertEqual(self.client.post('/api/local/plan', json=self.data).json()['candidates'], [])
@@ -67,6 +85,30 @@ class ApiTest(unittest.TestCase):
             self.assertFalse(self.client.get('/api/local/capabilities').json()['rerankConfigured'])
             result = self.client.post('/api/local/plan', json={**self.data, 'useLocalModel': True}).json()
         self.assertEqual(result['ranking']['mode'], 'rules_fallback')
+
+    def test_model_reranks_distinct_source_windows_with_required_keyword(self):
+        self.data['sentences'] = [{'id': f's{i}', 'startMs': i * 5000, 'endMs': (i + 1) * 5000,
+                                   'text': '阴天的窗边布光。'} for i in range(15)]
+        seen = []
+        def rank(request):
+            seen.extend(request['windows'])
+            return [window['id'] for window in reversed(request['windows'])]
+        with patch.object(api, 'configured_reranker', return_value=SimpleNamespace(rank=rank)):
+            response = self.client.post('/api/local/plan', json={**self.data, 'useLocalModel': True})
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result['ranking']['mode'], 'model')
+        self.assertGreater(len(seen), 1)
+        self.assertTrue(all(any('阴天' in sentence['text'] for sentence in window['sentences']) for window in seen))
+        self.assertTrue(all(candidate['evidenceSentenceIds'] for candidate in result['candidates']))
+        for index, window in enumerate(seen):
+            first, last = window['sentences'][0]['id'], window['sentences'][-1]['id']
+            start, end = int(first[1:]) * 5000, (int(last[1:]) + 1) * 5000
+            for earlier in seen[:index]:
+                earlier_start = int(earlier['sentences'][0]['id'][1:]) * 5000
+                earlier_end = (int(earlier['sentences'][-1]['id'][1:]) + 1) * 5000
+                intersection = max(0, min(end, earlier_end) - max(start, earlier_start))
+                self.assertLessEqual(intersection / (max(end, earlier_end) - min(start, earlier_start)), .60)
 
     def test_similar_speech_is_not_accepted_as_required_keyword(self):
         self.data['sentences'][0]['text'] = '银天的窗边布光很柔和。'

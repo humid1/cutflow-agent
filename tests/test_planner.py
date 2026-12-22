@@ -52,7 +52,7 @@ class PlannerTest(unittest.TestCase):
                      planner.Sentence('b', 15000, 30000, '阴天。'),
                      planner.Sentence('c', 30000, 45000, '窗边。')]
         result = planner.select(sentences, '窗边', 45, '阴天')
-        self.assertEqual(result[0]['evidenceSentenceIds'], ['a', 'c', 'b'])
+        self.assertEqual(result[0]['evidenceSentenceIds'], ['a', 'b', 'c'])
         self.assertEqual((result[0]['inMs'], result[0]['outMs']), (0, 45000))
 
     def test_cross_boundary_unicode_composition_does_not_invent_evidence(self):
@@ -116,6 +116,33 @@ class PlannerTest(unittest.TestCase):
             ranking = {}
             self.assertEqual(planner.select(sentences, '窗边', reorder=lambda _: order, ranking_info=ranking), rules)
             self.assertEqual(ranking['mode'], 'rules_fallback')
+
+    def test_model_pool_is_diverse_and_invalid_response_preserves_rules(self):
+        sentences = [planner.Sentence(str(i), i * 5000, (i + 1) * 5000, '窗边。') for i in range(15)]
+        rules = planner.select(sentences, '窗边')
+        observed = []
+        def capture(request):
+            observed.extend(request['windows'])
+            return None
+        ranking = {}
+        self.assertEqual(planner.select(sentences, '窗边', reorder=capture, ranking_info=ranking), rules)
+        self.assertEqual(ranking['mode'], 'rules_fallback')
+        self.assertGreater(len(observed), 1)
+        self.assertLessEqual(len(observed), 8)
+        by_id = {sentence.id: sentence for sentence in sentences}
+        spans = [(by_id[window['sentences'][0]['id']].start_ms,
+                  by_id[window['sentences'][-1]['id']].end_ms) for window in observed]
+        for index, (start, end) in enumerate(spans):
+            for other_start, other_end in spans[:index]:
+                self.assertLessEqual(planner._window_overlap(start, end, other_start, other_end), .60)
+
+    def test_single_distinct_window_does_not_invoke_model(self):
+        sentences = [planner.Sentence('a', 0, 10000, '窗边。'),
+                     planner.Sentence('b', 10000, 45000, '窗边。')]
+        ranking = {}
+        result = planner.select(sentences, '窗边', reorder=lambda _: self.fail('model invoked'), ranking_info=ranking)
+        self.assertEqual(result, planner.select(sentences, '窗边'))
+        self.assertEqual(ranking['mode'], 'rules')
 
     def test_model_never_sees_candidates_without_required_keyword(self):
         sentences = [planner.Sentence('s1', 0, 45000, '窗边。'),
