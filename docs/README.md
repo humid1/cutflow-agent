@@ -38,6 +38,8 @@
 
 语音验证：[真实模型与公开语音链路冒烟记录](real-speech-verification.md)。
 
+句界探索：[词级时间戳可行性检查](word-timing-investigation.md)。
+
 评测工具：[转写字错率单样本与多样本计算](asr-evaluation.md)。
 
 ## 立项时优先验证
