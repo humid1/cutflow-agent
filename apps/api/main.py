@@ -278,6 +278,10 @@ def owner_of(request: Request) -> str | None:
     return getattr(request.state, 'account_id', None)
 
 
+def trace_id_of(request: Request) -> str | None:
+    return getattr(request.state, 'trace_id', None)
+
+
 class LocalSessionRequest(BaseModel):
     invitation: str = Field(min_length=1, max_length=200)
 
@@ -671,7 +675,8 @@ def create_local_analysis(request: LocalAnalysisRequest, http_request: Request, 
                        'topic': request.topic, 'targetSec': request.targetSec, 'requiredKeyword': request.requiredKeyword}
             if request.useLocalModel:
                 payload['useLocalModel'] = True
-            return job_store().create('analyze', payload, idempotency_key, owner_id=owner)
+            return job_store().create('analyze', payload, idempotency_key, owner_id=owner,
+                                       trace_id=trace_id_of(http_request))
         job_id = (app.state.revisions.with_available_upload(request.uploadId, create)
                   if app.state.revisions is not None else create())
         return {'jobId': job_id}
@@ -769,7 +774,8 @@ def retry_local_job(job_id: str, request: LocalRetryRequest, http_request: Reque
                 source = upload_store().completed_path(upload_id, owner)
                 if payload.get('source') != str(source) or payload.get('model') != str(app.state.model):
                     raise ValueError('JOB_CONTEXT_CHANGED')
-                return store.retry(job_id, idempotency_key, original, owner, request_context=context)
+                return store.retry(job_id, idempotency_key, original, owner, request_context=context,
+                                   trace_id=trace_id_of(http_request))
             retry_id = (app.state.revisions.with_available_upload(upload_id, retry_analysis)
                         if app.state.revisions is not None else retry_analysis())
         elif kind in ('preview', 'export'):
@@ -794,7 +800,8 @@ def retry_local_job(job_id: str, request: LocalRetryRequest, http_request: Reque
                         raise Conflict('PREVIEW_MISMATCH')
                 return store.retry(job_id, idempotency_key, original, owner, dedupe_key=dedupe,
                                    reusable=lambda job: current_render_artifact(job) is not None,
-                                   request_context=context, next_payload=next_payload)
+                                   request_context=context, next_payload=next_payload,
+                                   trace_id=trace_id_of(http_request))
             retry_id = revision_store().with_current_revision(project_id, intent, revision, retry_render, owner)
         else:
             raise ValueError('INVALID_JOB')
@@ -819,7 +826,8 @@ def create_local_preview(project_id: str, request: LocalPreviewRequest, http_req
                                       'revision': request.revision, 'source': str(source), 'document': revision,
                                       'renderVersion': RENDER_VERSION},
                                       idempotency_key, f'preview:{project_id}:{request.revision}:{RENDER_VERSION}',
-                                      reusable=lambda job: current_render_artifact(job) is not None, owner_id=owner)
+                                      reusable=lambda job: current_render_artifact(job) is not None, owner_id=owner,
+                                      trace_id=trace_id_of(http_request))
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
         raise conflict_http_error(exc) from exc
@@ -845,7 +853,8 @@ def create_local_export(project_id: str, request: LocalExportRequest, http_reque
             payload = {'projectId': project_id, 'intentId': request.intentId, 'revision': request.revision,
                        'source': str(source), 'document': revision, 'renderVersion': RENDER_VERSION}
             return job_store().create('export', payload, idempotency_key, f'export:{project_id}:{request.revision}:{RENDER_VERSION}',
-                                      reusable=lambda job: current_render_artifact(job) is not None, owner_id=owner)
+                                      reusable=lambda job: current_render_artifact(job) is not None, owner_id=owner,
+                                      trace_id=trace_id_of(http_request))
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
         raise conflict_http_error(exc) from exc

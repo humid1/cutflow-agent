@@ -83,6 +83,17 @@ class LocalJobsTest(unittest.TestCase):
         self.assertEqual(len(set(results)), 1)
         self.assertEqual(self.jobs.get(results[0], owner)['state'], 'QUEUED')
 
+    def test_job_trace_id_is_persisted_and_inherited_or_replaced_on_retry(self):
+        job = self.jobs.create('preview', {}, trace_id='a' * 32)
+        self.assertEqual(self.jobs.get(job)['traceId'], 'a' * 32)
+        self.assertTrue(self.jobs.cancel(job))
+        successor = self.jobs.retry(job, 'trace-retry', self.jobs.retry_source(job), trace_id='b' * 32)
+        self.assertEqual(self.jobs.get(successor)['traceId'], 'b' * 32)
+        with self.assertRaisesRegex(ValueError, 'INVALID_TRACE'):
+            self.jobs.create('preview', {}, trace_id='bad')
+        with self.assertRaisesRegex(ValueError, 'INVALID_TRACE'):
+            self.jobs.retry(successor, 'bad-trace', self.jobs.retry_source(successor), trace_id='bad')
+
     def test_job_attempt_history_tracks_requeue_cancel_and_reap(self):
         job = self.jobs.create('preview', {})
         claim = self.jobs.claim(kind='preview')

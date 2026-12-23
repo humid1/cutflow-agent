@@ -20,6 +20,11 @@ def require_stopped(db, job_id: str) -> None:
         raise ValueError('EXECUTION_NOT_STOPPED')
 
 
+def validate_trace_id(trace_id: str | None) -> None:
+    if trace_id is not None and (not isinstance(trace_id, str) or re.fullmatch(r'[0-9a-f]{32}', trace_id) is None):
+        raise ValueError('INVALID_TRACE')
+
+
 class LocalJobs:
     def __init__(self, database: Path):
         self.database = database
@@ -29,7 +34,7 @@ class LocalJobs:
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
                 state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
                 token TEXT, lease_until INTEGER, result TEXT,
-                created INTEGER NOT NULL DEFAULT (unixepoch()))''')
+                created INTEGER NOT NULL DEFAULT (unixepoch()), trace_id TEXT)''')
             db.execute('''CREATE TABLE IF NOT EXISTS job_requests (
                 request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, job_id TEXT NOT NULL)''')
             db.execute('''CREATE TABLE IF NOT EXISTS job_deduplication (
@@ -63,6 +68,8 @@ class LocalJobs:
                 db.execute('ALTER TABLE jobs ADD COLUMN owner_id TEXT')
             if 'finished_at' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute('ALTER TABLE jobs ADD COLUMN finished_at INTEGER')
+            if 'trace_id' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
+                db.execute('ALTER TABLE jobs ADD COLUMN trace_id TEXT')
             db.execute('CREATE INDEX IF NOT EXISTS jobs_owner_idx ON jobs(owner_id, id)')
 
     @contextmanager
@@ -77,10 +84,11 @@ class LocalJobs:
             db.close()
 
     def create(self, kind: str, payload: dict, request_key: str | None = None, dedupe_key: str | None = None,
-               reusable=None, owner_id: str | None = None) -> str:
+               reusable=None, owner_id: str | None = None, trace_id: str | None = None) -> str:
         if kind not in ('analyze', 'preview', 'export'):
             raise ValueError('Unsupported job type')
         require_owner_or_legacy(owner_id)
+        validate_trace_id(trace_id)
         project_scope = payload.get('projectId') if kind in ('preview', 'export') and isinstance(payload, dict) else None
         suffix = ':' + project_scope if valid_owner(project_scope) else ''
         request_key = scoped_key(request_key, owner_id, 'job-request:' + kind + suffix)
@@ -119,8 +127,8 @@ class LocalJobs:
                     return existing['id']
                 if existing is not None:
                     require_stopped(db, existing['id'])
-            db.execute('INSERT INTO jobs (id, kind, payload, state, owner_id) VALUES (?, ?, ?, ?, ?)',
-                       (job_id, kind, encoded, 'QUEUED', owner_id))
+            db.execute('INSERT INTO jobs (id, kind, payload, state, owner_id, trace_id) VALUES (?, ?, ?, ?, ?, ?)',
+                       (job_id, kind, encoded, 'QUEUED', owner_id, trace_id))
             if request_key is not None:
                 db.execute('INSERT INTO job_requests VALUES (?, ?, ?)', (request_key, digest, job_id))
             if dedupe_key is not None:
@@ -142,9 +150,10 @@ class LocalJobs:
 
     def retry(self, job_id: str, request_key: str, expected: dict, owner_id: str | None = None,
               dedupe_key: str | None = None, reusable=None, request_context: dict | None = None,
-              next_payload: dict | None = None) -> str:
+              next_payload: dict | None = None, trace_id: str | None = None) -> str:
         """Create one successor for a terminal, fully stopped job under the job write lock."""
         require_owner_or_legacy(owner_id)
+        validate_trace_id(trace_id)
         if not isinstance(expected, dict) or not isinstance(expected.get('payload'), dict):
             raise ValueError('INVALID_JOB')
         key = scoped_key(request_key, owner_id, 'job-retry')
@@ -212,8 +221,9 @@ class LocalJobs:
             if retry_id is None:
                 retry_id = uuid.uuid4().hex
                 encoded = successor_encoded if successor_encoded is not None else original['payload']
-                db.execute('INSERT INTO jobs (id,kind,payload,state,owner_id) VALUES (?,?,?,?,?)',
-                           (retry_id, kind, encoded, 'QUEUED', owner_id))
+                successor_trace = trace_id if trace_id is not None else original['trace_id']
+                db.execute('INSERT INTO jobs (id,kind,payload,state,owner_id,trace_id) VALUES (?,?,?,?,?,?)',
+                           (retry_id, kind, encoded, 'QUEUED', owner_id, successor_trace))
                 if dedupe is not None:
                     db.execute('INSERT OR REPLACE INTO job_deduplication VALUES (?, ?)', (dedupe, retry_id))
             db.execute('INSERT INTO job_retries VALUES (?, ?)', (job_id, retry_id))
@@ -523,7 +533,7 @@ class LocalJobs:
     def get(self, job_id: str, owner_id: str | None = None) -> dict | None:
         require_owner_or_legacy(owner_id)
         with self.connect() as db:
-            row = db.execute('SELECT id, kind, state, stage, attempt, result, payload, created, finished_at, '
+            row = db.execute('SELECT id, kind, state, stage, attempt, result, payload, created, finished_at, trace_id, '
                              'unixepoch() AS now FROM jobs WHERE id=? AND (? IS NULL OR owner_id=?)',
                              (job_id, owner_id, owner_id)).fetchone()
             if row is None:
@@ -535,6 +545,7 @@ class LocalJobs:
         data = dict(row)
         payload = json.loads(data.pop('payload'))
         data['result'] = json.loads(data['result']) if data['result'] else None
+        data['traceId'] = data.pop('trace_id', None)
         created, finished, now = data.pop('created'), data.pop('finished_at'), data.pop('now')
         if finished is None and data['state'] not in ('QUEUED', 'RUNNING'):
             finished = created

@@ -363,6 +363,9 @@ class ApiTest(unittest.TestCase):
                 headers = {'Idempotency-Key': 'preview-1'}
                 response = self.client.post(url, json=body, headers=headers)
                 self.assertEqual(response.status_code, 202)
+                job_response = self.client.get(f"/api/local/jobs/{response.json()['jobId']}")
+                self.assertEqual(job_response.status_code, 200)
+                self.assertEqual(job_response.json()['traceId'], response.headers['X-Trace-Id'])
                 self.assertEqual(self.client.post(url, json=body, headers=headers).json(), response.json())
                 claim = api.app.state.jobs.claim(kind='preview')
                 self.assertEqual(claim['payload']['source'], str(api.app.state.uploads.completed_path(upload)))
