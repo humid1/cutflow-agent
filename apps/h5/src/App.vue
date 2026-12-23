@@ -265,12 +265,13 @@ function clearRecentSessionReferences() {
 
 function readDeepLink() {
   try {
+    const validId = (value: string | null | undefined) => value && /^[a-f0-9]{32}$/.test(value) ? value : undefined
     const params = new URLSearchParams(window.location.search)
-    const project = params.get('project')
-    const analysis = params.get('analysis')
+    const projectPath = /^\/p\/([a-f0-9]{32})(?:\/|$)/.exec(window.location.pathname)
+    const analysisPath = /^\/analysis\/([a-f0-9]{32})(?:\/|$)/.exec(window.location.pathname)
     return {
-      projectId: project && /^[a-f0-9]{32}$/.test(project) ? project : undefined,
-      analysisId: analysis && /^[a-f0-9]{32}$/.test(analysis) ? analysis : undefined,
+      projectId: validId(params.get('project')) ?? validId(projectPath?.[1]),
+      analysisId: validId(params.get('analysis')) ?? validId(analysisPath?.[1]),
     }
   } catch {
     return {}
@@ -280,6 +281,7 @@ function readDeepLink() {
 function syncDeepLink(projectId?: string, analysisId?: string) {
   try {
     const url = new URL(window.location.href)
+    if (/^\/(?:p|analysis)\//.test(url.pathname)) url.pathname = '/'
     if (projectId) url.searchParams.set('project', projectId)
     else url.searchParams.delete('project')
     if (analysisId) url.searchParams.set('analysis', analysisId)
@@ -1211,6 +1213,11 @@ function elapsedSuffix(job: { elapsedSeconds?: unknown }) {
   return `，已耗时 ${minutes ? `${minutes} 分 ${remain} 秒` : `${remain} 秒`}`
 }
 
+function attemptSuffix(job: { attempt?: unknown }) {
+  const attempt = job?.attempt
+  return typeof attempt === 'number' && Number.isFinite(attempt) && attempt > 1 ? `，第 ${attempt} 次尝试` : ''
+}
+
 async function pollExport(jobId: string, generation: number, revision: number) {
   window.clearTimeout(exportTimer)
   try {
@@ -1230,11 +1237,13 @@ async function pollExport(jobId: string, generation: number, revision: number) {
     }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') {
       exportReady.value = false
-      exportState.value = job.result?.stage === 'artifact_missing' ? '之前的成片文件已丢失，请重新导出。' : `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`
+      exportState.value = job.state === 'FAILED' && job.result?.code === 'RENDER_VERSION_MISMATCH'
+        ? '渲染器版本不匹配，请重新导出。'
+        : job.result?.stage === 'artifact_missing' ? '之前的成片文件已丢失，请重新导出。' : `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`
       return
     }
-    exportState.value = job.state === 'RUNNING' ? `第 ${revision} 版：正在${taskStage(job.stage, 'export')}${elapsedSuffix(job)}。` :
-      job.stage === 'waiting_retry' ? `第 ${revision} 版等待自动重试${elapsedSuffix(job)}。` : `第 ${revision} 版等待导出${elapsedSuffix(job)}。`
+    exportState.value = job.state === 'RUNNING' ? `第 ${revision} 版：正在${taskStage(job.stage, 'export')}${elapsedSuffix(job)}${attemptSuffix(job)}。` :
+      job.stage === 'waiting_retry' ? `第 ${revision} 版等待自动重试${elapsedSuffix(job)}${attemptSuffix(job)}。` : `第 ${revision} 版等待导出${elapsedSuffix(job)}${attemptSuffix(job)}。`
     exportTimer = window.setTimeout(() => pollExport(jobId, generation, revision), 2000)
   } catch {
     if (generation === exportGeneration) exportState.value = '导出状态读取失败，请刷新状态。'
@@ -1296,9 +1305,14 @@ async function pollPreview(jobId: string, generation: number, revision: number) 
       if (!media.ok) { previewState.value = '样片文件无法读取，请重新生成。'; return }
       previewReady.value = true; previewState.value = `第 ${revision} 版样片已就绪。`; return
     }
-    if (job.state === 'FAILED' || job.state === 'CANCELLED') { previewState.value = job.state === 'FAILED' ? '样片生成失败。' : '样片任务已取消。'; return }
-    previewState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'preview')}${elapsedSuffix(job)}。` :
-      job.stage === 'waiting_retry' ? `样片任务等待自动重试${elapsedSuffix(job)}。` : `样片任务排队中${elapsedSuffix(job)}。`
+    if (job.state === 'FAILED' || job.state === 'CANCELLED') {
+      previewState.value = job.state === 'FAILED'
+        ? (job.result?.code === 'RENDER_VERSION_MISMATCH' ? '渲染器版本不匹配，请重试或重新生成样片。' : '样片生成失败。')
+        : '样片任务已取消。'
+      return
+    }
+    previewState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'preview')}${elapsedSuffix(job)}${attemptSuffix(job)}。` :
+      job.stage === 'waiting_retry' ? `样片任务等待自动重试${elapsedSuffix(job)}${attemptSuffix(job)}。` : `样片任务排队中${elapsedSuffix(job)}${attemptSuffix(job)}。`
     previewTimer = window.setTimeout(() => pollPreview(jobId, generation, revision), 2000)
   } catch {
     if (generation === previewGeneration) previewState.value = '样片状态读取失败，请重试。'
@@ -1485,8 +1499,8 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
       return
     }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') { analysisState.value = job.state === 'FAILED' ? (job.result?.code === 'NO_SPEECH' ? '未检测到可识别的语音，请检查音轨或更换素材。' : `${taskStage(job.result?.stage, 'analyze')}失败，请检查素材和模型配置后重试。`) : '任务已取消。'; return }
-    analysisState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'analyze')}${elapsedSuffix(job)}。` :
-      job.stage === 'waiting_retry' ? `分析任务等待自动重试${elapsedSuffix(job)}。` : `任务排队中${elapsedSuffix(job)}。`
+    analysisState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'analyze')}${elapsedSuffix(job)}${attemptSuffix(job)}。` :
+      job.stage === 'waiting_retry' ? `分析任务等待自动重试${elapsedSuffix(job)}${attemptSuffix(job)}。` : `任务排队中${elapsedSuffix(job)}${attemptSuffix(job)}。`
     analysisTimer = window.setTimeout(() => pollAnalysis(jobId, generation, inputSnapshot, recovered), 2000)
   } catch {
     if (generation === analysisGeneration) analysisState.value = '任务状态暂时不可用，请点击刷新状态。'
