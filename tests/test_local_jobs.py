@@ -83,6 +83,36 @@ class LocalJobsTest(unittest.TestCase):
         self.assertEqual(len(set(results)), 1)
         self.assertEqual(self.jobs.get(results[0], owner)['state'], 'QUEUED')
 
+    def test_job_attempt_history_tracks_requeue_cancel_and_reap(self):
+        job = self.jobs.create('preview', {})
+        claim = self.jobs.claim(kind='preview')
+        self.assertTrue(self.jobs.set_stage(job, claim['token'], 'render'))
+        self.assertTrue(self.jobs.finish(job, claim['token'], {'ok': True}))
+        first = self.jobs.get(job)['attempts']
+        self.assertEqual([(item['attempt'], item['outcome'], item['stage'], item['code']) for item in first],
+                         [(1, 'SUCCEEDED', 'completed', None)])
+        self.assertIsNotNone(first[0]['startedAt'])
+        self.assertIsNotNone(first[0]['finishedAt'])
+        requeued = self.jobs.create('preview', {})
+        claim = self.jobs.claim(kind='preview')
+        self.assertTrue(self.jobs.fail(requeued, claim['token'], 'render', retryable=True))
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET available_at=0 WHERE id=?', (requeued,))
+        second = self.jobs.claim(kind='preview')
+        self.assertEqual(second['attempt'], 2)
+        self.assertTrue(self.jobs.cancel(requeued))
+        history = self.jobs.get(requeued)['attempts']
+        self.assertEqual([(item['attempt'], item['outcome'], item['stage']) for item in history],
+                         [(1, 'QUEUED', 'waiting_retry'), (2, 'CANCELLED', 'cancelled')])
+        reaped = self.jobs.create('export', {})
+        self.jobs.claim(kind='export')
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (reaped,))
+        self.assertEqual(self.jobs.reap(), 1)
+        entry = self.jobs.get(reaped)['attempts'][0]
+        self.assertEqual((entry['attempt'], entry['outcome'], entry['stage'], entry['code']),
+                         (1, 'QUEUED', 'waiting_retry', 'lease_expired'))
+
     def test_job_elapsed_time_tracks_creation_and_terminal_timestamp(self):
         job = self.jobs.create('preview', {})
         with self.jobs.connect() as db:

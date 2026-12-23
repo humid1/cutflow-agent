@@ -74,6 +74,9 @@ class ProjectCleanupTest(unittest.TestCase):
         self.assertIsNotNone(self.jobs.get(other))
         self.assertFalse(self.revisions.upload_retiring('shared'))
         self.assertTrue(self.revisions.project_deleting(project_id))
+        with self.jobs.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM job_attempts WHERE job_id IN (?, ?)',
+                                        (completed, running)).fetchone()[0], 0)
         self.assertTrue(self.cleanup())
 
     def test_project_cleanup_removes_retry_relationships(self):

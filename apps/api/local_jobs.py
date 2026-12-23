@@ -41,6 +41,10 @@ class LocalJobs:
             db.execute('''CREATE TABLE IF NOT EXISTS job_executions (
                 job_id TEXT NOT NULL, token TEXT NOT NULL, stopped_at INTEGER,
                 PRIMARY KEY (job_id, token))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS job_attempts (
+                job_id TEXT NOT NULL, attempt INTEGER NOT NULL, started_at INTEGER NOT NULL,
+                finished_at INTEGER, outcome TEXT NOT NULL, stage TEXT NOT NULL, code TEXT,
+                PRIMARY KEY (job_id, attempt))''')
             if 'stop_source' not in {row['name'] for row in db.execute('PRAGMA table_info(job_executions)')}:
                 db.execute('ALTER TABLE job_executions ADD COLUMN stop_source TEXT')
             # A previously running worker has not acknowledged stopping, even if its lease expires.
@@ -233,6 +237,8 @@ class LocalJobs:
             db.execute("UPDATE jobs SET state='RUNNING', stage='starting', result=NULL, attempt=attempt+1, token=?, lease_until=unixepoch()+?, finished_at=NULL WHERE id=?",
                        (token, lease_seconds, row['id']))
             db.execute('INSERT INTO job_executions (job_id, token) VALUES (?, ?)', (row['id'], token))
+            db.execute('INSERT OR REPLACE INTO job_attempts (job_id, attempt, started_at, outcome, stage) '
+                       'VALUES (?, ?, unixepoch(), ?, ?)', (row['id'], row['attempt'] + 1, 'RUNNING', 'starting'))
             claim = {'id': row['id'], 'kind': row['kind'], 'payload': json.loads(row['payload']),
                      'attempt': row['attempt'] + 1, 'token': token}
             if row['owner_id'] is not None:
@@ -241,6 +247,13 @@ class LocalJobs:
 
     @staticmethod
     def _reap(db: sqlite3.Connection) -> int:
+        expired = db.execute("SELECT id, attempt FROM jobs WHERE state='RUNNING' AND lease_until<=unixepoch()").fetchall()
+        for row in expired:
+            outcome = 'FAILED' if row['attempt'] >= 3 else 'QUEUED'
+            stage = 'failed' if row['attempt'] >= 3 else 'waiting_retry'
+            db.execute("UPDATE job_attempts SET finished_at=unixepoch(), outcome=?, stage=?, code='lease_expired' "
+                       'WHERE job_id=? AND attempt=? AND finished_at IS NULL',
+                       (outcome, stage, row['id'], row['attempt']))
         return db.execute("UPDATE jobs SET state=CASE WHEN attempt>=3 THEN 'FAILED' ELSE 'QUEUED' END, "
                           "stage=CASE WHEN attempt>=3 THEN 'failed' ELSE 'waiting_retry' END, "
                           "available_at=unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END, "
@@ -270,21 +283,32 @@ class LocalJobs:
             raise ValueError('Invalid task stage')
         kinds = allowed[stage]
         with self.connect() as db:
-            return db.execute("UPDATE jobs SET stage=? WHERE id=? AND token=? AND state='RUNNING' "
-                              "AND lease_until>unixepoch() AND kind IN (?, ?)",
-                              (stage, job_id, token, kinds[0], kinds[-1])).rowcount == 1
+            changed = db.execute("UPDATE jobs SET stage=? WHERE id=? AND token=? AND state='RUNNING' "
+                                 "AND lease_until>unixepoch() AND kind IN (?, ?)",
+                                 (stage, job_id, token, kinds[0], kinds[-1])).rowcount
+            if changed:
+                db.execute('UPDATE job_attempts SET stage=? WHERE job_id=? AND finished_at IS NULL', (stage, job_id))
+            return changed == 1
 
     def finish(self, job_id: str, token: str, result: dict) -> bool:
         with self.connect() as db:
-            return db.execute("UPDATE jobs SET state='SUCCEEDED', stage='completed', result=?, token=NULL, lease_until=NULL, "
-                              "finished_at=unixepoch() WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
-                              (json.dumps(result, ensure_ascii=False), job_id, token)).rowcount == 1
+            changed = db.execute("UPDATE jobs SET state='SUCCEEDED', stage='completed', result=?, token=NULL, lease_until=NULL, "
+                                 "finished_at=unixepoch() WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
+                                 (json.dumps(result, ensure_ascii=False), job_id, token)).rowcount
+            if changed:
+                db.execute("UPDATE job_attempts SET finished_at=unixepoch(), outcome='SUCCEEDED', stage='completed' "
+                           'WHERE job_id=? AND finished_at IS NULL', (job_id,))
+            return changed == 1
 
     def cancel(self, job_id: str, owner_id: str | None = None) -> bool:
         require_owner_or_legacy(owner_id)
         with self.connect() as db:
-            return db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL, "
-                              "finished_at=unixepoch() WHERE id=? AND state IN ('QUEUED','RUNNING') AND (? IS NULL OR owner_id=?)", (job_id, owner_id, owner_id)).rowcount == 1
+            changed = db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL, "
+                                 "finished_at=unixepoch() WHERE id=? AND state IN ('QUEUED','RUNNING') AND (? IS NULL OR owner_id=?)", (job_id, owner_id, owner_id)).rowcount
+            if changed:
+                db.execute("UPDATE job_attempts SET finished_at=unixepoch(), outcome='CANCELLED', stage='cancelled' "
+                           'WHERE job_id=? AND finished_at IS NULL', (job_id,))
+            return changed == 1
 
     def acknowledge_stopped(self, job_id: str, token: str) -> bool:
         with self.connect() as db:
@@ -359,6 +383,8 @@ class LocalJobs:
             for row in rows:
                 db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL, "
                            "finished_at=COALESCE(finished_at, unixepoch()) WHERE id=? AND state IN ('QUEUED','RUNNING')", (row['id'],))
+                db.execute("UPDATE job_attempts SET finished_at=COALESCE(finished_at, unixepoch()), "
+                           "outcome='CANCELLED', stage='cancelled' WHERE job_id=? AND finished_at IS NULL", (row['id'],))
             active = any(db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
                                     (row['id'],)).fetchone() for row in rows)
             return [dict(row) for row in rows], not active
@@ -376,6 +402,8 @@ class LocalJobs:
             for row in rows:
                 db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL, "
                            "finished_at=COALESCE(finished_at, unixepoch()) WHERE id=?", (row['id'],))
+                db.execute("UPDATE job_attempts SET finished_at=COALESCE(finished_at, unixepoch()), "
+                           "outcome='CANCELLED', stage='cancelled' WHERE job_id=? AND finished_at IS NULL", (row['id'],))
             return True
 
     def purge_project_jobs(self, project_id: str, expected_ids: list[str]) -> bool:
@@ -392,7 +420,7 @@ class LocalJobs:
             for row in rows:
                 for table in ('job_retries', 'job_retry_requests'):
                     db.execute(f'DELETE FROM {table} WHERE original_job_id=? OR retry_job_id=?', (row['id'], row['id']))
-                for table in ('job_requests', 'job_deduplication', 'job_executions'):
+                for table in ('job_requests', 'job_deduplication', 'job_executions', 'job_attempts'):
                     db.execute(f'DELETE FROM {table} WHERE job_id=?', (row['id'],))
                 db.execute('DELETE FROM jobs WHERE id=?', (row['id'],))
             return True
@@ -413,6 +441,8 @@ class LocalJobs:
             for row in rows:
                 db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL, "
                            "finished_at=COALESCE(finished_at, unixepoch()) WHERE id=? AND state IN ('QUEUED','RUNNING')", (row['id'],))
+                db.execute("UPDATE job_attempts SET finished_at=COALESCE(finished_at, unixepoch()), "
+                           "outcome='CANCELLED', stage='cancelled' WHERE job_id=? AND finished_at IS NULL", (row['id'],))
             active = any(db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
                                     (row['id'],)).fetchone() for row in rows)
             return [dict(row) for row in rows], not active
@@ -433,7 +463,7 @@ class LocalJobs:
             for row in rows:
                 for table in ('job_retries', 'job_retry_requests'):
                     db.execute(f'DELETE FROM {table} WHERE original_job_id=? OR retry_job_id=?', (row['id'], row['id']))
-                for table in ('job_requests', 'job_deduplication', 'job_executions'):
+                for table in ('job_requests', 'job_deduplication', 'job_executions', 'job_attempts'):
                     db.execute(f'DELETE FROM {table} WHERE job_id=?', (row['id'],))
                 db.execute('DELETE FROM jobs WHERE id=?', (row['id'],))
             return True
@@ -447,13 +477,19 @@ class LocalJobs:
         if code is not None:
             result['code'] = code
         with self.connect() as db:
-            return db.execute("UPDATE jobs SET state=CASE WHEN ? AND attempt<3 THEN 'QUEUED' ELSE 'FAILED' END, "
-                              "stage=CASE WHEN ? AND attempt<3 THEN 'waiting_retry' ELSE 'failed' END, "
-                              "available_at=CASE WHEN ? AND attempt<3 THEN unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END ELSE 0 END, "
-                              "result=?, token=NULL, lease_until=NULL, "
-                              "finished_at=CASE WHEN ? AND attempt<3 THEN NULL ELSE unixepoch() END "
-                              "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
-                              (retryable, retryable, retryable, json.dumps(result), retryable, job_id, token)).rowcount == 1
+            changed = db.execute("UPDATE jobs SET state=CASE WHEN ? AND attempt<3 THEN 'QUEUED' ELSE 'FAILED' END, "
+                                 "stage=CASE WHEN ? AND attempt<3 THEN 'waiting_retry' ELSE 'failed' END, "
+                                 "available_at=CASE WHEN ? AND attempt<3 THEN unixepoch()+CASE WHEN attempt=1 THEN 10 ELSE 60 END ELSE 0 END, "
+                                 "result=?, token=NULL, lease_until=NULL, "
+                                 "finished_at=CASE WHEN ? AND attempt<3 THEN NULL ELSE unixepoch() END "
+                                 "WHERE id=? AND token=? AND state='RUNNING' AND lease_until>unixepoch()",
+                                 (retryable, retryable, retryable, json.dumps(result), retryable, job_id, token)).rowcount
+            if changed:
+                db.execute("UPDATE job_attempts SET finished_at=unixepoch(), "
+                           'outcome=(SELECT state FROM jobs WHERE id=?), stage=(SELECT stage FROM jobs WHERE id=?), code=? '
+                           'WHERE job_id=? AND finished_at IS NULL',
+                           (job_id, job_id, code, job_id))
+            return changed == 1
 
     def get(self, job_id: str, owner_id: str | None = None) -> dict | None:
         require_owner_or_legacy(owner_id)
@@ -461,8 +497,10 @@ class LocalJobs:
             row = db.execute('SELECT id, kind, state, stage, attempt, result, payload, created, finished_at, '
                              'unixepoch() AS now FROM jobs WHERE id=? AND (? IS NULL OR owner_id=?)',
                              (job_id, owner_id, owner_id)).fetchone()
-        if row is None:
-            return None
+            if row is None:
+                return None
+            attempts = db.execute('SELECT attempt, started_at, finished_at, outcome, stage, code '
+                                  'FROM job_attempts WHERE job_id=? ORDER BY attempt', (job_id,)).fetchall()
         data = dict(row)
         payload = json.loads(data.pop('payload'))
         data['result'] = json.loads(data['result']) if data['result'] else None
@@ -472,6 +510,9 @@ class LocalJobs:
         data['createdAt'] = created
         data['finishedAt'] = finished
         data['elapsedSeconds'] = max(0, (finished if finished is not None else now) - created)
+        data['attempts'] = [{'attempt': item['attempt'], 'startedAt': item['started_at'],
+                             'finishedAt': item['finished_at'], 'outcome': item['outcome'],
+                             'stage': item['stage'], 'code': item['code']} for item in attempts]
         if data['kind'] == 'analyze':
             data['context'] = {key: payload.get(key) for key in ('uploadId', 'topic', 'targetSec', 'requiredKeyword')}
         return data
