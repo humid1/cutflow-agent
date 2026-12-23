@@ -51,6 +51,8 @@
 
 `workers/media/storage_admin.py` 提供本机运维命令：`verify-project` 按项目编号检查项目库、可选的任务库/上传库/产物目录中是否还有已知记录或可识别文件，并报告相邻的 `-wal`/`-shm`/`-journal` 侧车文件；`compact` 在显式 `--confirm` 后对指定 SQLite 数据库执行 `wal_checkpoint(TRUNCATE)` 和 `VACUUM` 并校验完整性。命令只输出计数、名称和布尔值，不输出主题、原话或字幕内容。它们只能证明已知本地记录和可识别文件的状态，不能证明备份、已删除数据库页的物理介质残留或其他副本已清除，因此清理回执仍保持 `RESIDUAL_REVIEW`。
 
+`workers/media/cleanup_report.py` 以只读方式汇总待删除项目、`CLEANING`/`RESIDUAL_REVIEW` 数量、最老等待时间及 `DIAGNOSTICS_UNAVAILABLE`、`UNCONFIRMED_EXECUTION`、`CONSISTENCY_REVIEW` 阻塞数量；不输出主题、原文、上传编号或媒体路径。该报表只反映本地数据库状态，不证明文件、备份或物理介质已清除。
+
 ## 异常执行恢复的限制
 
 不能仅凭租约过期推断进程或其后代已退出。Linux 的 [boot ID 内核文档](https://www.kernel.org/doc/html/v6.4/admin-guide/sysctl/kernel.html)说明该标识在一次启动期间不变，但数据库被复制或共享时，单凭标识变化不能证明其他主机上的执行已终止。Windows 的 [NtQuerySystemInformation 文档](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)也说明该接口可能改变或不可用。当前不依赖这些信息自动解除屏障；需要能够证明执行环境和子进程均已停止的方案，再覆盖重启、迁移、睡眠和异常权限等场景。

@@ -77,6 +77,12 @@ Use the read-only job report to summarize task kinds, states, stages, duration d
 .venv/Scripts/python workers/media/job_report.py (Join-Path $work 'jobs.sqlite') --since-hours 24
 ```
 
+Use the read-only cleanup report to summarize pending deletions, cleaning/residual-review states, oldest wait time and known blockers:
+
+```powershell
+.venv/Scripts/python workers/media/cleanup_report.py (Join-Path $work 'projects.sqlite') --jobs-db (Join-Path $work 'jobs.sqlite')
+```
+
 With the same `--projects`, `--uploads` and `--artifacts` locations as the API, the worker processes internally pending-deletion projects: it waits for related executions to stop, removes identifiable job artifacts and database contents, and removes the original upload and related analyses when no active project references it. Unconfirmed exits, locked files or ambiguous ownership remain pending. Minimal creation-request key digests kept for replay protection are removed by the worker after 30 days. The full deletion flow is not yet exposed because legacy temporary files, database journals and backups have not all been verified.
 
 If a pending deletion stays blocked by an unconfirmed execution after an abnormal exit, first verify that the task process and all descendant processes have stopped, then inspect and explicitly confirm that execution with the local operator tool. It does not inspect operating-system process state, refuses executions with an active lease, and never unlocks automatically; its output contains internal tokens, so do not share it or write it to logs:

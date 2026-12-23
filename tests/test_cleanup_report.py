@@ -1,0 +1,88 @@
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'apps/api'))
+sys.path.insert(0, str(ROOT / 'workers/media'))
+from local_jobs import LocalJobs
+from local_revisions import LocalRevisions
+from local_uploads import LocalUploads
+import local_worker
+
+
+class CleanupReportTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.projects_db = self.root / 'projects.sqlite'
+        self.jobs_db = self.root / 'jobs.sqlite'
+        self.artifacts = self.root / 'artifacts'
+        self.artifacts.mkdir()
+        self.revisions = LocalRevisions(self.projects_db)
+        self.jobs = LocalJobs(self.jobs_db)
+        self.uploads = LocalUploads(self.root / 'uploads')
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, str(ROOT / 'workers/media/cleanup_report.py'), *args],
+                              cwd=ROOT, capture_output=True, text=True, timeout=15)
+
+    def make_project(self):
+        data = b'private original video'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        self.uploads.append(upload, 0, data)
+        self.uploads.finish(upload)
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '私密原话'}]
+        project = self.revisions.create(sentences, [], 45000, '', topic='私密主题', upload_id=upload)
+        return upload, project
+
+    def test_report_shows_blockers_and_residual_review_without_private_content(self):
+        upload, project = self.make_project()
+        job = self.jobs.create('preview', {'projectId': project['id']})
+        self.jobs.claim(kind='preview')
+        self.assertTrue(self.revisions.begin_deletion(project['id']))
+        blocked = self.cli(str(self.projects_db), '--jobs-db', str(self.jobs_db))
+        self.assertEqual(blocked.returncode, 0, blocked.stdout)
+        report = json.loads(blocked.stdout)
+        self.assertEqual(report['totalDeleting'], 1)
+        self.assertEqual(report['byState'], {'CLEANING': 1})
+        self.assertEqual(report['byBlocker'], {'UNCONFIRMED_EXECUTION': 1})
+        self.assertEqual(report['deletions'][0]['id'], project['id'])
+        self.assertGreaterEqual(report['oldestAgeSeconds'], 0)
+        self.assertNotIn('私密主题', blocked.stdout)
+        self.assertNotIn('私密原话', blocked.stdout)
+        self.assertNotIn(upload, blocked.stdout)
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        still = json.loads(self.cli(str(self.projects_db), '--jobs-db', str(self.jobs_db)).stdout)
+        self.assertEqual(still['byState'], {'CLEANING': 1})
+        self.assertEqual(still['byBlocker'], {'UNCONFIRMED_EXECUTION': 1})
+        with self.jobs.connect() as db:
+            token = db.execute('SELECT token FROM job_executions WHERE job_id=?', (job,)).fetchone()[0]
+        self.assertTrue(self.jobs.acknowledge_stopped(job, token))
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        residual = json.loads(self.cli(str(self.projects_db), '--jobs-db', str(self.jobs_db)).stdout)
+        self.assertEqual(residual['byState'], {'RESIDUAL_REVIEW': 1})
+        self.assertEqual(residual['byBlocker'], {})
+
+    def test_missing_jobs_database_reports_diagnostic_blocker_and_validates_limit(self):
+        _, project = self.make_project()
+        self.assertTrue(self.revisions.begin_deletion(project['id']))
+        report = json.loads(self.cli(str(self.projects_db)).stdout)
+        self.assertEqual(report['byBlocker'], {'DIAGNOSTICS_UNAVAILABLE': 1})
+        missing = json.loads(self.cli(str(self.projects_db), '--jobs-db', str(self.root / 'missing.sqlite')).stdout)
+        self.assertEqual(missing['byBlocker'], {'DIAGNOSTICS_UNAVAILABLE': 1})
+        invalid = self.cli(str(self.projects_db), '--limit', '0')
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(json.loads(invalid.stdout)['error'], 'INVALID_LIMIT')
+        missing_db = self.cli(str(self.root / 'missing.sqlite'))
+        self.assertEqual(missing_db.returncode, 1)
+        self.assertEqual(json.loads(missing_db.stdout)['error'], 'DATABASE_NOT_FOUND')
+
+
+if __name__ == '__main__':
+    unittest.main()
