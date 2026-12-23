@@ -398,6 +398,24 @@ raise SystemExit(1)
         self.assertTrue(self.revisions.project_deleting(self.first['id']))
         self.assertTrue(self.revisions.project_deleting(self.second['id']))
 
+    def test_shared_upload_restart_keeps_reference_guard(self):
+        self.assertTrue(self.revisions.begin_deletion(self.first['id']))
+        reopened = LocalRevisions(self.revisions.database)
+        third = reopened.create(self.sentences, [], 45000, '', upload_id=self.upload)
+        self.assertIsNotNone(third)
+        self.assertTrue(reopened.begin_deletion(self.second['id']))
+        self.assertFalse(reopened.upload_retiring(self.upload))
+        self.assertIsNone(reopened.retired_upload_status(self.upload))
+        self.assertTrue(reopened.begin_deletion(third['id']))
+        restarted = LocalRevisions(self.revisions.database)
+        self.assertTrue(restarted.upload_retiring(self.upload))
+        self.assertEqual(restarted.retired_upload_status(self.upload), 'PENDING')
+        with self.assertRaisesRegex(ValueError, 'UPLOAD_UNAVAILABLE'):
+            restarted.create(self.sentences, [], 45000, '', upload_id=self.upload)
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, restarted)
+        self.assertFalse(self.source.exists())
+        self.assertEqual(restarted.retired_upload_status(self.upload), 'CLEANED')
+
     def test_request_key_tombstones_expire_after_retention(self):
         self.assertTrue(self.revisions.begin_deletion(self.first['id']))
         self.assertTrue(self.revisions.begin_deletion(self.second['id']))
