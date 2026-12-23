@@ -20,6 +20,25 @@ class ApiTest(unittest.TestCase):
                      'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000,
                                     'text': '阴天的窗边布光很柔和。'}]}
 
+    def test_trace_id_is_returned_for_success_errors_and_validation(self):
+        ok = self.client.get('/health')
+        trace = ok.headers.get('X-Trace-Id')
+        self.assertRegex(trace, r'^[0-9a-f]{32}$')
+        missing = self.client.get('/api/local/revisions/' + 'a' * 32)
+        self.assertIn(missing.status_code, (404, 405))
+        missing_trace = missing.headers.get('X-Trace-Id')
+        self.assertRegex(missing_trace, r'^[0-9a-f]{32}$')
+        if isinstance(missing.json().get('detail'), dict):
+            self.assertEqual(missing.json()['detail']['traceId'], missing_trace)
+        validation = self.client.post('/api/local/plan', json={})
+        self.assertEqual(validation.status_code, 422)
+        detail = validation.json()['detail']
+        self.assertEqual(detail['code'], 'VALIDATION_ERROR')
+        self.assertIsInstance(detail['errors'], list)
+        self.assertEqual(detail['traceId'], validation.headers['X-Trace-Id'])
+        unknown = self.client.get('/api/local/projects')
+        self.assertRegex(unknown.headers.get('X-Trace-Id'), r'^[0-9a-f]{32}$')
+
     def test_returns_source_grounded_candidates(self):
         response = self.client.post('/api/local/plan', json=self.data)
         self.assertEqual(response.status_code, 200)

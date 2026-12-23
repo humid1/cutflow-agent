@@ -5,9 +5,13 @@ import os
 import re
 import sqlite3
 import sys
+import uuid
 
 from fastapi import FastAPI, HTTPException, Header, Request, Query, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -38,13 +42,33 @@ app.state.trusted_proxies = parse_trusted_proxies(os.getenv('CUTFLOW_TRUSTED_PRO
 COOKIE_SECURE = os.getenv('CUTFLOW_COOKIE_SECURE', '').lower() in ('1', 'true', 'yes')
 
 
+def error_detail(request: Request, detail, default_code: str = 'REQUEST_FAILED'):
+    trace_id = getattr(request.state, 'trace_id', None)
+    if isinstance(detail, dict):
+        result = dict(detail)
+        result.setdefault('message', '请求失败，请检查后重试。')
+    elif isinstance(detail, list):
+        result = {'code': 'VALIDATION_ERROR', 'message': '请求参数无效。',
+                  'errors': jsonable_encoder(detail)}
+    else:
+        result = {'code': default_code, 'message': str(detail) if detail else '请求失败，请检查后重试。'}
+    if trace_id is not None:
+        result['traceId'] = trace_id
+    return result
+
+
+def error_response(request: Request, status: int, detail, default_code: str = 'REQUEST_FAILED', headers=None):
+    return JSONResponse(status_code=status, content={'detail': error_detail(request, detail, default_code)},
+                        headers=headers)
+
+
 @app.middleware('http')
 async def fence_expired_projects(request: Request, call_next):
     if request.url.path.startswith('/api/local/') and app.state.revisions is not None:
         try:
             await run_in_threadpool(app.state.revisions.expire_due)
         except Exception:
-            return JSONResponse(status_code=503, content={'detail': 'Project lifecycle storage unavailable'})
+            return error_response(request, 503, 'Project lifecycle storage unavailable', 'PROJECT_LIFECYCLE_UNAVAILABLE')
     return await call_next(request)
 
 
@@ -66,25 +90,45 @@ async def authenticate_local_requests(request: Request, call_next):
             except ValueError:
                 same_origin = False
             if not same_origin:
-                return JSONResponse(status_code=403, content={'detail': {'code': 'ORIGIN_MISMATCH'}})
+                return error_response(request, 403, {'code': 'ORIGIN_MISMATCH'})
     if path == '/api/local/session' and request.method in ('GET', 'POST'):
         if request.method == 'POST' and request.headers.get('x-cutflow-login') != '1':
-            return JSONResponse(status_code=403, content={'detail': {'code': 'LOGIN_HEADER_REQUIRED'}})
+            return error_response(request, 403, {'code': 'LOGIN_HEADER_REQUIRED'})
         return await call_next(request)
     token = request.cookies.get(SESSION_COOKIE)
     account = await run_in_threadpool(app.state.auth.authenticate, token) if token else None
     if account is None:
-        return JSONResponse(status_code=401, content={'detail': {'code': 'UNAUTHENTICATED'}})
+        return error_response(request, 401, {'code': 'UNAUTHENTICATED'})
     if request.method not in ('GET', 'HEAD', 'OPTIONS'):
         csrf = request.headers.get('x-cutflow-csrf', '')
         verified = await run_in_threadpool(app.state.auth.authenticate, token, csrf, True)
         if verified is None:
-            return JSONResponse(status_code=403, content={'detail': {'code': 'CSRF_FAILED'}})
+            return error_response(request, 403, {'code': 'CSRF_FAILED'})
     request.state.account_id = account
     response = await call_next(request)
     response.headers['X-Cutflow-Account'] = account
     response.headers['Cache-Control'] = 'no-store'
     return response
+
+
+@app.middleware('http')
+async def attach_trace_id(request: Request, call_next):
+    trace_id = uuid.uuid4().hex
+    request.state.trace_id = trace_id
+    response = await call_next(request)
+    response.headers['X-Trace-Id'] = trace_id
+    return response
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    default_code = 'SERVER_ERROR' if exc.status_code >= 500 else 'REQUEST_FAILED'
+    return error_response(request, exc.status_code, exc.detail, default_code, getattr(exc, 'headers', None))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return error_response(request, 422, exc.errors(), 'VALIDATION_ERROR')
 
 
 class TranscriptSentence(BaseModel):
