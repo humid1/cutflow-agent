@@ -260,6 +260,32 @@ function clearRecentSessionReferences() {
     localStorage.removeItem(recentAnalysisKey)
     localStorage.removeItem(recentActivityKey)
   } catch { /* The server remains the source of truth. */ }
+  syncDeepLink()
+}
+
+function readDeepLink() {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const project = params.get('project')
+    const analysis = params.get('analysis')
+    return {
+      projectId: project && /^[a-f0-9]{32}$/.test(project) ? project : undefined,
+      analysisId: analysis && /^[a-f0-9]{32}$/.test(analysis) ? analysis : undefined,
+    }
+  } catch {
+    return {}
+  }
+}
+
+function syncDeepLink(projectId?: string, analysisId?: string) {
+  try {
+    const url = new URL(window.location.href)
+    if (projectId) url.searchParams.set('project', projectId)
+    else url.searchParams.delete('project')
+    if (analysisId) url.searchParams.set('analysis', analysisId)
+    else url.searchParams.delete('analysis')
+    window.history.replaceState(null, '', url.pathname + url.search + url.hash)
+  } catch { /* URL synchronization is optional. */ }
 }
 
 function reloadAfterExternalSessionChange() {
@@ -321,6 +347,7 @@ function rememberProject(id: string) {
     localStorage.setItem(recentProjectKey, id)
     localStorage.setItem(recentActivityKey, JSON.stringify({ type: 'project', id }))
   } catch { /* Storage may be disabled. */ }
+  syncDeepLink(id)
 }
 
 function rememberAnalysis(id: string) {
@@ -328,6 +355,7 @@ function rememberAnalysis(id: string) {
     localStorage.setItem(recentAnalysisKey, id)
     localStorage.setItem(recentActivityKey, JSON.stringify({ type: 'analysis', id }))
   } catch { /* Manual recovery remains available. */ }
+  syncDeepLink(undefined, id)
 }
 
 function rememberUnsavedInput() {
@@ -349,12 +377,17 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
 async function startWorkspace() {
   await Promise.all([loadProjects(), loadDeletions(), loadCapabilities()])
   try {
+    const deepLink = readDeepLink()
     const projectId = localStorage.getItem(recentProjectKey)
     const analysisId = localStorage.getItem(recentAnalysisKey)
     const stored = localStorage.getItem(recentActivityKey)
     let activity: { type?: string; id?: string } | null = null
     try { activity = stored ? JSON.parse(stored) : null } catch { /* Fall back to older stored keys. */ }
-    if (activity?.type === 'draft') {
+    if (deepLink.projectId) {
+      restoreId.value = deepLink.projectId; void restoreProject()
+    } else if (deepLink.analysisId) {
+      restoreJobId.value = deepLink.analysisId; restoreAnalysis()
+    } else if (activity?.type === 'draft') {
       restoreMessage.value = '上次输入尚未保存，刷新后无法恢复；可从项目列表或任务编号继续。'
     } else if (activity?.type === 'empty') {
       // An intentionally cleared workspace should not reopen older content.
@@ -514,6 +547,8 @@ function forgetDeletedProject(id: string, inputSnapshot: number, editSnapshot: n
     const activity = stored ? JSON.parse(stored) : null
     if (activity?.type === 'project' && activity.id === id) rememberUnsavedInput()
   } catch { /* Storage may be disabled or contain invalid data. */ }
+  const currentDeepLink = readDeepLink()
+  if (currentDeepLink.projectId === id) syncDeepLink(undefined, currentDeepLink.analysisId)
 }
 
 async function verifyCurrentProject() {
@@ -586,7 +621,13 @@ async function restoreProject(discardPending = false) {
   const requestedId = restoreId.value.trim()
   try {
     const response = await apiFetch(`/api/local/projects/${encodeURIComponent(requestedId)}`)
-    if (!response.ok) throw new Error(response.status === 404 ? '找不到该本地项目。' : '无法读取本地项目，请检查数据库配置。')
+    if (!response.ok) {
+      if (response.status === 404) {
+        const current = readDeepLink()
+        if (current.projectId === requestedId) syncDeepLink(undefined, current.analysisId)
+      }
+      throw new Error(response.status === 404 ? '找不到该本地项目。' : '无法读取本地项目，请检查数据库配置。')
+    }
     const project = await response.json()
     if (snapshot !== inputVersion || editSnapshot !== editVersion || analysisSnapshot !== analysisGeneration ||
         requestedId !== restoreId.value.trim() || uploadBusy.value || analysisBusy.value) {
@@ -1040,6 +1081,7 @@ function selectVideo(event: Event) {
   discardPendingRequests()
   saveMessage.value = ''
   try { localStorage.removeItem(recentProjectKey); localStorage.removeItem(recentAnalysisKey) } catch { /* Storage may be disabled. */ }
+  syncDeepLink()
   selectedFile.value = file
   rememberUnsavedInput()
   uploadAuthorized.value = false
