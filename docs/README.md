@@ -34,6 +34,8 @@
 
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
+后续完善：[后续完善与新增功能盘点](remaining-improvements.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。
