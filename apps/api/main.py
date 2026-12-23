@@ -16,6 +16,7 @@ from planner import Sentence, select, validate_sentences, diagnose_empty
 from local_reranker import configured as configured_reranker
 from edit import EditError, build_edit, keyword_matches
 from apps.api.auth_store import AuthStore, LoginRateLimited
+from apps.api.client_source import parse_trusted_proxies, resolve_client_source
 from apps.api.guarded_media import GuardedMediaResponse
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
@@ -33,6 +34,7 @@ app.state.jobs = LocalJobs(Path(os.environ['CUTFLOW_JOBS_DB'])) if os.getenv('CU
 app.state.auth = AuthStore(Path(os.environ['CUTFLOW_AUTH_DB'])) if os.getenv('CUTFLOW_AUTH_DB') else None
 app.state.model = Path(os.environ['CUTFLOW_MODEL_DIR']).resolve() if os.getenv('CUTFLOW_MODEL_DIR') else None
 app.state.artifact_dir = Path(os.environ['CUTFLOW_ARTIFACT_DIR']).resolve() if os.getenv('CUTFLOW_ARTIFACT_DIR') else None
+app.state.trusted_proxies = parse_trusted_proxies(os.getenv('CUTFLOW_TRUSTED_PROXIES'))
 COOKIE_SECURE = os.getenv('CUTFLOW_COOKIE_SECURE', '').lower() in ('1', 'true', 'yes')
 
 
@@ -253,7 +255,8 @@ def get_local_session(request: Request, response: Response):
 def create_local_session(body: LocalSessionRequest, request: Request, response: Response):
     store = auth_store()
     try:
-        source = request.client.host if request.client else None
+        peer = request.client.host if request.client else None
+        source = resolve_client_source(peer, request.headers.get('x-forwarded-for'), app.state.trusted_proxies)
         session = store.redeem_invitation(body.invitation, previous_session=request.cookies.get(SESSION_COOKIE),
                                           enforce_rate_limit=True, source=source)
     except LoginRateLimited as exc:

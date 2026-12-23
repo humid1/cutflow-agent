@@ -160,6 +160,24 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(other.post('/api/local/session', json={'invitation': invite}).status_code, 200)
         self.assertEqual(self.auth.authenticate(other.cookies.get('cutflow_session')), self.a)
 
+    def test_login_source_limit_uses_trusted_proxy_header(self):
+        previous = api.app.state.trusted_proxies
+        api.app.state.trusted_proxies = api.parse_trusted_proxies('10.0.0.1/32')
+        try:
+            client = TestClient(api.app, headers={'X-Cutflow-Login': '1'}, client=('10.0.0.1', 50000))
+            invite = self.auth.issue_invitation(self.a)
+            for _ in range(LOGIN_SOURCE_FAILURE_LIMIT):
+                self.assertEqual(client.post('/api/local/session', json={'invitation': 'bad'},
+                                             headers={'X-Forwarded-For': '198.51.100.10'}).status_code, 401)
+            blocked = client.post('/api/local/session', json={'invitation': invite},
+                                  headers={'X-Forwarded-For': '198.51.100.10'})
+            self.assertEqual(blocked.status_code, 429)
+            allowed = client.post('/api/local/session', json={'invitation': invite},
+                                  headers={'X-Forwarded-For': '198.51.100.11'})
+            self.assertEqual(allowed.status_code, 200)
+        finally:
+            api.app.state.trusted_proxies = previous
+
     def test_global_login_failure_limit_spans_sources(self):
         invite = self.auth.issue_invitation(self.a)
         for index in range(10):

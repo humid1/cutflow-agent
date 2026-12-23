@@ -1,0 +1,23 @@
+# Example only: replace the server name, certificate paths and static root.
+# This does not make the prototype ready for public deployment; see infra/README.md.
+
+server {
+    listen 443 ssl;
+    server_name example.localhost;
+
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location / {
+        root /path/to/cutflow-agent/apps/h5/dist;
+        try_files $uri /index.html;
+    }
+}

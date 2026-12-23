@@ -1,0 +1,20 @@
+# Example only: replace the site address, TLS certificate and paths before use.
+# This does not make the prototype ready for public deployment; see infra/README.md.
+
+example.localhost {
+	encode zstd gzip
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000 {
+			# Overwrite any client-supplied header so the API sees the real peer.
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		root * ../apps/h5/dist
+		try_files {path} /index.html
+		file_server
+	}
+}
