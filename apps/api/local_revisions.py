@@ -23,6 +23,7 @@ class Conflict(ValueError):
 
 
 PROJECT_TTL_SECONDS = 7 * 24 * 60 * 60
+REQUEST_KEY_RETENTION_SECONDS = 30 * 24 * 60 * 60
 
 
 class LocalRevisions:
@@ -448,6 +449,15 @@ class LocalRevisions:
                        "transcript='[]', cues='[]', duration_ms=0, keyword='', topic='', target_sec=45, "
                        "upload_id=NULL, created_at=NULL, updated_at=NULL, expires_at=NULL WHERE id=?", (project_id,))
             return True
+
+    def prune_deleted_request_keys(self, retention_seconds: int = REQUEST_KEY_RETENTION_SECONDS) -> int:
+        """Forget replay tombstones after the documented retention period."""
+        if type(retention_seconds) is not int or retention_seconds <= 0:
+            raise ValueError('Invalid retention period')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return db.execute('DELETE FROM deleted_project_request_keys WHERE deleted_at <= unixepoch()-?',
+                              (retention_seconds,)).rowcount
 
     def with_available_upload(self, upload_id: str, callback):
         """Serialize new upload references with the last project's retirement."""

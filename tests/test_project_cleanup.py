@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'apps/api'))
 sys.path.insert(0, str(ROOT / 'workers/media'))
 from local_jobs import LocalJobs
-from local_revisions import LocalRevisions
-from local_uploads import LocalUploads, UploadError
+from local_revisions import LocalRevisions, REQUEST_KEY_RETENTION_SECONDS as PROJECT_KEY_RETENTION
+from local_uploads import LocalUploads, UploadError, REQUEST_KEY_RETENTION_SECONDS as UPLOAD_KEY_RETENTION
 from project_cleanup import cleanup_project_jobs, scrub_pending_project
 from artifact_cleanup import cleanup_artifacts
 import local_worker
@@ -397,6 +397,34 @@ raise SystemExit(1)
         self.assertEqual(self.revisions.pending_deletions(), [])
         self.assertTrue(self.revisions.project_deleting(self.first['id']))
         self.assertTrue(self.revisions.project_deleting(self.second['id']))
+
+    def test_request_key_tombstones_expire_after_retention(self):
+        self.assertTrue(self.revisions.begin_deletion(self.first['id']))
+        self.assertTrue(self.revisions.begin_deletion(self.second['id']))
+        for project in self.revisions.pending_deletions():
+            if self.revisions.project_needs_scrub(project['id']):
+                self.assertTrue(self.scrub(project))
+        self.assertEqual(self.revisions.pending_deletions(), [])
+        with self.revisions.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM deleted_project_request_keys').fetchone()[0], 1)
+        with self.uploads.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM retired_upload_request_keys').fetchone()[0], 1)
+        with self.revisions.connect() as db:
+            db.execute('UPDATE deleted_project_request_keys SET deleted_at=unixepoch()-?', (PROJECT_KEY_RETENTION + 1,))
+        with self.uploads.connect() as db:
+            db.execute('UPDATE retired_upload_request_keys SET retired_at=unixepoch()-?', (UPLOAD_KEY_RETENTION + 1,))
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        with self.revisions.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM deleted_project_request_keys').fetchone()[0], 0)
+        with self.uploads.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM retired_upload_request_keys').fetchone()[0], 0)
+        replacement = self.revisions.create(self.sentences, [], 45000, '', request_key='project-key')
+        self.assertNotEqual(replacement['id'], self.first['id'])
+        self.assertIsNotNone(self.uploads.create(len(b'private original video'), self.digest, request_key='upload-key'))
+        with self.assertRaises(ValueError):
+            self.revisions.prune_deleted_request_keys(0)
+        with self.assertRaises(ValueError):
+            self.uploads.prune_retired_request_keys(0)
 
     def test_retired_upload_refuses_symlink_like_path(self):
         path_type = type(self.source)

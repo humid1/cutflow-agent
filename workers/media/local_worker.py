@@ -155,11 +155,23 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
             revisions.expire_due()
         except Exception:
             logging.exception('Project expiry scan failed; will retry')
+        prune = getattr(revisions, 'prune_deleted_request_keys', None)
+        if prune is not None:
+            try:
+                prune()
+            except Exception:
+                logging.exception('Project request tombstone cleanup failed; will retry')
     if uploads is not None:
         try:
             uploads.cleanup_expired()
         except Exception:
             logging.exception('Expired upload cleanup failed; will retry')
+        prune = getattr(uploads, 'prune_retired_request_keys', None)
+        if prune is not None:
+            try:
+                prune()
+            except Exception:
+                logging.exception('Upload request tombstone cleanup failed; will retry')
     if jobs is not None and artifact_dir is not None:
         try:
             cleanup_artifacts(jobs, artifact_dir)

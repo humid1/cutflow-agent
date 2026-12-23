@@ -18,6 +18,7 @@ else:
 MAX_SIZE = 1024 ** 3
 MAX_CHUNK = 8 * 1024 * 1024
 UPLOAD_TTL_SECONDS = 24 * 60 * 60
+REQUEST_KEY_RETENTION_SECONDS = 30 * 24 * 60 * 60
 
 
 class UploadError(ValueError):
@@ -222,6 +223,15 @@ class LocalUploads:
             db.execute('DELETE FROM upload_requests WHERE upload_id=?', (upload_id,))
             db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
             return True
+
+    def prune_retired_request_keys(self, retention_seconds: int = REQUEST_KEY_RETENTION_SECONDS) -> int:
+        """Forget upload replay tombstones after the documented retention period."""
+        if type(retention_seconds) is not int or retention_seconds <= 0:
+            raise ValueError('Invalid retention period')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return db.execute('DELETE FROM retired_upload_request_keys WHERE retired_at <= unixepoch()-?',
+                              (retention_seconds,)).rowcount
 
     def cleanup_expired(self) -> int:
         """Clean expired sessions independently; leave locked files for the next pass."""
