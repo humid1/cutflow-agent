@@ -1,0 +1,197 @@
+"""Optional Playwright smoke check for H5 deep links and job status messages.
+
+Requires a Python environment with Playwright and installed Chromium. The API is run
+with the project's .venv Python; seed data and assertions use the current interpreter.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'apps' / 'api'))
+sys.path.insert(0, str(ROOT))
+from local_jobs import LocalJobs
+from local_revisions import LocalRevisions
+from local_uploads import LocalUploads
+from workers.media.render_profile import RENDER_VERSION
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def port_free(port: int) -> bool:
+    with socket.socket() as sock:
+        return sock.connect_ex(('127.0.0.1', port)) != 0
+
+
+def wait_http(url: str, process: subprocess.Popen, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f'Service exited early: {url}')
+        try:
+            with urllib.request.urlopen(url, timeout=1) as response:
+                if response.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError(f'Service did not become ready: {url}')
+
+
+def seed(root: Path):
+    uploads = LocalUploads(root / 'uploads')
+    data = b'synthetic-video-placeholder'
+    upload = uploads.create(len(data), hashlib.sha256(data).hexdigest(), request_key='smoke-upload')
+    uploads.append(upload, 0, data)
+    source = uploads.finish(upload)
+    revisions = LocalRevisions(root / 'projects.sqlite')
+    sentences = [
+        {'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天的窗边布光很柔和。'},
+        {'id': 's2', 'startMs': 45000, 'endMs': 60000, 'text': '最后检查阴影。'},
+    ]
+    cues = [dict(item) for item in sentences]
+    project = revisions.create(sentences, cues, 60000, '阴天', request_key='smoke-project',
+                               topic='窗边布光', target_sec=45, upload_id=upload)
+    document = revisions.save(project['id'], project['intentId'], 0, 's1', 's2', [], 'contain')
+    jobs = LocalJobs(root / 'jobs.sqlite')
+    base_payload = {'projectId': project['id'], 'intentId': project['intentId'], 'revision': 1,
+                    'source': str(source), 'document': document, 'renderVersion': RENDER_VERSION}
+    preview = jobs.create('preview', dict(base_payload), trace_id='a' * 32)
+    claim = jobs.claim(kind='preview')
+    assert claim and claim['id'] == preview
+    assert jobs.set_stage(preview, claim['token'], 'render')
+    assert jobs.fail(preview, claim['token'], 'render', retryable=True)
+    with jobs.connect() as db:
+        db.execute('UPDATE jobs SET available_at=0 WHERE id=?', (preview,))
+    claim = jobs.claim(kind='preview')
+    assert claim and claim['id'] == preview and claim['attempt'] == 2
+    assert jobs.set_stage(preview, claim['token'], 'render')
+    export = jobs.create('export', dict(base_payload), trace_id='b' * 32)
+    claim = jobs.claim(kind='export')
+    assert claim and claim['id'] == export
+    assert jobs.fail(export, claim['token'], 'render', retryable=False, code='RENDER_VERSION_MISMATCH')
+    analysis = jobs.create('analyze', {
+        'source': str(source), 'model': str(root / 'model'), 'uploadId': upload,
+        'topic': '窗边布光', 'targetSec': 45, 'requiredKeyword': '阴天',
+    }, trace_id='c' * 32)
+    claim = jobs.claim(kind='analyze')
+    assert claim and claim['id'] == analysis
+    analysis_result = {
+        'media': {'durationMs': 60000},
+        'transcript': {'sentences': sentences},
+        'candidates': [{
+            'firstSentenceId': 's1', 'lastSentenceId': 's2', 'inMs': 0, 'outMs': 45000,
+            'reason': '原文依据', 'evidenceSentenceIds': ['s1'], 'warnings': [],
+            'topicEvidenceSentenceIds': ['s1'], 'keywordEvidenceSentenceIds': ['s1'], 'topicMatch': 'exact',
+        }],
+        'diagnostics': None,
+        'ranking': {'mode': 'rules'},
+        'warnings': [],
+    }
+    assert jobs.finish(analysis, claim['token'], analysis_result)
+    return {'project': project['id'], 'preview': preview, 'export': export, 'analysis': analysis}
+
+
+def main() -> int:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise SystemExit('Playwright is required: pip install playwright && playwright install chromium') from exc
+    api_python = ROOT / '.venv' / 'Scripts' / 'python.exe'
+    if not api_python.is_file():
+        api_python = Path(sys.executable)
+    if not port_free(8000):
+        raise SystemExit('API port 8000 is already in use; stop the existing service first.')
+    vite_port = free_port()
+    node = shutil.which('node') or 'node'
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        artifacts = root / 'artifacts'
+        artifacts.mkdir()
+        ids = seed(root)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith('CUTFLOW_') and key != 'PYTHONPATH'}
+        env.update({
+            'CUTFLOW_LOCAL_DB': str(root / 'projects.sqlite'),
+            'CUTFLOW_JOBS_DB': str(root / 'jobs.sqlite'),
+            'CUTFLOW_UPLOAD_DIR': str(root / 'uploads'),
+            'CUTFLOW_ARTIFACT_DIR': str(artifacts),
+        })
+        api_log = (root / 'api.log').open('w', encoding='utf-8')
+        vite_log = (root / 'vite.log').open('w', encoding='utf-8')
+        api = subprocess.Popen([str(api_python), '-m', 'uvicorn', 'apps.api.main:app', '--host', '127.0.0.1',
+                                '--port', '8000', '--log-level', 'warning'], cwd=ROOT, env=env,
+                               stdout=api_log, stderr=subprocess.STDOUT)
+        vite = subprocess.Popen([node, str(ROOT / 'apps/h5/node_modules/vite/bin/vite.js'),
+                                 '--host', '127.0.0.1', '--port', str(vite_port), '--strictPort'],
+                                cwd=ROOT / 'apps/h5', env=env, stdout=vite_log, stderr=subprocess.STDOUT)
+        base = f'http://127.0.0.1:{vite_port}'
+        checks = []
+        try:
+            wait_http('http://127.0.0.1:8000/health', api)
+            wait_http(base + '/', vite)
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                def open_page():
+                    context = browser.new_context(viewport={'width': 390, 'height': 844})
+                    page = context.new_page()
+                    errors = []
+                    page.on('pageerror', lambda error: errors.append(str(error)))
+                    return context, page, errors
+
+                context, page, errors = open_page()
+                page.goto(f"{base}/p/{ids['project']}/edit", wait_until='domcontentloaded')
+                page.wait_for_function("() => document.querySelector('#topic')?.value === '窗边布光'", timeout=15000)
+                page.get_by_text('第 2 次尝试', exact=False).wait_for(timeout=15000)
+                page.get_by_text('已耗时', exact=False).wait_for(timeout=15000)
+                page.get_by_text('渲染器版本不匹配，请重新导出。', exact=False).wait_for(timeout=15000)
+                assert f"project={ids['project']}" in page.url and '/p/' not in page.url, page.url
+                assert not errors, errors
+                checks.append('path_project_alias_attempt_elapsed_export_error')
+                context.close()
+
+                context, page, errors = open_page()
+                page.goto(f"{base}/?project={ids['project']}", wait_until='domcontentloaded')
+                page.wait_for_function("() => document.querySelector('#topic')?.value === '窗边布光'", timeout=15000)
+                assert f"project={ids['project']}" in page.url
+                assert not errors, errors
+                checks.append('query_project_deep_link')
+                context.close()
+
+                context, page, errors = open_page()
+                page.goto(f"{base}/analysis/{ids['analysis']}", wait_until='domcontentloaded')
+                page.get_by_text('任务已完成，主题：窗边布光', exact=False).wait_for(timeout=15000)
+                assert f"analysis={ids['analysis']}" in page.url and '/analysis/' not in page.url, page.url
+                assert not errors, errors
+                checks.append('path_analysis_alias')
+                context.close()
+                browser.close()
+        finally:
+            for process in (vite, api):
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            api_log.close()
+            vite_log.close()
+        print(json.dumps({'ok': True, 'checks': checks, **ids}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

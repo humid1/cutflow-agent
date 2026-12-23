@@ -151,6 +151,12 @@ Optionally run the two-account media smoke test with synthetic video, a manual t
 
 It uses temporary storage to check upload, selection, preview, export, account isolation and cleanup of known files. `RESIDUAL_REVIEW` does not prove all copies have been removed.
 
+If Playwright and Chromium are installed for the current Python environment, optionally run the H5 deep-link/status browser smoke check (it starts a temporary API on port 8000):
+
+```powershell
+python tests/e2e/h5_deep_link_smoke.py
+```
+
 With a supported test video and local model, optionally run the real-model end-to-end smoke test:
 
 ```powershell
