@@ -71,6 +71,12 @@ npm run dev
 .venv/Scripts/python workers/media/storage_admin.py compact (Join-Path $work 'projects.sqlite') (Join-Path $work 'jobs.sqlite') (Join-Path $work 'uploads/uploads.sqlite') --confirm
 ```
 
+可用只读任务报表汇总任务类型、状态、阶段、耗时分布和脱敏失败原因，不输出素材、原话、字幕或内部路径：
+
+```powershell
+.venv/Scripts/python workers/media/job_report.py (Join-Path $work 'jobs.sqlite') --since-hours 24
+```
+
 配置与 API 相同的 `--projects`、`--uploads` 和 `--artifacts` 后，执行器会处理内部待删除项目：等待相关执行退出，清理可识别的任务产物和数据库内容，并在原片不再被活动项目引用时回收原片及相关分析结果。异常退出无法确认、文件占用或归属不明时会保留待处理状态。清理时保留的最小化创建请求键摘要在 30 天后由执行器清理。旧版临时文件、数据库日志及备份等残留尚未完全验证，因此完整删除流程仍未开放。
 
 若待清理项目因异常退出而一直提示存在未确认执行，可在确认对应任务进程及其所有子进程已经停止后，使用本机运维命令查看并用任务编号与执行令牌显式确认。命令不检查操作系统进程状态，存在活跃租约时会拒绝，也不会自动解锁；输出包含内部令牌，不要分享或记录到日志：
