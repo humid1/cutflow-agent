@@ -41,6 +41,17 @@ class AuthAdminTest(unittest.TestCase):
         self.assertTrue(all(event['account_id'] == account for event in events))
         self.assertNotEqual(self.command('audit-events', '--limit', '0').returncode, 0)
 
+    def test_purge_sessions_removes_revoked_rows(self):
+        self.assertEqual(self.command('init').returncode, 0)
+        account = self.command('create-account').stdout.strip()
+        invite = self.command('issue-invitation', account).stdout.strip()
+        store = AuthStore(self.db)
+        session = store.redeem_invitation(invite)
+        self.assertTrue(store.revoke_session(session['sessionToken']))
+        self.assertEqual(self.command('purge-sessions').stdout.strip(), '1')
+        self.assertEqual(self.command('purge-sessions').stdout.strip(), '0')
+        self.assertIsNone(store.authenticate(session['sessionToken']))
+
     def test_invalid_lifetime_does_not_issue(self):
         self.assertEqual(self.command('init').returncode, 0)
         account = self.command('create-account').stdout.strip()

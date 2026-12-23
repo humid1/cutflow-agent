@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     audit.add_argument('--limit', type=int, default=100, help='Maximum events, 1 to 1000')
     deactivate = commands.add_parser('deactivate-account', help='Disable an account and its sessions')
     deactivate.add_argument('account_id')
+    commands.add_parser('purge-sessions', help='Delete expired or revoked session records')
     args = parser.parse_args(argv)
     if args.command != 'init' and not args.db.is_file():
         print('Authentication database does not exist; initialize it explicitly.', file=sys.stderr)
@@ -47,6 +48,8 @@ def main(argv: list[str] | None = None) -> int:
                 print('Account not found or already inactive.', file=sys.stderr)
                 return 1
             print('Account deactivated.')
+        elif args.command == 'purge-sessions':
+            print(store.prune_inactive_sessions())
     except (ValueError, sqlite3.Error, OSError) as exc:
         print(f'Authentication operation failed: {exc}', file=sys.stderr)
         return 1

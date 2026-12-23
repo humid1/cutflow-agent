@@ -218,6 +218,12 @@ class AuthStore:
             self._audit(db, 'session_revoked', row['account_id'])
             return True
 
+    def prune_inactive_sessions(self) -> int:
+        """Remove expired or already-revoked session token hashes."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return db.execute('DELETE FROM sessions WHERE revoked_at IS NOT NULL OR expires_at<=unixepoch()').rowcount
+
     def deactivate_account(self, account_id: str) -> bool:
         if not _id_valid(account_id):
             return False

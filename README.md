@@ -64,6 +64,13 @@ npm run dev
 .venv/Scripts/python workers/media/artifact_admin.py (Join-Path $work 'artifacts') remove '.cutflow-render-旧目录名' --confirm
 ```
 
+清理后可核验已知本地残留，并在确认 API 与执行器均已停止写入后压缩 SQLite 数据库；核验只覆盖已知记录、可识别文件和 `-wal`/`-shm`/`-journal` 侧车文件，不代表备份或物理介质已清除：
+
+```powershell
+.venv/Scripts/python workers/media/storage_admin.py verify-project (Join-Path $work 'projects.sqlite') '项目编号' --jobs-db (Join-Path $work 'jobs.sqlite') --uploads-db (Join-Path $work 'uploads/uploads.sqlite') --upload-id '素材编号' --artifacts (Join-Path $work 'artifacts')
+.venv/Scripts/python workers/media/storage_admin.py compact (Join-Path $work 'projects.sqlite') (Join-Path $work 'jobs.sqlite') (Join-Path $work 'uploads/uploads.sqlite') --confirm
+```
+
 配置与 API 相同的 `--projects`、`--uploads` 和 `--artifacts` 后，执行器会处理内部待删除项目：等待相关执行退出，清理可识别的任务产物和数据库内容，并在原片不再被活动项目引用时回收原片及相关分析结果。异常退出无法确认、文件占用或归属不明时会保留待处理状态。清理时保留的最小化创建请求键摘要在 30 天后由执行器清理。旧版临时文件、数据库日志及备份等残留尚未完全验证，因此完整删除流程仍未开放。
 
 若待清理项目因异常退出而一直提示存在未确认执行，可在确认对应任务进程及其所有子进程已经停止后，使用本机运维命令查看并用任务编号与执行令牌显式确认。命令不检查操作系统进程状态，存在活跃租约时会拒绝，也不会自动解锁；输出包含内部令牌，不要分享或记录到日志：
@@ -87,10 +94,11 @@ $authDb = Join-Path $env:LOCALAPPDATA 'CutFlowDev/auth.sqlite'
 .venv/Scripts/python -m apps.api.auth_admin --db $authDb issue-invitation '<账号ID>'
 .venv/Scripts/python -m apps.api.auth_admin --db $authDb revoke-invitations '<账号ID>'
 .venv/Scripts/python -m apps.api.auth_admin --db $authDb deactivate-account '<账号ID>'
+.venv/Scripts/python -m apps.api.auth_admin --db $authDb purge-sessions
 .venv/Scripts/python -m apps.api.auth_admin --db $authDb audit-events --limit 100
 ```
 
-签发命令只在标准输出显示一次邀请码，默认 24 小时有效，可用 `--ttl` 设置 1 秒至 7 天；请通过可信渠道交付，不要记录到日志、URL 或共享终端。重新登录需要为原账号签发新邀请码。撤销会使该账号所有未使用的邀请码失效，但不影响已创建的会话；停用账号会使其会话失效，且不能再签发邀请码。登录在认证数据库内共享固定时间窗口，累计 10 次无效邀请码后最多暂停 5 分钟，同一来源累计 3 次后也会暂停；来源仅以摘要记录，窗口到期后可重试，已有会话不受影响。可用 `audit-events` 读取最近的本机认证事件，不包含邀请码或会话令牌。审计保存在认证库中，不自动过期，需保护数据库和备份；它没有操作者身份、防篡改或集中告警，尚不能替代生产审计。该工具仅适用于受信任本机，尚无自助账号恢复。
+签发命令只在标准输出显示一次邀请码，默认 24 小时有效，可用 `--ttl` 设置 1 秒至 7 天；请通过可信渠道交付，不要记录到日志、URL 或共享终端。重新登录需要为原账号签发新邀请码。撤销会使该账号所有未使用的邀请码失效，但不影响已创建的会话；停用账号会使其会话失效，且不能再签发邀请码。登录在认证数据库内共享固定时间窗口，累计 10 次无效邀请码后最多暂停 5 分钟，同一来源累计 3 次后也会暂停；来源仅以摘要记录，窗口到期后可重试，已有会话不受影响。可用 `audit-events` 读取最近的本机认证事件，不包含邀请码或会话令牌。`purge-sessions` 可删除已撤销或已过期的会话记录。审计保存在认证库中，不自动过期，需保护数据库和备份；它没有操作者身份、防篡改或集中告警，尚不能替代生产审计。该工具仅适用于受信任本机，尚无自助账号恢复。
 
 ### 可选：候选模型重排
 

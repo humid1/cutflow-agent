@@ -64,6 +64,13 @@ After confirming an unmarked legacy temporary directory is no longer in use, ins
 .venv/Scripts/python workers/media/artifact_admin.py (Join-Path $work 'artifacts') remove '.cutflow-render-old-name' --confirm
 ```
 
+After cleanup, verify known local residuals and compact SQLite databases once the API and workers have stopped writing. Verification covers only known records, identifiable files and `-wal`/`-shm`/`-journal` sidecar files; it does not prove backups or physical media were erased:
+
+```powershell
+.venv/Scripts/python workers/media/storage_admin.py verify-project (Join-Path $work 'projects.sqlite') 'project-id' --jobs-db (Join-Path $work 'jobs.sqlite') --uploads-db (Join-Path $work 'uploads/uploads.sqlite') --upload-id 'upload-id' --artifacts (Join-Path $work 'artifacts')
+.venv/Scripts/python workers/media/storage_admin.py compact (Join-Path $work 'projects.sqlite') (Join-Path $work 'jobs.sqlite') (Join-Path $work 'uploads/uploads.sqlite') --confirm
+```
+
 With the same `--projects`, `--uploads` and `--artifacts` locations as the API, the worker processes internally pending-deletion projects: it waits for related executions to stop, removes identifiable job artifacts and database contents, and removes the original upload and related analyses when no active project references it. Unconfirmed exits, locked files or ambiguous ownership remain pending. Minimal creation-request key digests kept for replay protection are removed by the worker after 30 days. The full deletion flow is not yet exposed because legacy temporary files, database journals and backups have not all been verified.
 
 If a pending deletion stays blocked by an unconfirmed execution after an abnormal exit, first verify that the task process and all descendant processes have stopped, then inspect and explicitly confirm that execution with the local operator tool. It does not inspect operating-system process state, refuses executions with an active lease, and never unlocks automatically; its output contains internal tokens, so do not share it or write it to logs:
@@ -87,10 +94,11 @@ $authDb = Join-Path $env:LOCALAPPDATA 'CutFlowDev/auth.sqlite'
 .venv/Scripts/python -m apps.api.auth_admin --db $authDb issue-invitation '<account-id>'
 .venv/Scripts/python -m apps.api.auth_admin --db $authDb revoke-invitations '<account-id>'
 .venv/Scripts/python -m apps.api.auth_admin --db $authDb deactivate-account '<account-id>'
+.venv/Scripts/python -m apps.api.auth_admin --db $authDb purge-sessions
 .venv/Scripts/python -m apps.api.auth_admin --db $authDb audit-events --limit 100
 ```
 
-The issue command prints the invitation once to standard output. It expires after 24 hours by default; `--ttl` accepts 1 second to 7 days. Deliver it through a trusted channel and keep it out of logs, URLs and shared terminals. Issue a new invitation for the same account to sign in again. Revocation invalidates all unused invitations for that account without ending existing sessions; deactivation invalidates its sessions and prevents new invitations. A fixed login window shared by the authentication database temporarily blocks login after 10 invalid invitations for up to five minutes, and a per-source sub-limit blocks the same direct source after 3 failures (stored only as a digest); existing sessions are unaffected. Use `audit-events` to inspect recent local authentication events; invitation and session tokens are excluded. Events remain in the authentication database without automatic expiry, so protect the database and backups. They do not identify operators or provide tamper resistance or centralized alerting. This tool is for trusted local use and does not provide self-service recovery.
+The issue command prints the invitation once to standard output. It expires after 24 hours by default; `--ttl` accepts 1 second to 7 days. Deliver it through a trusted channel and keep it out of logs, URLs and shared terminals. Issue a new invitation for the same account to sign in again. Revocation invalidates all unused invitations for that account without ending existing sessions; deactivation invalidates its sessions and prevents new invitations. A fixed login window shared by the authentication database temporarily blocks login after 10 invalid invitations for up to five minutes, and a per-source sub-limit blocks the same direct source after 3 failures (stored only as a digest); existing sessions are unaffected. Use `audit-events` to inspect recent local authentication events; invitation and session tokens are excluded. `purge-sessions` deletes revoked or expired session records. Events remain in the authentication database without automatic expiry, so protect the database and backups. They do not identify operators or provide tamper resistance or centralized alerting. This tool is for trusted local use and does not provide self-service recovery.
 
 ### Optional: candidate reranking
 

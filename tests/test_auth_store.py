@@ -107,6 +107,20 @@ class AuthStoreTest(unittest.TestCase):
         with self.store.connect() as db:
             self.assertEqual(db.execute('SELECT failures FROM login_failure_window').fetchone()[0], 1)
 
+    def test_prune_inactive_sessions_keeps_active_sessions(self):
+        first = self.store.redeem_invitation(self.store.issue_invitation(self.first), enforce_rate_limit=True)
+        self.assertTrue(self.store.revoke_session(first['sessionToken']))
+        second = self.store.redeem_invitation(self.store.issue_invitation(self.first), enforce_rate_limit=True)
+        with self.store.connect() as db:
+            db.execute('UPDATE sessions SET expires_at=unixepoch()-1 WHERE revoked_at IS NULL')
+        active = self.store.redeem_invitation(self.store.issue_invitation(self.first), enforce_rate_limit=True)
+        self.assertEqual(self.store.prune_inactive_sessions(), 2)
+        self.assertIsNone(self.store.authenticate(first['sessionToken']))
+        self.assertIsNone(self.store.authenticate(second['sessionToken']))
+        self.assertEqual(self.store.authenticate(active['sessionToken']), self.first)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM sessions').fetchone()[0], 1)
+
     def test_audit_records_events_without_secrets(self):
         invite = self.store.issue_invitation(self.first)
         self.assertIsNone(self.store.redeem_invitation('wrong', enforce_rate_limit=True))
