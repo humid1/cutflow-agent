@@ -83,6 +83,24 @@ class LocalJobsTest(unittest.TestCase):
         self.assertEqual(len(set(results)), 1)
         self.assertEqual(self.jobs.get(results[0], owner)['state'], 'QUEUED')
 
+    def test_retry_can_upgrade_payload_and_checks_dedupe_against_successor(self):
+        owner, project = 'a' * 32, 'c' * 32
+        old_payload = {'projectId': project, 'revision': 1}
+        successor_payload = {**old_payload, 'renderVersion': 'v-next'}
+        job = self.jobs.create('preview', old_payload, owner_id=owner)
+        self.assertTrue(self.jobs.cancel(job, owner))
+        expected = self.jobs.retry_source(job, owner)
+        with self.assertRaisesRegex(ValueError, 'INVALID_JOB'):
+            self.jobs.retry(job, 'bad', expected, owner, next_payload=[])
+        successor = self.jobs.retry(job, 'key', expected, owner, next_payload=successor_payload)
+        self.assertEqual(self.jobs.retry_source(successor, owner)['payload'], successor_payload)
+        other = self.jobs.create('preview', old_payload, owner_id=owner)
+        self.assertTrue(self.jobs.cancel(other, owner))
+        dedupe = f'preview:{project}:1:v-next'
+        existing = self.jobs.create('preview', successor_payload, dedupe_key=dedupe, owner_id=owner)
+        self.assertEqual(self.jobs.retry(other, 'second', self.jobs.retry_source(other, owner), owner,
+                                         dedupe_key=dedupe, next_payload=successor_payload), existing)
+
     def test_retry_export_reuses_concurrent_deduplicated_successor(self):
         owner, project = 'a' * 32, 'c' * 32
         payload = {'projectId': project, 'intentId': 'd' * 32, 'revision': 1}

@@ -136,7 +136,8 @@ class ProjectCleanupTest(unittest.TestCase):
 
     def test_running_worker_acknowledges_stop_before_cleanup(self):
         job = self.jobs.create('preview', {'projectId': self.project['id'], 'source': 'input',
-                                           'document': {}, 'revision': 1})
+                                           'document': {}, 'revision': 1,
+                                           'renderVersion': local_worker.RENDER_VERSION})
         started = threading.Event()
         def render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
             on_stage('render')
@@ -166,7 +167,8 @@ class ProjectCleanupTest(unittest.TestCase):
 
     def test_failed_child_termination_does_not_acknowledge_execution(self):
         job = self.jobs.create('preview', {'projectId': self.project['id'], 'source': 'input',
-                                           'document': {}, 'revision': 1})
+                                           'document': {}, 'revision': 1,
+                                           'renderVersion': local_worker.RENDER_VERSION})
         with patch.object(local_worker, 'render_verified', side_effect=local_worker.ChildStillRunning('stuck')):
             self.assertTrue(local_worker.run_one(self.jobs, artifact_dir=self.artifacts))
         with self.jobs.connect() as db:

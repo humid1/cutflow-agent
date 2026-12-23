@@ -489,7 +489,7 @@ class ApiTest(unittest.TestCase):
                 claim = api.app.state.jobs.claim(kind='preview')
                 name = f"{preview}-{claim['token']}.mp4"
                 (api.app.state.artifact_dir / name).write_bytes(b'preview')
-                api.app.state.jobs.finish(preview, claim['token'], {'artifact': name, 'projectId': project['id'], 'revision': 1})
+                api.app.state.jobs.finish(preview, claim['token'], {'artifact': name, 'projectId': project['id'], 'revision': 1, 'renderVersion': api.RENDER_VERSION})
                 url = f"/api/local/projects/{project['id']}/exports"
                 body = {'intentId': project['intentId'], 'revision': 1, 'previewJobId': preview, 'confirmed': False}
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'no'}).status_code, 422)
@@ -503,7 +503,7 @@ class ApiTest(unittest.TestCase):
                 export_name = f"{export}-{claim['token']}.mp4"
                 export_path = api.app.state.artifact_dir / export_name
                 export_path.write_bytes(b'export')
-                api.app.state.jobs.finish(export, claim['token'], {'artifact': export_name})
+                api.app.state.jobs.finish(export, claim['token'], {'artifact': export_name, 'renderVersion': api.RENDER_VERSION})
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'existing'}).json()['jobId'], export)
                 export_path.unlink()
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'one'}).json()['jobId'], export)
@@ -517,6 +517,123 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'another'}).json()['jobId'], replacement)
                 api.app.state.revisions.save(project['id'], project['intentId'], 1, 's1', 's1', [], 'cover')
                 self.assertEqual(self.client.post(url, json=body, headers={'Idempotency-Key': 'three'}).status_code, 409)
+            finally:
+                api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = api.app.state.artifact_dir = None
+
+    def test_render_version_blocks_stale_previews_and_migrates_old_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.revisions = api.LocalRevisions(root / 'revisions.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.artifact_dir = root / 'artifacts'
+            api.app.state.artifact_dir.mkdir()
+            try:
+                data = b'sample'
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+                api.app.state.uploads.append(upload, 0, data)
+                api.app.state.uploads.finish(upload)
+                project = api.app.state.revisions.create(self.data['sentences'], [], 45000, '阴天', upload_id=upload)
+                api.app.state.revisions.save(project['id'], project['intentId'], 0, 's1', 's1', [], 'contain')
+                document = api.app.state.revisions.get(project['id'], 1)
+                old_payload = {'projectId': project['id'], 'intentId': project['intentId'], 'revision': 1,
+                               'source': str(api.app.state.uploads.completed_path(upload)), 'document': document}
+                old_preview = api.app.state.jobs.create('preview', old_payload)
+                claim = api.app.state.jobs.claim(kind='preview')
+                self.assertEqual(claim['id'], old_preview)
+                name = f"{old_preview}-{claim['token']}.mp4"
+                (api.app.state.artifact_dir / name).write_bytes(b'preview')
+                self.assertTrue(api.app.state.jobs.finish(old_preview, claim['token'],
+                                {'artifact': name, 'projectId': project['id'], 'revision': 1}))
+                self.assertTrue(api.app.state.jobs.acknowledge_stopped(old_preview, claim['token']))
+                self.assertFalse(self.client.get(f'/api/local/jobs/{old_preview}').json()['renderVersionCompatible'])
+                exports_url = f"/api/local/projects/{project['id']}/exports"
+                export_body = {'intentId': project['intentId'], 'revision': 1,
+                               'previewJobId': old_preview, 'confirmed': True}
+                stale = self.client.post(exports_url, json=export_body, headers={'Idempotency-Key': 'stale-export'})
+                self.assertEqual(stale.status_code, 409)
+                self.assertEqual(stale.json()['detail']['code'], 'PREVIEW_VERSION_MISMATCH')
+                old_export = api.app.state.jobs.create('export', old_payload)
+                self.assertEqual(self.client.post(f'/api/local/jobs/{old_export}/cancel').status_code, 200)
+                retry_export = self.client.post(f'/api/local/jobs/{old_export}/retry',
+                                                json={'confirmed': True, 'previewJobId': old_preview},
+                                                headers={'Idempotency-Key': 'stale-export-retry'})
+                self.assertEqual(retry_export.status_code, 409)
+                self.assertEqual(retry_export.json()['detail']['code'], 'PREVIEW_VERSION_MISMATCH')
+                old_job = api.app.state.jobs.create('preview', old_payload)
+                self.assertEqual(self.client.post(f'/api/local/jobs/{old_job}/cancel').status_code, 200)
+                retried = self.client.post(f'/api/local/jobs/{old_job}/retry', json={},
+                                           headers={'Idempotency-Key': 'legacy-preview-retry'})
+                self.assertEqual(retried.status_code, 202)
+                new_id = retried.json()['jobId']
+                self.assertNotEqual(new_id, old_job)
+                self.assertEqual(api.app.state.jobs.retry_source(new_id)['payload']['renderVersion'],
+                                 api.RENDER_VERSION)
+            finally:
+                api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = api.app.state.artifact_dir = None
+
+    def test_old_executor_result_is_not_reused_for_new_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.revisions = api.LocalRevisions(root / 'revisions.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.artifact_dir = root / 'artifacts'
+            api.app.state.artifact_dir.mkdir()
+            try:
+                data = b'sample'
+                upload = api.app.state.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+                api.app.state.uploads.append(upload, 0, data)
+                api.app.state.uploads.finish(upload)
+                project = api.app.state.revisions.create(self.data['sentences'], [], 45000, '阴天', upload_id=upload)
+                api.app.state.revisions.save(project['id'], project['intentId'], 0, 's1', 's1', [], 'contain')
+                previews_url = f"/api/local/projects/{project['id']}/previews"
+                body = {'intentId': project['intentId'], 'revision': 1}
+                first = self.client.post(previews_url, json=body, headers={'Idempotency-Key': 'v2-one'})
+                self.assertEqual(first.status_code, 202)
+                job_id = first.json()['jobId']
+                claim = api.app.state.jobs.claim(kind='preview')
+                name = f"{job_id}-{claim['token']}.mp4"
+                (api.app.state.artifact_dir / name).write_bytes(b'preview')
+                self.assertTrue(api.app.state.jobs.finish(job_id, claim['token'],
+                                {'artifact': name, 'projectId': project['id'], 'revision': 1}))
+                self.assertTrue(api.app.state.jobs.acknowledge_stopped(job_id, claim['token']))
+                self.assertFalse(self.client.get(f'/api/local/jobs/{job_id}').json()['renderVersionCompatible'])
+                second = self.client.post(previews_url, json=body, headers={'Idempotency-Key': 'v2-two'})
+                self.assertEqual(second.status_code, 202)
+                replacement = second.json()['jobId']
+                self.assertNotEqual(replacement, job_id)
+                stale = api.app.state.jobs.get(job_id)
+                self.assertEqual(stale['state'], 'FAILED')
+                self.assertEqual(stale['result'], {'stage': 'artifact_missing'})
+                claim = api.app.state.jobs.claim(kind='preview')
+                self.assertEqual(claim['id'], replacement)
+                preview_name = f"{replacement}-{claim['token']}.mp4"
+                (api.app.state.artifact_dir / preview_name).write_bytes(b'preview')
+                self.assertTrue(api.app.state.jobs.finish(replacement, claim['token'],
+                                {'artifact': preview_name, 'projectId': project['id'], 'revision': 1,
+                                 'renderVersion': api.RENDER_VERSION}))
+                self.assertTrue(api.app.state.jobs.acknowledge_stopped(replacement, claim['token']))
+                self.assertTrue(self.client.get(f'/api/local/jobs/{replacement}').json()['renderVersionCompatible'])
+                exports_url = f"/api/local/projects/{project['id']}/exports"
+                export_body = {'intentId': project['intentId'], 'revision': 1,
+                               'previewJobId': replacement, 'confirmed': True}
+                first_export = self.client.post(exports_url, json=export_body,
+                                                headers={'Idempotency-Key': 'export-one'})
+                self.assertEqual(first_export.status_code, 202)
+                export_id = first_export.json()['jobId']
+                claim = api.app.state.jobs.claim(kind='export')
+                export_name = f"{export_id}-{claim['token']}.mp4"
+                (api.app.state.artifact_dir / export_name).write_bytes(b'export')
+                self.assertTrue(api.app.state.jobs.finish(export_id, claim['token'],
+                                {'artifact': export_name, 'projectId': project['id'], 'revision': 1}))
+                self.assertTrue(api.app.state.jobs.acknowledge_stopped(export_id, claim['token']))
+                self.assertFalse(self.client.get(f'/api/local/jobs/{export_id}').json()['renderVersionCompatible'])
+                second_export = self.client.post(exports_url, json=export_body,
+                                                 headers={'Idempotency-Key': 'export-two'})
+                self.assertEqual(second_export.status_code, 202)
+                self.assertNotEqual(second_export.json()['jobId'], export_id)
+                self.assertEqual(api.app.state.jobs.get(export_id)['result'], {'stage': 'artifact_missing'})
             finally:
                 api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = api.app.state.artifact_dir = None
 

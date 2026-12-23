@@ -248,6 +248,51 @@ class MediaTest(unittest.TestCase):
         self.assertIn('0:00:00.00,0:00:00.01', document)
         self.assertIn('0:00:00.01,0:00:00.02', document)
 
+    def test_wrapping_keeps_common_combining_and_joined_sequences_together(self):
+        text = '甲' * 5 + 'e\u0301' + '👩\u200d💻' + '🇨🇳' + '甲' * 8
+        wrapped = module.ass_wrapped_text(text)
+        self.assertEqual(wrapped.replace(r'\N', ''), module.ass_text(text))
+        self.assertNotIn('e' + r'\N' + '\u0301', wrapped)
+        self.assertNotIn('👩\u200d' + r'\N' + '💻', wrapped)
+        self.assertNotIn('🇨' + r'\N' + '🇳', wrapped)
+        self.assertIn(r'\N', wrapped)
+        self.assertIn('\\\u2060N', module.ass_wrapped_text(r'\N'))
+
+    def test_wrapping_prefers_word_and_punctuation_boundaries(self):
+        self.assertEqual(module.ass_wrapped_text('hello world again'), 'hello ' + r'\N' + 'world again')
+        self.assertEqual(module.ass_wrapped_text('甲甲甲甲甲甲，后文'), '甲甲甲甲甲' + r'\N' + '甲，后文')
+        self.assertEqual(module.ass_wrapped_text('abcdefghijklmno'), 'abcdefghijkl' + r'\N' + 'mno')
+        lines = module.ass_wrapped_text('窗边布光（阴天）继续测试').split(r'\N')
+        self.assertTrue(all(not line.startswith('）') and not line.endswith('（') for line in lines))
+
+    def test_wrapping_does_not_turn_literal_ass_sequences_into_commands(self):
+        text = '测试' * 12 + r'{\an8}\N' + '字幕' * 12
+        wrapped = module.ass_wrapped_text(text)
+        self.assertTrue(wrapped.startswith(r'{\fs10}'))
+        self.assertEqual(wrapped.removeprefix(r'{\fs10}').replace(r'\N', ''), module.ass_text(text))
+
+    def test_long_subtitles_stay_inside_frame_in_both_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / 'black.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=30:d=2',
+                            '-f', 'lavfi', '-i', 'sine=duration=2', '-c:v', 'libx264', '-c:a', 'aac', str(source)], check=True)
+            cues = [{'startMs': 0, 'endMs': 1000, 'text': '窗边布光测试' * 16},
+                    {'startMs': 1000, 'endMs': 2000, 'text': 'W' * 100}]
+            for quality, width, height in [('preview', 540, 960), ('export', 1080, 1920)]:
+                output = folder / f'{quality}.mp4'
+                module.render(source, output, {'inMs': 0, 'outMs': 2000, 'cues': cues}, quality)
+                for second in (0.5, 1.5):
+                    frame = subprocess.run(['ffmpeg', '-v', 'error', '-ss', str(second), '-i', str(output),
+                                            '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                                           check=True, capture_output=True).stdout
+                    points = [(i % width, i // width) for i, pixel in enumerate(frame) if pixel > 100]
+                    self.assertTrue(points)
+                    self.assertGreater(min(x for x, _ in points), width * .025)
+                    self.assertLess(max(x for x, _ in points), width * .975)
+                    self.assertGreater(min(y for _, y in points), height * .05)
+                    self.assertLess(max(y for _, y in points), height * .95)
+
     def test_render_both_sizes(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

@@ -626,7 +626,7 @@ class OwnedApiTest(unittest.TestCase):
         artifact = api.app.state.artifact_dir / name
         artifact.write_bytes(b'preview')
         self.assertTrue(api.app.state.jobs.finish(job_id, claim['token'],
-                        {'projectId': project['id'], 'revision': 1, 'artifact': name}))
+                        {'projectId': project['id'], 'revision': 1, 'artifact': name, 'renderVersion': api.RENDER_VERSION}))
         self.assertTrue(api.app.state.jobs.acknowledge_stopped(job_id, claim['token']))
         reused = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'preview-c'}, json=version)
         self.assertEqual(reused.json()['jobId'], job_id)
@@ -680,7 +680,7 @@ class OwnedApiTest(unittest.TestCase):
             name = f"{job_id}-{claim['token']}.mp4"
             (api.app.state.artifact_dir / name).write_bytes(b'preview')
             self.assertTrue(api.app.state.jobs.finish(job_id, claim['token'],
-                            {'projectId': project['id'], 'revision': 1, 'artifact': name}))
+                            {'projectId': project['id'], 'revision': 1, 'artifact': name, 'renderVersion': api.RENDER_VERSION}))
             self.assertTrue(api.app.state.jobs.acknowledge_stopped(job_id, claim['token']))
             return job_id
         preview = completed_preview('preview-one')

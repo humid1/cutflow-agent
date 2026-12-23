@@ -1169,6 +1169,9 @@ async function pollExport(jobId: string, generation: number, revision: number) {
     if (generation !== exportGeneration) return
     exportJobStatus.value = job.state
     if (job.state === 'SUCCEEDED') {
+      if (job.renderVersionCompatible === false) {
+        exportReady.value = false; exportState.value = '成片由旧版渲染配置生成，请重新导出。'; return
+      }
       const media = await apiFetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
       if (generation !== exportGeneration) return
       if (!media.ok) { exportReady.value = false; exportState.value = '成片文件无法读取，请重新导出。'; return }
@@ -1209,7 +1212,9 @@ async function requestExport() {
     if (!response.ok) {
       pendingExport = null
       const code = result.detail?.code
-      throw new Error(code === 'EXECUTION_NOT_STOPPED' ? '原导出任务尚未确认退出，请稍后重试。' : code === 'INTENT_CONFLICT' || code === 'REVISION_CONFLICT'
+      throw new Error(code === 'EXECUTION_NOT_STOPPED' ? '原导出任务尚未确认退出，请稍后重试。' : code === 'PREVIEW_VERSION_MISMATCH'
+        ? '样片由旧版渲染配置生成，请重新生成并确认。' : code === 'PREVIEW_MISMATCH' ? '样片已不可用，请重新生成并确认。'
+        : code === 'INTENT_CONFLICT' || code === 'REVISION_CONFLICT'
         ? '项目版本或目标已变化，请重新读取项目。' : '导出请求失败，请检查当前版本和样片。')
     }
     if (typeof result.jobId !== 'string' || !/^[0-9a-f]{32}$/.test(result.jobId)) throw new Error('导出请求结果未知，请直接重试。')
@@ -1232,6 +1237,9 @@ async function pollPreview(jobId: string, generation: number, revision: number) 
     if (generation !== previewGeneration || localProject.value?.revision !== revision || savedEditVersion !== editVersion) return
     previewJobStatus.value = job.state
     if (job.state === 'SUCCEEDED') {
+      if (job.renderVersionCompatible === false) {
+        previewReady.value = false; previewState.value = '样片由旧版渲染配置生成，请重新生成。'; return
+      }
       const media = await apiFetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
       if (generation !== previewGeneration || localProject.value?.revision !== revision || savedEditVersion !== editVersion) return
       if (!media.ok) { previewState.value = '样片文件无法读取，请重新生成。'; return }
@@ -1294,6 +1302,7 @@ async function submitRetry(jobId: string, body: string): Promise<string> {
     const code = result.detail?.code
     throw new Error(code === 'EXECUTION_NOT_STOPPED' ? '原任务尚未确认退出，请稍后重试。' :
       code === 'REVISION_CONFLICT' || code === 'INTENT_CONFLICT' ? '项目版本或目标已变化，请重新读取项目。' :
+      code === 'PREVIEW_VERSION_MISMATCH' ? '样片由旧版渲染配置生成，请重新生成并确认。' :
       code === 'PREVIEW_MISMATCH' ? '样片已不可用，请重新生成并确认。' :
       code === 'JOB_CONTEXT_CHANGED' ? '素材或模型配置已变化，无法重试原任务。' :
       response.status === 404 ? '任务或关联素材已不可访问。' : '无法重试任务，请刷新状态后检查。')
@@ -1754,7 +1763,7 @@ async function submit() {
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>
       <div class="range-summary" aria-live="polite"><p v-if="selectedRange.startMs !== undefined && selectedRange.endMs !== undefined && selectedRange.durationMs !== undefined">{{ preciseClock(selectedRange.startMs) }} — {{ preciseClock(selectedRange.endMs) }} · {{ secondsText(selectedRange.durationMs) }} 秒</p><p v-if="selectedRange.message" :class="selectedRange.valid ? 'warning' : 'error'">{{ selectedRange.message }}</p><p v-if="selectedRange.outsideEdits" class="warning">{{ selectedRange.outsideEdits }} 条已修改字幕在片段范围外，本次保存不会包含。</p></div>
       <p v-if="keywordCheckState === 'checking'" class="hint" role="status">正在核对所选原文中的必含词…</p><p v-else-if="keywordCheckState === 'missing'" class="error" role="status">所选原文不包含必含词；修改字幕不能改变原声，请调整片段或先移除必含词。</p><div v-else-if="keywordCheckState === 'error'"><p class="warning" role="status">暂时无法核对必含词，请检查连接并重试。</p><button type="button" class="secondary" @click="checkSelectedKeyword">重试核对</button></div>
-      <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，可能遮挡画面。请在样片中检查，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
+      <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，渲染时可能换成多行并缩小字号，仍可能遮挡画面或难以阅读。请检查样片，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
     <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。新项目将在创建 7 天后撤销访问并进入清理。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !canSaveSelection" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
       <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
     </section>

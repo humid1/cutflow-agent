@@ -21,6 +21,7 @@ if __package__:
     from .revision_render import render_verified
     from .artifact_cleanup import cleanup_artifacts
     from .project_cleanup import cleanup_project_jobs, scrub_pending_project
+    from .render_profile import RENDER_VERSION
     from .cancellable_process import ChildStillRunning
 else:
     from analyze import analyze, AnalysisError
@@ -28,7 +29,13 @@ else:
     from revision_render import render_verified
     from artifact_cleanup import cleanup_artifacts
     from project_cleanup import cleanup_project_jobs, scrub_pending_project
+    from render_profile import RENDER_VERSION
     from cancellable_process import ChildStillRunning
+
+
+class RenderVersionMismatch(Exception):
+    """The queued task targets a render profile this worker does not implement."""
+
 
 from local_reranker import configured as configured_reranker
 
@@ -82,13 +89,16 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
         payload = job['payload']
         if job['kind'] in ('preview', 'export'):
             assert artifact_dir is not None
+            if payload.get('renderVersion') != RENDER_VERSION:
+                raise RenderVersionMismatch('queued task render version does not match this worker')
             artifact_dir.mkdir(parents=True, exist_ok=True)
             output = artifact_dir / f"{job['id']}-{job['token']}.mp4"
             try:
                 render_verified(Path(payload['source']), output, payload['document'], job['kind'] if job['kind'] == 'export' else 'preview',
                                 on_stage=set_stage, attempt_id=f"{job['id']}-{job['token']}", check_cancel=check_cancel)
                 check_cancel()
-                result = {'artifact': output.name, 'projectId': payload['projectId'], 'revision': payload['revision']}
+                result = {'artifact': output.name, 'projectId': payload['projectId'],
+                          'revision': payload['revision'], 'renderVersion': RENDER_VERSION}
                 if not jobs.finish(job['id'], job['token'], result):
                     output.unlink(missing_ok=True)
             except Exception:
@@ -105,7 +115,7 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
                              work_root=artifact_dir, attempt_id=f"{job['id']}-{job['token']}" if artifact_dir else None, reorder=reorder)
             jobs.finish(job['id'], job['token'], result)
     except Exception as exc:
-        stage = exc.stage if isinstance(exc, AnalysisError) else 'worker'
+        stage = exc.stage if isinstance(exc, AnalysisError) else ('render' if isinstance(exc, RenderVersionMismatch) else 'worker')
         cause = exc.cause if isinstance(exc, AnalysisError) else exc
         pending, visited = [exc, cause], set()
         while pending:
@@ -116,7 +126,8 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
             if isinstance(current, ChildStillRunning):
                 can_acknowledge = False
             pending.extend((current.__cause__, current.__context__))
-        code = 'NO_SPEECH' if stage == 'transcribe' and isinstance(cause, NoSpeechDetected) else None
+        code = ('NO_SPEECH' if stage == 'transcribe' and isinstance(cause, NoSpeechDetected)
+                else 'RENDER_VERSION_MISMATCH' if isinstance(cause, RenderVersionMismatch) else None)
         jobs.fail(job['id'], job['token'], stage, retryable=isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)), code=code)
     finally:
         stop.set()

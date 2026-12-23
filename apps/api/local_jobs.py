@@ -130,7 +130,8 @@ class LocalJobs:
         return {'kind': row['kind'], 'payload': payload}
 
     def retry(self, job_id: str, request_key: str, expected: dict, owner_id: str | None = None,
-              dedupe_key: str | None = None, reusable=None, request_context: dict | None = None) -> str:
+              dedupe_key: str | None = None, reusable=None, request_context: dict | None = None,
+              next_payload: dict | None = None) -> str:
         """Create one successor for a terminal, fully stopped job under the job write lock."""
         require_owner_or_legacy(owner_id)
         if not isinstance(expected, dict) or not isinstance(expected.get('payload'), dict):
@@ -146,6 +147,11 @@ class LocalJobs:
         kind = expected.get('kind')
         if kind not in ('analyze', 'preview', 'export'):
             raise ValueError('INVALID_JOB')
+        if next_payload is not None and not isinstance(next_payload, dict):
+            raise ValueError('INVALID_JOB')
+        successor_payload = next_payload if next_payload is not None else payload
+        successor_encoded = (json.dumps(next_payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+                             if next_payload is not None else None)
         project_id = payload.get('projectId') if kind in ('preview', 'export') else None
         suffix = ':' + project_id if valid_owner(project_id) else ''
         dedupe = scoped_key(dedupe_key, owner_id, 'job-deduplication:' + str(kind) + suffix)
@@ -180,7 +186,7 @@ class LocalJobs:
                 existing = db.execute('SELECT j.* FROM job_deduplication d JOIN jobs j ON j.id=d.job_id '
                                       'WHERE d.dedupe_key=?', (dedupe,)).fetchone()
                 if existing and (existing['owner_id'] != owner_id or existing['kind'] != kind or
-                                 json.loads(existing['payload']) != payload):
+                                 json.loads(existing['payload']) != successor_payload):
                     raise ValueError('IDEMPOTENCY_CONFLICT')
                 if existing and existing['state'] in ('QUEUED', 'RUNNING', 'SUCCEEDED'):
                     candidate = dict(existing)
@@ -194,8 +200,9 @@ class LocalJobs:
                     require_stopped(db, existing['id'])
             if retry_id is None:
                 retry_id = uuid.uuid4().hex
+                encoded = successor_encoded if successor_encoded is not None else original['payload']
                 db.execute('INSERT INTO jobs (id,kind,payload,state,owner_id) VALUES (?,?,?,?,?)',
-                           (retry_id, kind, original['payload'], 'QUEUED', owner_id))
+                           (retry_id, kind, encoded, 'QUEUED', owner_id))
                 if dedupe is not None:
                     db.execute('INSERT OR REPLACE INTO job_deduplication VALUES (?, ?)', (dedupe, retry_id))
             db.execute('INSERT INTO job_retries VALUES (?, ?)', (job_id, retry_id))
@@ -390,7 +397,9 @@ class LocalJobs:
             return True
 
     def fail(self, job_id: str, token: str, stage: str, retryable: bool = False, code: str | None = None) -> bool:
-        if code is not None and (code != 'NO_SPEECH' or stage != 'transcribe' or retryable):
+        allowed_code = ((code == 'NO_SPEECH' and stage == 'transcribe')
+                        or (code == 'RENDER_VERSION_MISMATCH' and stage == 'render'))
+        if code is not None and (not allowed_code or retryable):
             raise ValueError('Invalid failure code')
         result = {'stage': stage}
         if code is not None:

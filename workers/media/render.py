@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import unicodedata
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -36,6 +37,62 @@ def ass_text(text: str) -> str:
     return text.replace('\\', '\\\u2060').replace('{', r'\{').replace('}', r'\}')
 
 
+def ass_wrapped_text(text: str) -> str:
+    """Insert display-only line breaks without interpreting user-provided ASS markup.
+
+    Widths are conservative approximations, not font metrics. Keep combining marks,
+    variation selectors and common joined emoji with the preceding base character.
+    """
+    clusters: list[str] = []
+    for char in text:
+        code = ord(char)
+        attached = (unicodedata.category(char).startswith('M') or char == '\u200d'
+                    or 0x1f3fb <= code <= 0x1f3ff or 0xe0020 <= code <= 0xe007f
+                    or bool(clusters and clusters[-1].endswith('\u200d')))
+        regional = 0x1f1e6 <= code <= 0x1f1ff
+        if regional and clusters:
+            previous = clusters[-1]
+            attached = len(previous) == 1 and 0x1f1e6 <= ord(previous) <= 0x1f1ff
+        if attached and clusters:
+            clusters[-1] += char
+        else:
+            clusters.append(char)
+    def width(cluster: str) -> int:
+        return max(2 if unicodedata.east_asian_width(char) in ('W', 'F') or char in 'MWmw' else 1
+                   for char in cluster)
+
+    # Long captions need more lines: reduce font size rather than allowing the
+    # line stack to extend outside the frame. Both profiles share this ASS file.
+    compact = sum(width(cluster) for cluster in clusters) > 48
+    max_units = 18 if compact else 12
+    def boundary(index: int) -> bool:
+        before, after = clusters[index - 1], clusters[index]
+        if (after.isspace() or unicodedata.category(before[0]) in ('Ps', 'Pi')
+                or unicodedata.category(after[0]).startswith('P')):
+            return False
+        # Keep ordinary Latin words and numbers intact when there is another
+        # feasible boundary; oversized words still need a forced break.
+        return not (before[0].isascii() and before[0].isalnum()
+                    and after[0].isascii() and after[0].isalnum())
+
+    lines: list[str] = []
+    start = 0
+    while start < len(clusters):
+        end, units = start, 0
+        while end < len(clusters) and (end == start or units + width(clusters[end]) <= max_units):
+            units += width(clusters[end])
+            end += 1
+        if end < len(clusters):
+            choices = [index for index in range(start + 1, end + 1) if boundary(index)]
+            if choices:
+                end = choices[-1]
+            elif end > start + 1 and unicodedata.category(clusters[end][0]).startswith('P'):
+                end -= 1
+        lines.append(''.join(clusters[start:end]))
+        start = end
+    return (r'{\fs10}' if compact else '') + r'\N'.join(ass_text(line) for line in lines)
+
+
 def ass_document(cues: list[dict]) -> str:
     # Match FFmpeg's default SRT-derived style and the previous force_style values.
     header = '''[Script Info]
@@ -57,7 +114,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # ASS stores centiseconds; both ends round down so adjacent cues do not overlap.
         start = cue['startMs'] // 10
         end = cue['endMs'] // 10
-        events.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Default,,0,0,0,,{ass_text(cue['text'])}")
+        events.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Default,,0,0,0,,{ass_wrapped_text(cue['text'])}")
     return header + '\n'.join(events) + '\n'
 
 

@@ -30,6 +30,8 @@
 
 候选重排：[候选池去重三轮自查](audits/08-rerank-diversity.md)。
 
+字幕排版：[长字幕换行三轮自查](audits/09-caption-layout.md)。
+
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。

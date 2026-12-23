@@ -196,7 +196,8 @@ class LocalWorkerTest(unittest.TestCase):
 
     def test_preview_published_only_after_success_and_not_after_cancel(self):
         artifacts = Path(self.tmp.name) / 'artifacts'
-        payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1}
+        payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1,
+                   'renderVersion': worker.RENDER_VERSION}
         job = self.jobs.create('preview', payload)
         def render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
             self.assertEqual(output.stem, attempt_id)
@@ -207,6 +208,7 @@ class LocalWorkerTest(unittest.TestCase):
             self.assertTrue(worker.run_one(self.jobs, artifact_dir=artifacts))
         result = self.jobs.get(job)
         self.assertEqual(result['state'], 'SUCCEEDED')
+        self.assertEqual(result['result']['renderVersion'], worker.RENDER_VERSION)
         self.assertEqual((artifacts / result['result']['artifact']).read_bytes(), b'preview')
         other = self.jobs.create('preview', payload)
         def cancel_render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
@@ -225,7 +227,8 @@ class LocalWorkerTest(unittest.TestCase):
         folder = Path(self.tmp.name)
         ready = folder / 'ready'
         artifacts = folder / 'artifacts'
-        payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1}
+        payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1,
+                   'renderVersion': worker.RENDER_VERSION}
         job = self.jobs.create('preview', payload)
         def render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
             on_stage('render')
@@ -257,15 +260,18 @@ class LocalWorkerTest(unittest.TestCase):
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=s=160x90:r=1:d=21',
                         '-f', 'lavfi', '-i', 'sine=duration=21', '-c:v', 'libx264', '-c:a', 'aac', str(source)], check=True)
         document = {'edit': {'source': {'inMs': 0, 'outMs': 20000}, 'layout': 'contain', 'captions': []}}
-        job = self.jobs.create('preview', {'source': str(source), 'document': document, 'projectId': 'p', 'revision': 1})
+        job = self.jobs.create('preview', {'source': str(source), 'document': document, 'projectId': 'p',
+                                           'revision': 1, 'renderVersion': worker.RENDER_VERSION})
         worker.run_one(self.jobs, artifact_dir=folder / 'artifacts')
         result = self.jobs.get(job)
         self.assertEqual(result['state'], 'SUCCEEDED')
+        self.assertEqual(result['result']['renderVersion'], worker.RENDER_VERSION)
         self.assertTrue((folder / 'artifacts' / result['result']['artifact']).is_file())
 
     def test_export_uses_export_profile(self):
         folder = Path(self.tmp.name)
-        job = self.jobs.create('export', {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1})
+        job = self.jobs.create('export', {'source': 'source.mp4', 'document': {}, 'projectId': 'p',
+                                          'revision': 1, 'renderVersion': worker.RENDER_VERSION})
         def render(source, output, document, quality, on_stage=None, attempt_id=None, check_cancel=None):
             on_stage('render')
             self.assertEqual(quality, 'export')
@@ -273,4 +279,21 @@ class LocalWorkerTest(unittest.TestCase):
             on_stage('verify')
         with patch.object(worker, 'render_verified', side_effect=render):
             worker.run_one(self.jobs, artifact_dir=folder / 'artifacts')
-        self.assertEqual(self.jobs.get(job)['state'], 'SUCCEEDED')
+        result = self.jobs.get(job)
+        self.assertEqual(result['state'], 'SUCCEEDED')
+        self.assertEqual(result['result']['renderVersion'], worker.RENDER_VERSION)
+
+    def test_worker_rejects_payloads_with_other_or_missing_render_version(self):
+        artifacts = Path(self.tmp.name) / 'artifacts'
+        for kind in ('preview', 'export'):
+            for version in (None, 'portrait-v1'):
+                payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1}
+                if version is not None:
+                    payload['renderVersion'] = version
+                job = self.jobs.create(kind, payload)
+                with patch.object(worker, 'render_verified') as render:
+                    self.assertTrue(worker.run_one(self.jobs, artifact_dir=artifacts))
+                    render.assert_not_called()
+                result = self.jobs.get(job)
+                self.assertEqual(result['state'], 'FAILED')
+                self.assertEqual(result['result'], {'stage': 'render', 'code': 'RENDER_VERSION_MISMATCH'})

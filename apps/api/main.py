@@ -21,6 +21,7 @@ from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 from apps.api.local_jobs import LocalJobs
 from workers.media.probe import probe as probe_media, MediaError
+from workers.media.render_profile import RENDER_VERSION
 
 SESSION_COOKIE = 'cutflow_session'
 CSRF_COOKIE = 'cutflow_csrf'
@@ -634,7 +635,12 @@ def create_local_analysis(request: LocalAnalysisRequest, http_request: Request, 
 
 @app.get('/api/local/jobs/{job_id}')
 def get_local_job(job_id: str, http_request: Request):
-    return accessible_job(job_id, owner_of(http_request))
+    job = accessible_job(job_id, owner_of(http_request))
+    if job['kind'] in ('preview', 'export'):
+        job['renderVersionCompatible'] = (job['state'] == 'SUCCEEDED'
+                                          and isinstance(job['result'], dict)
+                                          and job['result'].get('renderVersion') == RENDER_VERSION)
+    return job
 
 
 def local_media_path(job):
@@ -650,6 +656,22 @@ def local_media_path(job):
     if path.parent != root or not path.is_file():
         return None
     return path
+
+
+def current_render_artifact(job):
+    path = local_media_path(job)
+    if path is None or job['result'].get('renderVersion') != RENDER_VERSION:
+        return None
+    return path
+
+
+def require_current_preview(preview, project_id: str, revision: int):
+    if (not preview or preview['kind'] != 'preview' or preview['state'] != 'SUCCEEDED'
+            or not isinstance(preview['result'], dict) or preview['result'].get('projectId') != project_id
+            or preview['result'].get('revision') != revision):
+        raise Conflict('PREVIEW_MISMATCH')
+    if preview['result'].get('renderVersion') != RENDER_VERSION:
+        raise Conflict('PREVIEW_VERSION_MISMATCH')
 
 
 @app.get('/api/local/jobs/{job_id}/media')
@@ -710,19 +732,21 @@ def retry_local_job(job_id: str, request: LocalRetryRequest, http_request: Reque
                 raise HTTPException(status_code=422, detail={'code': 'CONFIRMATION_REQUIRED'})
             if kind == 'preview' and (request.confirmed or request.previewJobId is not None):
                 raise HTTPException(status_code=422, detail={'code': 'INVALID_RETRY_REQUEST'})
+            context = {**context, 'renderVersion': RENDER_VERSION}
+            next_payload = {**payload, 'renderVersion': RENDER_VERSION}
             def retry_render(upload_id, document):
                 source = upload_store().completed_path(upload_id, owner)
                 if payload.get('source') != str(source) or payload.get('document') != document:
                     raise ValueError('JOB_CONTEXT_CHANGED')
-                dedupe = f'{kind}:{project_id}:{revision}:portrait-v1'
+                dedupe = f'{kind}:{project_id}:{revision}:{RENDER_VERSION}'
                 if kind == 'export':
                     preview = store.get(request.previewJobId, owner)
-                    if (not preview or preview['kind'] != 'preview' or preview['state'] != 'SUCCEEDED'
-                            or not isinstance(preview['result'], dict) or preview['result'].get('projectId') != project_id
-                            or preview['result'].get('revision') != revision or local_media_path(preview) is None):
+                    require_current_preview(preview, project_id, revision)
+                    if local_media_path(preview) is None:
                         raise Conflict('PREVIEW_MISMATCH')
                 return store.retry(job_id, idempotency_key, original, owner, dedupe_key=dedupe,
-                                   reusable=lambda job: local_media_path(job) is not None, request_context=context)
+                                   reusable=lambda job: current_render_artifact(job) is not None,
+                                   request_context=context, next_payload=next_payload)
             retry_id = revision_store().with_current_revision(project_id, intent, revision, retry_render, owner)
         else:
             raise ValueError('INVALID_JOB')
@@ -744,9 +768,10 @@ def create_local_preview(project_id: str, request: LocalPreviewRequest, http_req
         def create_job(upload_id, revision):
             source = upload_store().completed_path(upload_id, owner)
             return job_store().create('preview', {'projectId': project_id, 'intentId': request.intentId,
-                                      'revision': request.revision, 'source': str(source), 'document': revision},
-                                      idempotency_key, f'preview:{project_id}:{request.revision}:portrait-v1',
-                                      reusable=lambda job: local_media_path(job) is not None, owner_id=owner)
+                                      'revision': request.revision, 'source': str(source), 'document': revision,
+                                      'renderVersion': RENDER_VERSION},
+                                      idempotency_key, f'preview:{project_id}:{request.revision}:{RENDER_VERSION}',
+                                      reusable=lambda job: current_render_artifact(job) is not None, owner_id=owner)
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
         raise conflict_http_error(exc) from exc
@@ -765,17 +790,14 @@ def create_local_export(project_id: str, request: LocalExportRequest, http_reque
     try:
         def create_job(upload_id, revision):
             preview = job_store().get(request.previewJobId, owner)
-            if (not preview or preview['kind'] != 'preview' or preview['state'] != 'SUCCEEDED'
-                    or not isinstance(preview['result'], dict) or preview['result'].get('projectId') != project_id
-                    or preview['result'].get('revision') != request.revision):
-                raise Conflict('PREVIEW_MISMATCH')
+            require_current_preview(preview, project_id, request.revision)
             # Verify the preview is still registered and readable before confirmation.
             get_local_job_media(request.previewJobId, http_request)
             source = upload_store().completed_path(upload_id, owner)
             payload = {'projectId': project_id, 'intentId': request.intentId, 'revision': request.revision,
-                       'source': str(source), 'document': revision}
-            return job_store().create('export', payload, idempotency_key, f'export:{project_id}:{request.revision}:portrait-v1',
-                                      reusable=lambda job: local_media_path(job) is not None, owner_id=owner)
+                       'source': str(source), 'document': revision, 'renderVersion': RENDER_VERSION}
+            return job_store().create('export', payload, idempotency_key, f'export:{project_id}:{request.revision}:{RENDER_VERSION}',
+                                      reusable=lambda job: current_render_artifact(job) is not None, owner_id=owner)
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
         raise conflict_http_error(exc) from exc
