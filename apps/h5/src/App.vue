@@ -1160,6 +1160,15 @@ function taskStage(stage: string, kind: 'analyze' | 'preview' | 'export') {
   return labels[stage] || '处理'
 }
 
+function elapsedSuffix(job: { elapsedSeconds?: unknown }) {
+  const seconds = job?.elapsedSeconds
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return ''
+  const total = Math.floor(seconds)
+  const minutes = Math.floor(total / 60)
+  const remain = total % 60
+  return `，已耗时 ${minutes ? `${minutes} 分 ${remain} 秒` : `${remain} 秒`}`
+}
+
 async function pollExport(jobId: string, generation: number, revision: number) {
   window.clearTimeout(exportTimer)
   try {
@@ -1182,8 +1191,8 @@ async function pollExport(jobId: string, generation: number, revision: number) {
       exportState.value = job.result?.stage === 'artifact_missing' ? '之前的成片文件已丢失，请重新导出。' : `第 ${revision} 版导出${job.state === 'FAILED' ? '失败' : '已取消'}。`
       return
     }
-    exportState.value = job.state === 'RUNNING' ? `第 ${revision} 版：正在${taskStage(job.stage, 'export')}。` :
-      job.stage === 'waiting_retry' ? `第 ${revision} 版等待自动重试。` : `第 ${revision} 版等待导出。`
+    exportState.value = job.state === 'RUNNING' ? `第 ${revision} 版：正在${taskStage(job.stage, 'export')}${elapsedSuffix(job)}。` :
+      job.stage === 'waiting_retry' ? `第 ${revision} 版等待自动重试${elapsedSuffix(job)}。` : `第 ${revision} 版等待导出${elapsedSuffix(job)}。`
     exportTimer = window.setTimeout(() => pollExport(jobId, generation, revision), 2000)
   } catch {
     if (generation === exportGeneration) exportState.value = '导出状态读取失败，请刷新状态。'
@@ -1246,8 +1255,8 @@ async function pollPreview(jobId: string, generation: number, revision: number) 
       previewReady.value = true; previewState.value = `第 ${revision} 版样片已就绪。`; return
     }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') { previewState.value = job.state === 'FAILED' ? '样片生成失败。' : '样片任务已取消。'; return }
-    previewState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'preview')}。` :
-      job.stage === 'waiting_retry' ? '样片任务等待自动重试。' : '样片任务排队中。'
+    previewState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'preview')}${elapsedSuffix(job)}。` :
+      job.stage === 'waiting_retry' ? `样片任务等待自动重试${elapsedSuffix(job)}。` : `样片任务排队中${elapsedSuffix(job)}。`
     previewTimer = window.setTimeout(() => pollPreview(jobId, generation, revision), 2000)
   } catch {
     if (generation === previewGeneration) previewState.value = '样片状态读取失败，请重试。'
@@ -1434,8 +1443,8 @@ async function pollAnalysis(jobId: string, generation: number, inputSnapshot: nu
       return
     }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') { analysisState.value = job.state === 'FAILED' ? (job.result?.code === 'NO_SPEECH' ? '未检测到可识别的语音，请检查音轨或更换素材。' : `${taskStage(job.result?.stage, 'analyze')}失败，请检查素材和模型配置后重试。`) : '任务已取消。'; return }
-    analysisState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'analyze')}。` :
-      job.stage === 'waiting_retry' ? '分析任务等待自动重试。' : '任务排队中。'
+    analysisState.value = job.state === 'RUNNING' ? `正在${taskStage(job.stage, 'analyze')}${elapsedSuffix(job)}。` :
+      job.stage === 'waiting_retry' ? `分析任务等待自动重试${elapsedSuffix(job)}。` : `任务排队中${elapsedSuffix(job)}。`
     analysisTimer = window.setTimeout(() => pollAnalysis(jobId, generation, inputSnapshot, recovered), 2000)
   } catch {
     if (generation === analysisGeneration) analysisState.value = '任务状态暂时不可用，请点击刷新状态。'

@@ -83,6 +83,20 @@ class LocalJobsTest(unittest.TestCase):
         self.assertEqual(len(set(results)), 1)
         self.assertEqual(self.jobs.get(results[0], owner)['state'], 'QUEUED')
 
+    def test_job_elapsed_time_tracks_creation_and_terminal_timestamp(self):
+        job = self.jobs.create('preview', {})
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET created=unixepoch()-10 WHERE id=?', (job,))
+        queued = self.jobs.get(job)
+        self.assertGreaterEqual(queued['elapsedSeconds'], 10)
+        self.assertIsNone(queued['finishedAt'])
+        claim = self.jobs.claim(kind='preview')
+        self.assertTrue(self.jobs.finish(job, claim['token'], {'ok': True}))
+        done = self.jobs.get(job)
+        self.assertIsNotNone(done['finishedAt'])
+        self.assertEqual(done['elapsedSeconds'], done['finishedAt'] - done['createdAt'])
+        self.assertEqual(done['createdAt'] + 10, done['finishedAt'])
+
     def test_retry_can_upgrade_payload_and_checks_dedupe_against_successor(self):
         owner, project = 'a' * 32, 'c' * 32
         old_payload = {'projectId': project, 'revision': 1}
