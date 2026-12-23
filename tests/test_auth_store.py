@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'apps/api'))
-from auth_store import AuthStore, LoginRateLimited, LOGIN_FAILURE_LIMIT
+from auth_store import AuthStore, LoginRateLimited, LOGIN_FAILURE_LIMIT, LOGIN_SOURCE_FAILURE_LIMIT
 
 
 class AuthStoreTest(unittest.TestCase):
@@ -77,6 +77,29 @@ class AuthStoreTest(unittest.TestCase):
         self.assertEqual(other_store.redeem_invitation(invite, enforce_rate_limit=True)['accountId'], self.first)
         with self.store.connect() as db:
             self.assertEqual(db.execute('SELECT failures FROM login_failure_window').fetchone()[0], 0)
+
+    def test_login_failure_limit_is_scoped_per_source(self):
+        invite = self.store.issue_invitation(self.first)
+        for _ in range(LOGIN_SOURCE_FAILURE_LIMIT):
+            self.assertIsNone(self.store.redeem_invitation('invalid', enforce_rate_limit=True, source='192.0.2.1'))
+        with self.assertRaises(LoginRateLimited):
+            self.store.redeem_invitation(invite, enforce_rate_limit=True, source='192.0.2.1')
+        with self.store.connect() as db:
+            rows = db.execute('SELECT source_hash, failures FROM login_source_window').fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['failures'], LOGIN_SOURCE_FAILURE_LIMIT)
+            self.assertEqual(len(rows[0]['source_hash']), 64)
+            self.assertNotIn('192.0.2.1', rows[0]['source_hash'])
+        self.assertEqual(self.store.redeem_invitation(invite, enforce_rate_limit=True, source='192.0.2.2')['accountId'],
+                         self.first)
+        second_invite = self.store.issue_invitation(self.first)
+        with self.store.connect() as db:
+            db.execute('UPDATE login_source_window SET started_at=unixepoch()-300')
+        self.assertEqual(self.store.redeem_invitation(second_invite, enforce_rate_limit=True, source='192.0.2.1')['accountId'],
+                         self.first)
+        with self.store.connect() as db:
+            row = db.execute('SELECT failures FROM login_source_window WHERE failures>0').fetchone()
+            self.assertIsNone(row)
 
     def test_successful_login_does_not_reset_failures(self):
         self.assertIsNone(self.store.redeem_invitation('invalid', enforce_rate_limit=True))

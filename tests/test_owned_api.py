@@ -8,6 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from apps.api.guarded_media import MediaStreamInterrupted
+from apps.api.auth_store import LOGIN_SOURCE_FAILURE_LIMIT
 from pathlib import Path
 
 from unittest.mock import patch
@@ -148,16 +149,31 @@ class OwnedApiTest(unittest.TestCase):
     def test_login_rate_limit_returns_retry_after_without_consuming_invitation(self):
         client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         invite = self.auth.issue_invitation(self.a)
-        for _ in range(10):
+        for _ in range(LOGIN_SOURCE_FAILURE_LIMIT):
             self.assertEqual(client.post('/api/local/session', json={'invitation': 'bad'}).status_code, 401)
         blocked = client.post('/api/local/session', json={'invitation': invite})
         self.assertEqual(blocked.status_code, 429)
         self.assertEqual(blocked.json()['detail']['code'], 'LOGIN_RATE_LIMITED')
         self.assertGreater(int(blocked.headers['Retry-After']), 0)
         self.assertNotIn('cutflow_session', client.cookies)
+        other = TestClient(api.app, headers={'X-Cutflow-Login': '1'}, client=('10.0.0.2', 50000))
+        self.assertEqual(other.post('/api/local/session', json={'invitation': invite}).status_code, 200)
+        self.assertEqual(self.auth.authenticate(other.cookies.get('cutflow_session')), self.a)
+
+    def test_global_login_failure_limit_spans_sources(self):
+        invite = self.auth.issue_invitation(self.a)
+        for index in range(10):
+            client = TestClient(api.app, headers={'X-Cutflow-Login': '1'},
+                                client=(f'10.0.1.{index + 1}', 50000))
+            self.assertEqual(client.post('/api/local/session', json={'invitation': 'bad'}).status_code, 401)
+        blocked_client = TestClient(api.app, headers={'X-Cutflow-Login': '1'}, client=('10.0.1.200', 50000))
+        blocked = blocked_client.post('/api/local/session', json={'invitation': invite})
+        self.assertEqual(blocked.status_code, 429)
+        self.assertEqual(blocked.json()['detail']['code'], 'LOGIN_RATE_LIMITED')
+        self.assertNotIn('cutflow_session', blocked_client.cookies)
         with self.auth.connect() as db:
             db.execute('UPDATE login_failure_window SET started_at=unixepoch()-300')
-        self.assertEqual(client.post('/api/local/session', json={'invitation': invite}).status_code, 200)
+        self.assertEqual(blocked_client.post('/api/local/session', json={'invitation': invite}).status_code, 200)
 
     def test_mutations_require_csrf_and_same_origin(self):
         client = TestClient(api.app, headers={'X-Cutflow-Login': '1'})

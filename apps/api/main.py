@@ -253,8 +253,9 @@ def get_local_session(request: Request, response: Response):
 def create_local_session(body: LocalSessionRequest, request: Request, response: Response):
     store = auth_store()
     try:
+        source = request.client.host if request.client else None
         session = store.redeem_invitation(body.invitation, previous_session=request.cookies.get(SESSION_COOKIE),
-                                          enforce_rate_limit=True)
+                                          enforce_rate_limit=True, source=source)
     except LoginRateLimited as exc:
         raise HTTPException(status_code=429, detail={'code': 'LOGIN_RATE_LIMITED'},
                             headers={'Retry-After': str(exc.retry_after)}) from exc
