@@ -165,6 +165,26 @@ class ProjectCleanupTest(unittest.TestCase):
         self.assertIsNone(self.jobs.get(job))
         self.assertEqual(list(self.artifacts.iterdir()), [])
 
+    def test_operator_confirmation_after_lease_expiry_unblocks_cleanup(self):
+        job = self.jobs.create('preview', {'projectId': self.project['id']})
+        claim = self.jobs.claim(kind='preview')
+        with self.assertRaisesRegex(ValueError, 'EXECUTION_ACTIVE'):
+            self.jobs.confirm_execution_stopped(job, claim['token'])
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job,))
+        self.revisions.begin_deletion(self.project['id'])
+        self.assertFalse(self.cleanup())
+        listed = self.jobs.unconfirmed_executions()
+        self.assertEqual([(row['jobId'], row['token']) for row in listed], [(job, claim['token'])])
+        self.assertTrue(self.jobs.confirm_execution_stopped(job, claim['token']))
+        self.assertFalse(self.jobs.confirm_execution_stopped(job, claim['token']))
+        with self.jobs.connect() as db:
+            row = db.execute('SELECT stopped_at, stop_source FROM job_executions WHERE job_id=?', (job,)).fetchone()
+            self.assertIsNotNone(row['stopped_at'])
+            self.assertEqual(row['stop_source'], 'operator')
+        self.assertTrue(self.cleanup())
+        self.assertIsNone(self.jobs.get(job))
+
     def test_failed_child_termination_does_not_acknowledge_execution(self):
         job = self.jobs.create('preview', {'projectId': self.project['id'], 'source': 'input',
                                            'document': {}, 'revision': 1,

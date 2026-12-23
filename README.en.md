@@ -59,6 +59,13 @@ With `--artifacts`, new jobs keep analysis intermediates, render subtitles and o
 
 With the same `--projects`, `--uploads` and `--artifacts` locations as the API, the worker processes internally pending-deletion projects: it waits for related executions to stop, removes identifiable job artifacts and database contents, and removes the original upload and related analyses when no active project references it. Unconfirmed exits, locked files or ambiguous ownership remain pending. The full deletion flow is not yet exposed because legacy temporary files, database journals and backups have not all been verified.
 
+If a pending deletion stays blocked by an unconfirmed execution after an abnormal exit, first verify that the task process and all descendant processes have stopped, then inspect and explicitly confirm that execution with the local operator tool. It does not inspect operating-system process state, refuses executions with an active lease, and never unlocks automatically; its output contains internal tokens, so do not share it or write it to logs:
+
+```powershell
+.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') list
+.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') confirm-stopped 'job-id' 'execution-token'
+```
+
 The seven-day period for new projects starts at creation. New requests are denied after expiry, and the worker advances cleanup at startup and on its periodic scan. No files are processed while the worker is stopped. Media transfers recheck access before subsequent blocks and abort when access is revoked, but already sent or buffered data cannot be recalled. Projects created before this upgrade are not automatically expired; the project list shows this and they can be submitted for cleanup manually.
 
 ### Optional: local account management

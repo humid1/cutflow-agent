@@ -41,6 +41,8 @@ class LocalJobs:
             db.execute('''CREATE TABLE IF NOT EXISTS job_executions (
                 job_id TEXT NOT NULL, token TEXT NOT NULL, stopped_at INTEGER,
                 PRIMARY KEY (job_id, token))''')
+            if 'stop_source' not in {row['name'] for row in db.execute('PRAGMA table_info(job_executions)')}:
+                db.execute('ALTER TABLE job_executions ADD COLUMN stop_source TEXT')
             # A previously running worker has not acknowledged stopping, even if its lease expires.
             db.execute("INSERT OR IGNORE INTO job_executions (job_id, token) "
                        "SELECT id, COALESCE(token, 'legacy-unknown-' || id) FROM jobs WHERE state='RUNNING'")
@@ -282,8 +284,43 @@ class LocalJobs:
 
     def acknowledge_stopped(self, job_id: str, token: str) -> bool:
         with self.connect() as db:
-            return db.execute('UPDATE job_executions SET stopped_at=unixepoch() '
+            return db.execute("UPDATE job_executions SET stopped_at=unixepoch(), stop_source='worker' "
                               'WHERE job_id=? AND token=? AND stopped_at IS NULL', (job_id, token)).rowcount == 1
+
+    def unconfirmed_executions(self) -> list[dict]:
+        """List private execution identifiers for a local operator after a worker crash."""
+        with self.connect() as db:
+            rows = db.execute("SELECT e.job_id, e.token, j.kind, j.state, j.attempt, j.stage, "
+                              "CASE WHEN j.state='RUNNING' AND j.token=e.token AND j.lease_until>unixepoch() "
+                              "THEN 1 ELSE 0 END AS active_lease "
+                              'FROM job_executions e JOIN jobs j ON j.id=e.job_id '
+                              'WHERE e.stopped_at IS NULL ORDER BY e.job_id, e.token').fetchall()
+        return [{'jobId': row['job_id'], 'token': row['token'], 'kind': row['kind'],
+                 'state': row['state'], 'attempt': row['attempt'], 'stage': row['stage'],
+                 'activeLease': bool(row['active_lease'])} for row in rows]
+
+    def confirm_execution_stopped(self, job_id: str, token: str) -> bool:
+        """Privileged operator confirmation after verifying the worker and descendants exited."""
+        if not isinstance(job_id, str) or not re.fullmatch(r'[0-9a-f]{32}', job_id):
+            raise ValueError('EXECUTION_NOT_FOUND')
+        if not isinstance(token, str) or not token:
+            raise ValueError('EXECUTION_NOT_FOUND')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT state, token, lease_until, unixepoch() AS now FROM jobs WHERE id=?',
+                             (job_id,)).fetchone()
+            execution = db.execute('SELECT stopped_at FROM job_executions WHERE job_id=? AND token=?',
+                                   (job_id, token)).fetchone()
+            if row is None or execution is None:
+                raise ValueError('EXECUTION_NOT_FOUND')
+            if execution['stopped_at'] is not None:
+                return False
+            if (row['state'] == 'RUNNING' and row['token'] == token and row['lease_until']
+                    and row['lease_until'] > row['now']):
+                raise ValueError('EXECUTION_ACTIVE')
+            return db.execute("UPDATE job_executions SET stopped_at=unixepoch(), stop_source='operator' "
+                              'WHERE job_id=? AND token=? AND stopped_at IS NULL',
+                              (job_id, token)).rowcount == 1
 
     @staticmethod
     def _project_jobs(db, project_id: str):
