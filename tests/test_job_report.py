@@ -44,6 +44,7 @@ class JobReportTest(unittest.TestCase):
         self.assertEqual(payload['failures']['byCode'], {'NO_SPEECH': 1})
         self.assertEqual(payload['durationsSeconds']['preview']['count'], 1)
         self.assertGreaterEqual(payload['durationsSeconds']['preview']['medianSeconds'], 10)
+        self.assertGreaterEqual(payload['stageDurationsSeconds']['starting']['count'], 1)
         self.assertNotIn('私密主题', report.stdout)
         self.assertNotIn('u' * 32, report.stdout)
 

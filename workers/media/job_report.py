@@ -28,6 +28,9 @@ def build_report(database: Path, since_hours: float | None = None) -> dict:
         rows = db.execute('SELECT id, kind, state, stage, result, created, finished_at, unixepoch() AS now '
                           'FROM jobs ORDER BY created, id').fetchall()
         executions = db.execute('SELECT job_id FROM job_executions WHERE stopped_at IS NULL').fetchall()
+        stage_rows = db.execute('SELECT job_id, attempt, stage, entered_at FROM job_stage_events '
+                                'ORDER BY job_id, attempt, id').fetchall()
+        attempt_rows = db.execute('SELECT job_id, attempt, finished_at FROM job_attempts').fetchall()
     finally:
         db.close()
     cutoff = None if since_hours is None else now - since_hours * 3600
@@ -77,6 +80,27 @@ def build_report(database: Path, since_hours: float | None = None) -> dict:
             'p95Seconds': _percentile(values, 0.95),
             'maxSeconds': max(values),
         }
+    finished_map = {(row['job_id'], row['attempt']): row['finished_at'] for row in attempt_rows
+                    if row['job_id'] in job_ids}
+    grouped: dict[tuple[str, int], list] = {}
+    for row in stage_rows:
+        if row['job_id'] in job_ids and row['attempt'] > 0:
+            grouped.setdefault((row['job_id'], row['attempt']), []).append(row)
+    stage_durations: dict[str, list[int]] = {}
+    for key, events in grouped.items():
+        for index, event in enumerate(events):
+            end = events[index + 1]['entered_at'] if index + 1 < len(events) else finished_map.get(key)
+            if end is None:
+                end = now
+            stage_durations.setdefault(event['stage'], []).append(max(0, end - event['entered_at']))
+    stage_summary = {}
+    for stage, values in stage_durations.items():
+        stage_summary[stage] = {
+            'count': len(values),
+            'medianSeconds': round(statistics.median(values), 2),
+            'p95Seconds': _percentile(values, 0.95),
+            'maxSeconds': max(values),
+        }
     return {
         'generatedAt': now,
         'sinceHours': since_hours,
@@ -86,6 +110,7 @@ def build_report(database: Path, since_hours: float | None = None) -> dict:
         'byStage': by_stage,
         'failures': {'total': failed, 'byStage': failures_by_stage, 'byCode': failures_by_code},
         'durationsSeconds': duration_summary,
+        'stageDurationsSeconds': stage_summary,
         'unconfirmedExecutions': sum(1 for row in executions if row['job_id'] in job_ids),
         'note': '只汇总任务状态、阶段、耗时和脱敏错误字段，不输出素材、原话、字幕或内部路径。',
     }

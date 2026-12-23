@@ -77,6 +77,8 @@ class ProjectCleanupTest(unittest.TestCase):
         with self.jobs.connect() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM job_attempts WHERE job_id IN (?, ?)',
                                         (completed, running)).fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM job_stage_events WHERE job_id IN (?, ?)',
+                                        (completed, running)).fetchone()[0], 0)
         self.assertTrue(self.cleanup())
 
     def test_project_cleanup_removes_retry_relationships(self):

@@ -93,6 +93,9 @@ class LocalJobsTest(unittest.TestCase):
                          [(1, 'SUCCEEDED', 'completed', None)])
         self.assertIsNotNone(first[0]['startedAt'])
         self.assertIsNotNone(first[0]['finishedAt'])
+        events = self.jobs.get(job)['stageEvents']
+        self.assertEqual([(item['attempt'], item['stage']) for item in events],
+                         [(1, 'starting'), (1, 'render'), (1, 'completed')])
         requeued = self.jobs.create('preview', {})
         claim = self.jobs.claim(kind='preview')
         self.assertTrue(self.jobs.fail(requeued, claim['token'], 'render', retryable=True))
