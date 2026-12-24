@@ -230,6 +230,10 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(self.client_b.get(f'/api/local/projects/{project_id}').status_code, 404)
         self.assertEqual(self.client_b.get(f'/api/local/projects/{project_id}/revisions').status_code, 404)
         self.assertEqual(self.client_b.get(f'/api/local/projects/{project_id}/revisions/1').status_code, 404)
+        self.assertEqual(self.client_b.get(f'/api/local/projects/{project_id}/revisions/1/subtitles.srt').status_code, 404)
+        srt = self.client_a.get(f'/api/local/projects/{project_id}/revisions/1/subtitles.srt')
+        self.assertEqual(srt.status_code, 200)
+        self.assertIn('阴天', srt.text)
         self.assertEqual(self.client_b.get(f'/api/local/projects/{project_id}/jobs').status_code, 404)
         self.assertEqual(self.client_b.post(f'/api/local/projects/{project_id}/revisions', headers={'Idempotency-Key': 'save-b'}, json={
             'intentId': project['intentId'], 'baseRevision': 1, 'firstSentenceId': 's1', 'lastSentenceId': 's1',

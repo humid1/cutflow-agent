@@ -29,3 +29,31 @@
 计算方式：`.venv/Scripts/python tests/evaluation/cer.py --reference 参考稿.txt --hypothesis 分析结果.json --hypothesis-json`。分析结果来自 `workers/media/analyze.py`；输入文件保存在本机，不随仓库分发。算法限制单次输入规模，较长材料需先按相同边界对齐分段，并汇总各段的错误数和参考字符数。最短编辑路径有并列时，替换、删除和插入的分配可能因算法规则不同，但总错误数相同。此结果来自同一组合成素材、单次 tiny 模型运行，不能证明低音量更准确，不能证明候选语义正确，也不能代表自然口播质量。
 
 素材格式负例：`tests/test_media_rejection.py` 通过本机 API 检查空文件和超过 1 GiB 的声明被拒绝，并上传损坏文件、无音轨视频和合成 HEVC 视频，使用真实 ffprobe 检查错误码与可读提示，确认没有创建分析任务。尺寸上限使用声明值测试，未上传实际大文件。若测试机的 FFmpeg 没有 libx265 编码器，HEVC 合成子测试会标记跳过；不支持格式的实际兼容范围仍需更多样本验证。
+
+## 热词（hotwords）实测与安全回退（2026-12-24）
+
+### 本机参数行为验证
+
+环境为 Windows CPU、本机 `faster-whisper 1.2.1`、`output/whisper-tiny`（Systran MIT 版本 `d90ca5fe`），输入为 `output/commonvoice/combined.wav`（公开普通话短句拼接，非自然连续口播）。对比四种解码配置（只记录结果，不改写原始音频）：
+
+| 配置 | 耗时（秒） | 部分原文识别表现 |
+| --- | --- | --- |
+| 无提示（基线） | 1.92 | 识别出“讨员是中正路”“高铁连外公路谈难断”“中心大潮”“北唇交流道” |
+| 仅 `hotwords`（`桃園市 中正路 高鐵 台南`） | 1.35 | “桃園市 中正路”得到纠正，“谈难断”变为“台南段”，“中心大潮”变为“中心大橋” |
+| 仅 `initial_prompt`（同上词表） | 1.43 | 与仅 `hotwords` 结果基本一致 |
+| 同时传 `hotwords` + `initial_prompt` | 23.21 | 出现严重重复幻觉（单字连续重复数十次，尾部无法正常结束） |
+
+结论：热词在 faster-whisper 中确实生效，且**只传 `hotwords`、绝不叠加 `initial_prompt`**。因此生产转写只将必含词与主题去控制字符、截断至 160 字符后组成 `hotwords` 传入，不改写用户输入的主题与关键词语义；清洗后为空则不启用热词。
+
+### 接入方式与回退边界
+
+- `workers/media/transcribe.py`：通过公开 `transcribe(..., hotwords=...)` 统一执行。带热词运行成功且未检测到病态重复（去除非字母数字字符后同一 1–12 字符片段连续出现 8 次及以上）时返回结果并标记 `hotwordsApplied=True`。
+- 以下情况回退一次到无热词解码（标记 `hotwordsFallback=True`）：带热词解码抛出非取消类异常（如旧引擎不支持参数、时间戳乱序/越界导致校验失败），或输出触发上述病态重复检测。回退前先清理子进程输出文件并再次检查取消状态。
+- 不回退的情况：任务取消或租约失效（`check_cancel` 抛错原样抛出）；热词转写返回 `NoSpeechDetected`（完全静音输入不应靠重试强行造出文本，直接按原路径返回 `NO_SPEECH`）。正常语句中的自然重复（如“哈哈，好好说”）不会触发回退。
+- 子进程模式（`check_cancel` 非空）通过 CLI `--hotwords` 将热词传给独立推理进程，保留可取消特性；不带热词时不传该参数，兼容旧入口。
+- `hotwordsApplied` / `hotwordsFallback` 只记录在内部 `transcript` 字典中，未修改页面结果契约或 H5 展示，不替代人工盲评。
+
+### 验证结果
+
+- 进程内调用与可取消子进程调用（带 `result_path`）在上述 Common Voice 拼接音频上均返回 `hotwordsApplied=True`，识别出“台南段”“中心大橋”。
+- 单元测试覆盖：清洗与长度上限、不传 `initial_prompt`、病态重复/时间戳非法/推理异常三种回退、取消抛错不回退、`NoSpeechDetected` 不重试、子进程 CLI 参数传递，以及 `analyze.py` 将必含词与主题按序组合传入。自然口播语料上的净 CER 收益与误报率仍需按 [交付验收](07-delivery.md) 用授权素材盲测。

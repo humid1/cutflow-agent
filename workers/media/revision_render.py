@@ -9,10 +9,10 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from .render import render
+    from .render import render, project_cues, srt_document
     from .quality import check_output
 else:
-    from render import render
+    from render import render, project_cues, srt_document
     from quality import check_output
 
 
@@ -38,6 +38,13 @@ def render_spec(revision: dict) -> dict:
         return {'inMs': start, 'outMs': end, 'layout': layout, 'cues': cues}
     except (KeyError, TypeError) as exc:
         raise ValueError('Invalid revision document') from exc
+
+
+def revision_srt(revision: dict) -> str:
+    """Build external SRT from the exact cues used by hard-subtitle rendering."""
+    spec = render_spec(revision)
+    cues = project_cues(spec['cues'], spec['inMs'], spec['outMs'])
+    return srt_document(cues)
 
 
 def render_verified(source: Path, output: Path, revision: dict, quality: str, on_stage=None,

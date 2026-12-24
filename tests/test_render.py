@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import wave
@@ -8,12 +9,30 @@ from array import array
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'workers/media'))
 spec = importlib.util.spec_from_file_location('render', ROOT / 'workers/media/render.py')
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
 class MediaTest(unittest.TestCase):
+    def test_srt_format_escapes_markup_and_validates_intervals(self):
+        text = module.srt_document([
+            {'startMs': 0, 'endMs': 1234, 'text': '第一句 <b>加粗</b> & "引号"'},
+            {'startMs': 1234, 'endMs': 3600123, 'text': '含{\\an8}与\\N字面文本'},
+        ])
+        self.assertIn('1\n00:00:00,000 --> 00:00:01,234\n第一句 &lt;b&gt;加粗&lt;/b&gt; &amp; "引号"\n\n', text)
+        self.assertIn('2\n00:00:01,234 --> 01:00:00,123\n含{\\an8}与\\N字面文本\n', text)
+        self.assertNotIn('<b>', text)
+        for bad in ({'startMs': 0, 'endMs': 0, 'text': 'x'},
+                    {'startMs': -1, 'endMs': 100, 'text': 'x'},
+                    {'startMs': 0, 'endMs': 100, 'text': '换\n行'}):
+            with self.assertRaises(ValueError):
+                module.srt_document([bad])
+        for bad_ts in (-1, '100', None):
+            with self.assertRaises(ValueError):
+                module.srt_timestamp(bad_ts)
+
     def test_clip_before_audio_still_contains_silent_audio_track(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

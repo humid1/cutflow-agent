@@ -27,6 +27,7 @@ from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 from apps.api.local_jobs import LocalJobs
 from workers.media.probe import probe as probe_media, MediaError
 from workers.media.render_profile import RENDER_VERSION
+from workers.media.revision_render import revision_srt
 
 SESSION_COOKIE = 'cutflow_session'
 CSRF_COOKIE = 'cutflow_csrf'
@@ -553,6 +554,25 @@ def get_local_revision(project_id: str, revision: int, http_request: Request):
     if result is None:
         raise HTTPException(status_code=404, detail='Revision not found')
     return result
+
+
+@app.get('/api/local/projects/{project_id}/revisions/{revision}/subtitles.srt')
+def get_local_revision_srt(project_id: str, revision: int, http_request: Request):
+    owner = owner_of(http_request)
+    if not revision_store().project_active(project_id, owner):
+        raise HTTPException(status_code=404, detail='Revision not found')
+    document = revision_store().get(project_id, revision, owner)
+    if document is None:
+        raise HTTPException(status_code=404, detail='Revision not found')
+    try:
+        body = revision_srt(document)
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=409, detail={'code': 'SUBTITLE_UNAVAILABLE'}) from None
+    return Response(content=body.encode('utf-8'), media_type='text/srt; charset=utf-8', headers={
+        'Content-Disposition': f'attachment; filename="cutflow-v{revision}.srt"',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+    })
 
 
 @app.get('/api/local/projects/{project_id}')

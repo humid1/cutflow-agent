@@ -20,6 +20,49 @@ class ApiTest(unittest.TestCase):
                      'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000,
                                     'text': '阴天的窗边布光很柔和。'}]}
 
+    def test_external_srt_endpoint_matches_saved_revision_and_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api.app.state.revisions = api.LocalRevisions(root / 'projects.sqlite')
+            api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
+            api.app.state.uploads = api.LocalUploads(root / 'uploads')
+            api.app.state.artifact_dir = root / 'artifacts'
+            try:
+                cues = [{'id': 'c1', 'startMs': 2000, 'endMs': 12000, 'text': '测光'},
+                        {'id': 'c2', 'startMs': 22000, 'endMs': 32000, 'text': '窗边布光'}]
+                project = api.app.state.revisions.create(
+                    [{'id': 's1', 'startMs': 0, 'endMs': 22000, 'text': '阴天'},
+                     {'id': 's2', 'startMs': 22000, 'endMs': 42000, 'text': '窗边'}],
+                    cues, 45000, '阴天')
+                pid = project['id']
+                url = f'/api/local/projects/{pid}/revisions'
+                self.assertEqual(self.client.get(f'{url}/1/subtitles.srt').status_code, 404)
+                saved = self.client.post(url, json={
+                    'intentId': project['intentId'], 'baseRevision': 0,
+                    'firstSentenceId': 's1', 'lastSentenceId': 's2', 'layout': 'contain',
+                    'captionOverrides': [{'cueId': 'c1', 'text': '侧光 & <重点>'}]},
+                    headers={'Idempotency-Key': 'srt-save'})
+                self.assertEqual(saved.status_code, 200, saved.text)
+                response = self.client.get(f'{url}/1/subtitles.srt')
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('text/srt', response.headers['content-type'])
+                self.assertEqual(response.headers['cache-control'], 'no-store')
+                self.assertIn('filename="cutflow-v1.srt"', response.headers['content-disposition'])
+                body = response.content.decode('utf-8')
+                self.assertEqual(
+                    body,
+                    '1\n00:00:02,000 --> 00:00:12,000\n侧光 &amp; &lt;重点&gt;\n\n'
+                    '2\n00:00:22,000 --> 00:00:32,000\n窗边布光\n')
+                # Unsaved edits on later versions do not change version 1 SRT.
+                self.assertEqual(self.client.get(f'{url}/1/subtitles.srt').text, body)
+                self.assertEqual(self.client.get(f'{url}/999/subtitles.srt').status_code, 404)
+                deleted = self.client.delete(f'/api/local/projects/{pid}', headers={'X-Cutflow-Confirm': 'delete'})
+                self.assertEqual(deleted.status_code, 202)
+                self.assertEqual(self.client.get(f'{url}/1/subtitles.srt').status_code, 404)
+            finally:
+                api.app.state.revisions = api.app.state.jobs = api.app.state.uploads = None
+                api.app.state.artifact_dir = None
+
     def test_trace_id_is_returned_for_success_errors_and_validation(self):
         ok = self.client.get('/health')
         trace = ok.headers.get('X-Trace-Id')

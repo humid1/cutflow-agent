@@ -67,14 +67,16 @@ def analyze(source: Path, model: Path, topic: str, target_sec: int = 45,
         except Exception as exc:
             raise AnalysisError('extract_audio', exc) from exc
         enter('transcribe')
+        hotwords = ' '.join(part for part in (required_keyword.strip(), topic.strip()) if part).strip()
         try:
             if check_cancel is None:
-                transcript = transcribe(audio, metadata['durationMs'], model, device)
+                transcript = transcribe(audio, metadata['durationMs'], model, device, hotwords=hotwords)
             elif attempt_id is None:
-                transcript = transcribe(audio, metadata['durationMs'], model, device, check_cancel=check)
+                transcript = transcribe(audio, metadata['durationMs'], model, device, check_cancel=check,
+                                        hotwords=hotwords)
             else:
                 transcript = transcribe(audio, metadata['durationMs'], model, device, check_cancel=check,
-                                        result_path=Path(work) / 'transcript.json')
+                                        result_path=Path(work) / 'transcript.json', hotwords=hotwords)
         except Exception as exc:
             raise AnalysisError('transcribe', exc) from exc
     enter('select')

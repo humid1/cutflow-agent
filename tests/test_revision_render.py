@@ -18,6 +18,37 @@ from render import project_cues, render
 
 
 class RevisionRenderTest(unittest.TestCase):
+    def test_external_srt_matches_hard_subtitle_ass_timing_and_text(self):
+        from render import ass_document, ass_text
+        sentences = [Sentence('s1', 10000, 30000, '阴天。'), Sentence('s2', 30000, 50000, '窗边。')]
+        cues = [{'id': 'c1', 'startMs': 10500, 'endMs': 13000, 'text': '测光'},
+                {'id': 'c2', 'startMs': 31000, 'endMs': 36000, 'text': '窗边'},
+                {'id': 'c3', 'startMs': 56000, 'endMs': 59000, 'text': '片外'}]
+        edit = build_edit(sentences, cues, 60000, 's1', 's2', '阴天',
+                          [{'cueId': 'c1', 'text': '侧光 <亮>'}], 'contain')
+        revision = {'revision': 3, 'edit': edit}
+        spec = module.render_spec(revision)
+        burned = project_cues(spec['cues'], spec['inMs'], spec['outMs'])
+        srt = module.revision_srt(revision)
+        self.assertEqual(srt, module.srt_document(burned))
+        self.assertNotIn('片外', srt)
+        self.assertEqual(len(burned), 2)
+        self.assertEqual([(c['startMs'], c['endMs']) for c in burned], [(500, 3000), (21000, 26000)])
+        # Every ASS event (centisecond start/end) and text matches the SRT cue.
+        from render import ass_timestamp
+        events = [line for line in ass_document(burned).splitlines() if line.startswith('Dialogue:')]
+        blocks = [block.splitlines() for block in srt.strip().split('\n\n')]
+        self.assertEqual(len(events), len(blocks))
+        import html
+        for cue, event, block in zip(burned, events, blocks):
+            left = cue['startMs'] // 10 * 10
+            right = cue['endMs'] // 10 * 10
+            self.assertIn(f"{ass_timestamp(left // 10)},{ass_timestamp(right // 10)}", event)
+            start_srt, end_srt = block[1].split(' --> ')
+            to_ms = lambda value: int(value[:2]) * 3600000 + int(value[3:5]) * 60000 + int(value[6:8]) * 1000 + int(value[9:12])
+            self.assertEqual((to_ms(start_srt), to_ms(end_srt)), (left, right))
+            self.assertEqual(event.split(',,')[-1], ass_text(html.unescape(block[2])))
+
     def test_saved_edit_maps_captions_to_source_and_back_once(self):
         sentences = [Sentence('s1', 130000, 175000, '阴天的窗边布光。')]
         cues = [{'id': 'c1', 'startMs': 148000, 'endMs': 150000, 'text': '测光'}]

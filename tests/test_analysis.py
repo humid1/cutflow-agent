@@ -23,7 +23,7 @@ class AnalysisTest(unittest.TestCase):
                             '-f', 'lavfi', '-i', 'sine=duration=60', '-c:v', 'libx264', '-c:a', 'aac',
                             str(source)], check=True)
             seen = []
-            def fake_transcribe(path, duration, model, device):
+            def fake_transcribe(path, duration, model, device, hotwords=''):
                 self.assertTrue(path.is_file())
                 self.assertGreaterEqual(duration, 60000)
                 seen.append(path)

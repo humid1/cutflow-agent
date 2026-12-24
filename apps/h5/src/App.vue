@@ -124,6 +124,8 @@ const exportJob = ref('')
 const exportRevision = ref(0)
 const exportState = ref('')
 const exportReady = ref(false)
+const subtitleDownloadBusy = ref(false)
+const subtitleDownloadState = ref('')
 const exportPlaybackError = ref(false)
 const exportBusy = ref(false)
 const exportJobStatus = ref('')
@@ -1249,6 +1251,39 @@ async function pollExport(jobId: string, generation: number, revision: number) {
     if (generation === exportGeneration) exportState.value = '导出状态读取失败，请刷新状态。'
   }
 }
+async function downloadSubtitles() {
+  const project = localProject.value
+  if (!project || !project.hasCurrentRevision || subtitleDownloadBusy.value) return
+  const projectId = project.id
+  const revision = project.revision
+  subtitleDownloadBusy.value = true
+  subtitleDownloadState.value = ''
+  try {
+    const response = await apiFetch(
+      `/api/local/projects/${encodeURIComponent(projectId)}/revisions/${revision}/subtitles.srt`,
+      { cache: 'no-store' })
+    if (!response.ok) throw new Error('SRT download failed')
+    const text = await response.text()
+    if (!text.trim()) throw new Error('SRT is empty')
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/srt;charset=utf-8' }))
+    try {
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `cutflow-v${revision}.srt`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+    subtitleDownloadState.value = `第 ${revision} 版字幕已下载（与当前保存的字幕修改一致，时间从片段开头计）。`
+  } catch {
+    subtitleDownloadState.value = '字幕下载失败，请刷新后重试。'
+  } finally {
+    subtitleDownloadBusy.value = false
+  }
+}
+
 async function requestExport() {
   const project = localProject.value
   if (!project || !project.hasCurrentRevision || !previewReady.value || !previewJob.value || exportBusy.value || exportCancelBusy.value) return
@@ -1832,7 +1867,7 @@ async function submit() {
     <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。新项目将在创建 7 天后撤销访问并进入清理。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !canSaveSelection" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
       <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
     </section>
-    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="retryMediaJob('preview')">{{ previewBusy ? '提交中…' : '重试样片' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
+    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><button type="button" class="secondary" :disabled="subtitleDownloadBusy || saving" @click="downloadSubtitles">{{ subtitleDownloadBusy ? '字幕下载中…' : '下载当前版本字幕 (SRT)' }}</button><p v-if="subtitleDownloadState" role="status" class="hint">{{ subtitleDownloadState }}</p><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="retryMediaJob('preview')">{{ previewBusy ? '提交中…' : '重试样片' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportBusy || exportCancelBusy || saving" @click="retryMediaJob('export')">{{ exportBusy ? '提交中…' : '重试导出' }}</button><template v-if="exportReady"><video class="player" :src="`/api/local/jobs/${exportJob}/media`" controls playsinline preload="metadata" :aria-label="`第 ${exportRevision} 版成片播放器`" @error="exportPlaybackError = true" @loadedmetadata="exportPlaybackError = false"></video><p v-if="exportPlaybackError" class="warning" role="status">成片无法播放，请刷新导出状态或在支持的浏览器中打开。</p><a class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></template></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
     </template>

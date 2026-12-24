@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import subprocess
@@ -30,6 +31,29 @@ def ass_timestamp(centiseconds: int) -> str:
     m, remainder = divmod(remainder, 6000)
     s, cs = divmod(remainder, 100)
     return f'{h}:{m:02}:{s:02}.{cs:02}'
+
+
+def srt_timestamp(milliseconds: int) -> str:
+    if type(milliseconds) is not int or milliseconds < 0:
+        raise ValueError('Invalid subtitle timestamp')
+    h, remainder = divmod(milliseconds, 3600000)
+    m, remainder = divmod(remainder, 60000)
+    s, ms = divmod(remainder, 1000)
+    return f'{h:02}:{m:02}:{s:02},{ms:03}'
+
+
+def srt_document(cues: list[dict]) -> str:
+    """Format clip-relative cues as UTF-8 SRT without inline styling or HTML tags."""
+    blocks = []
+    for index, cue in enumerate(cues, start=1):
+        start, end, text = cue['startMs'], cue['endMs'], cue['text']
+        if type(start) is not int or type(end) is not int or start < 0 or end <= start:
+            raise ValueError('Invalid subtitle interval')
+        if not isinstance(text, str) or any(c in text for c in '\x00\r\n'):
+            raise ValueError('Invalid subtitle text')
+        escaped = html.escape(text, quote=False)
+        blocks.append(f'{index}\n{srt_timestamp(start)} --> {srt_timestamp(end)}\n{escaped}\n')
+    return '\n'.join(blocks)
 
 
 def ass_text(text: str) -> str:

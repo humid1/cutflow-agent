@@ -18,6 +18,92 @@ spec.loader.exec_module(transcribe)
 
 
 class TranscriptTest(unittest.TestCase):
+    def test_hotwords_sanitized_and_not_combined_with_initial_prompt(self):
+        self.assertEqual(transcribe.normalize_hotwords('桃園市, 中正路 <script> 窗边布光！\n夜景'), '桃園市 中正路 script 窗边布光 夜景')
+        self.assertEqual(transcribe.normalize_hotwords('  '), '')
+        self.assertEqual(transcribe.normalize_hotwords(None), '')
+        self.assertLessEqual(len(transcribe.normalize_hotwords('词' * 500)), transcribe.MAX_HOTWORD_CHARS)
+
+        calls = []
+        class FakeModel:
+            def __init__(self, *args, **kwargs):
+                pass
+            def transcribe(self, path, **kwargs):
+                calls.append(kwargs)
+                if kwargs.get('hotwords'):
+                    # Simulate hallucination loop from hotwords.
+                    return iter([SimpleNamespace(start=0, end=9, text='窗' * 20)]), SimpleNamespace(language='zh')
+                return iter([SimpleNamespace(start=0, end=9, text='窗边布光。')]), SimpleNamespace(language='zh')
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=FakeModel)}):
+            result = transcribe.transcribe(Path(folder) / 'a.wav', 10000, Path(folder), hotwords='窗边布光')
+        self.assertTrue(result['hotwordsFallback'])
+        self.assertEqual(result['sentences'][0]['text'], '窗边布光。')
+        self.assertEqual(calls[0].get('hotwords'), '窗边布光')
+        self.assertNotIn('initial_prompt', calls[0])
+        self.assertEqual(calls[1], {'language': 'zh', 'vad_filter': True})
+
+    def test_hotwords_fallback_on_timestamp_error_and_respects_cancel(self):
+        calls = []
+        class FakeModel:
+            def __init__(self, *args, **kwargs):
+                pass
+            def transcribe(self, path, **kwargs):
+                calls.append(kwargs)
+                if kwargs.get('hotwords'):
+                    # Out-of-order segment timestamps rejected by validator -> fallback.
+                    return iter([SimpleNamespace(start=5, end=6, text='后'), SimpleNamespace(start=1, end=2, text='前')]), SimpleNamespace(language='zh')
+                return iter([SimpleNamespace(start=0, end=2, text='前'), SimpleNamespace(start=5, end=6, text='后')]), SimpleNamespace(language='zh')
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=FakeModel)}):
+            result = transcribe.transcribe(Path(folder) / 'a.wav', 10000, Path(folder), hotwords='必含词')
+            self.assertTrue(result.get('hotwordsFallback'))
+            self.assertEqual(len(calls), 2)
+
+            # NoSpeechDetected from hotword run is not retried without hotwords (silence stays silence).
+            class SilentModel(FakeModel):
+                def transcribe(self, path, **kwargs):
+                    return iter([]), SimpleNamespace(language='zh')
+            with patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=SilentModel)}):
+                with self.assertRaises(transcribe.NoSpeechDetected):
+                    transcribe.transcribe(Path(folder) / 'a.wav', 10000, Path(folder), hotwords='必含词')
+
+            # Cancellation raised inside model transcription is never swallowed by hotword fallback.
+            class CancelModel(FakeModel):
+                def transcribe(self, path, **kwargs):
+                    raise RuntimeError('lease lost')
+            with patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=CancelModel)}):
+                with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+                    transcribe.transcribe(Path(folder) / 'a.wav', 10000, Path(folder), hotwords='词', check_cancel=lambda: (_ for _ in ()).throw(RuntimeError('cancelled')))
+
+        attempts = []
+        def spy_run(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError('decoder error')
+            return {'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 1000, 'text': 'ok'}]}
+        with tempfile.TemporaryDirectory() as folder, patch.object(transcribe, '_run_once', side_effect=spy_run):
+            res = transcribe.transcribe(Path(folder) / 'a.wav', 10000, Path(folder), hotwords='词')
+        self.assertEqual(res['sentences'][0]['text'], 'ok')
+        self.assertTrue(res['hotwordsFallback'])
+
+    def test_hotwords_are_passed_in_child_process_command(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            audio = root / 'speech.wav'
+            audio.write_bytes(b'audio')
+            output = root / 'out.json'
+            def fake_run(cmd, **kwargs):
+                seen.append(cmd)
+                Path(cmd[5]).write_text('{"sentences":[{"id":"s1","startMs":0,"endMs":900,"text":"桃園市"}]}', encoding='utf-8')
+                return subprocess.CompletedProcess(cmd, 0)
+            with patch.object(transcribe, 'run_cancellable', side_effect=fake_run):
+                result = transcribe.transcribe(audio, 1000, root, check_cancel=lambda: None, hotwords='桃園市')
+            self.assertTrue(result['hotwordsApplied'])
+            self.assertIn('--hotwords', seen[0])
+            self.assertIn('桃園市', seen[0])
+
     def test_preserves_source_clock_and_skips_empty_segments(self):
         segments = [SimpleNamespace(start=3.5, end=5.2, text=' 窗边布光。 '),
                     SimpleNamespace(start=5.2, end=5.3, text=' '),
