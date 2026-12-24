@@ -173,6 +173,8 @@ python tests/e2e/h5_deep_link_smoke.py
 
 可用 `tests/evaluation/cer.py` 和 `cer_batch.py` 在本机计算单样本或多样本字错率；参考稿应事先按统一规范整理，工具不会自动转换繁简体。命令、失败处理和样例见 [评测工具说明](docs/asr-evaluation.md)。
 
+针对验收计划中依赖外部条件的项目，另备有本机离线评测、证据核验与原型脚手架工具（`tests/evaluation/blind_eval.py`、`candidate_eval.py`、`device_acceptance.py`、`anchor_bench.py`、`pause_trim.py`），用于双人盲评打包/裁决计分、选段与重排机械代理对照、T01–T13 证据包完整性与 SHA-256 核验、闪帧/音频脉冲机械锚点与耗时统计以及离线半自动去停顿建议确认。**这些工具的自动化测试通过不代表真机验收、20 条授权口播盲评或听感验收已通过**，命令、数据格式与边界见 [第三批评测与证据核验工具](docs/evaluation-toolkit.md)。
+
 ## 当前限制
 
 未设置 `CUTFLOW_AUTH_DB` 时 API 没有登录、账号隔离或访问控制；设置后会启用邀请会话、CSRF 与同源校验并按账号过滤资源。邀请码通过本机管理命令签发和批量撤销，仍缺少用户自助恢复、账号维度与分布式限流、完整防篡改安全审计和跨库原子事务；已具备直连来源级固定窗口限流、`CUTFLOW_TRUSTED_PROXIES` 受信代理来源解析和 `infra/` 下的 HTTPS 反向代理示例，但仍需真实部署验证。绑定到本机、只用于可信测试数据，不能直接暴露到公网。转写与素材以明文保存在本地。已提供项目删除接口与 7 天到期清理（以及上传会话 24 小时过期清理），页面和接口会立即撤销访问并清理已知任务数据与可识别文件，但因 SQLite 空闲页/日志、备份和物理介质残留未完全证明，清理回执停留在 `RESIDUAL_REVIEW`，不能视为完整物理擦除。上传使用内部续传协议而非 tus；任务队列使用单机 SQLite 而非生产队列。取消会阻止旧结果发布；执行器发现取消或租约失效后会停止分析、渲染及校验子进程。未配置 `--artifacts` 的分析任务以及旧版本可能在强制终止后留下系统临时文件，自动回收仅在执行器运行时进行。转写默认将必含词和主题作为 `hotwords` 传给 faster-whisper（不叠加 `initial_prompt`），仅在识别报错或出现病态重复时回退一次无热词解码，不保证纠正所有专名错误。选段当前使用原文规则匹配，并非语义理解；相近线索仅针对规范化后 2–24 字符的字母数字词，最多扫描 5 万字符，结果可能无关或不完整。字幕过长时需要人工检查。内部字幕时间精度为 10 毫秒，裁切后不足 10 毫秒的字幕会被拒绝。外置 SRT 与当前保存版本的字幕修改一致，不包含未保存输入。当前渲染配置版本为 `portrait-v3`：在 `portrait-v2` 之后增加了字幕样式预设与关键词高亮，旧版 `portrait-v2` 样片/成片会被标记为版本不兼容，确认导出返回 `409 PREVIEW_VERSION_MISMATCH`，重试旧任务或新建样片会自动使用 `portrait-v3`；此前保存的无 `style`/`highlightWords` 字段版本文档按 `standard` 无高亮渲染。默认 `standard` 样式且无高亮时 ASS 与像素输出和 `portrait-v2` 保持一致（已用真实 FFmpeg 渲染帧比对验证），但不同渲染版本的产物仍按规则不复用。高亮按字面字符串匹配，不做语义判断，繁简体或同义词需用户自行列出。导入拒绝时的 FFmpeg 指引依赖用户本机安装 FFmpeg；HDR→SDR 滤镜链（`zscale` + `tonemap=hable`）要求用户的 FFmpeg 构建包含 zscale 与 tonemap（已在开发机官方构建实测输出通过 `inspect_metadata`，其他构建或极端 HDR 画面未逐一验证），命令不含转码进度和码率自适应保证。
@@ -183,5 +185,5 @@ python tests/e2e/h5_deep_link_smoke.py
 | `apps/api` | 本地 FastAPI、上传、项目和任务存储 |
 | `packages/planner` | 规则选段和编辑校验 |
 | `workers/media` | 探测、转写、渲染和执行器 |
-| `tests` | 单元、媒体和接口回归测试 |
+| `tests` | 单元、媒体和接口回归测试（含 `tests/evaluation/` 离线评测工具） |
 | `docs` | 调研、规划、验收和三轮审计 |

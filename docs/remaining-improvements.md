@@ -2,7 +2,7 @@
 
 检查日期：2026-12-23。范围：当前本机原型代码、自动测试、规划文档与各轮审计记录。本文是后续工作清单，不替代 [交付验收](07-delivery.md) 和已有专项记录。
 
-当前状态：自动回归 `326` 项通过，H5 构建通过；字幕排版、字幕样式预设与关键词高亮（渲染配置版本 `portrait-v3`）、导入拒绝时的本地 FFmpeg 转码指引、来源级登录限流与受信代理识别、外置 SRT 导出、转写热词提示与回退、按项目成本/存储用量报表均已完成。以下事项仍需实现或验证。
+当前状态：自动回归 `340` 项通过，H5 构建通过；字幕排版、字幕样式预设与关键词高亮（渲染配置版本 `portrait-v3`）、导入拒绝时的本地 FFmpeg 转码指引、来源级登录限流与受信代理识别、外置 SRT 导出、转写热词提示与回退、按项目成本/存储用量报表均已完成。第三批评测与证据核验工具（盲评打包计分、选段离线代理对照、T01–T13 证据包核验、机械锚点/耗时统计、离线半自动去停顿原型）已在本机实现并通过单元测试（见 [评测工具说明](evaluation-toolkit.md)），但其对应的真实硬件、授权语料与人工盲评验收**尚未完成**。以下事项仍需实现或验证。
 
 ## 优先级总览
 
@@ -10,10 +10,10 @@
 | --- | --- | --- | --- |
 | P0 | 完整删除与残留清理 | 已开放 DELETE 接口与到期清理、本机运维核验/压缩工具，回执停留在 `RESIDUAL_REVIEW`，尚不能证明物理擦除 | [项目生命周期实现](project-lifecycle-implementation.md) |
 | P0 | 认证、隔离与公网部署 | 本机邀请会话与 CSRF 可用，仍有账号恢复、限流、审计、跨库一致性等缺口 | [认证实现](auth-implementation.md)、[当前限制](../README.md#当前限制) |
-| P0 | 真实设备、真实素材与验收指标 | 主要为桌面模拟与合成素材，T04、T11、T13 等未通过真实验收 | [交付计划](07-delivery.md)、[H5 验证](h5-local-verification.md) |
+| P0 | 真实设备、真实素材与验收指标 | 证据包核验与盲评/锚点/耗时工具已就绪并有测试；T01–T13 真机记录、20 条授权盲评仍未执行 | [交付计划](07-delivery.md)、[评测工具说明](evaluation-toolkit.md)、[H5 验证](h5-local-verification.md) |
 | P1 | 媒体与字幕质量 | 自动换行与像素边界测试已有，但字体、Unicode 换行、复杂字幕和真实画面仍待完善 | [字幕自查](audits/09-caption-layout.md)、[媒体验证](media-sync-verification.md) |
 | P1 | 语音识别与词级时间戳 | 真实模型仅做过合成语音冒烟，词级时间戳尚未接入生产路径 | [真实语音验证](real-speech-verification.md)、[词级时间戳调研](word-timing-investigation.md) |
-| P1 | 候选重排与选段质量 | 规则和模型协议已验证，真实模型质量、时延和人工盲评未验证 | [重排自查](audits/08-rerank-diversity.md)、[Agent 规划](04-agent.md) |
+| P1 | 候选重排与选段质量 | 规则与模型协议已验证，选段离线对照工具已就绪；真实模型质量、时延和人工盲评未验证 | [重排自查](audits/08-rerank-diversity.md)、[评测工具说明](evaluation-toolkit.md) |
 | P1 | 任务恢复、观测与生产化 | 单机 SQLite 与有限重试可用，已有按项目成本/存储用量报表，仍缺下载流量/外部计费归集、集中日志、多进程队列和故障演练 | [架构](05-architecture.md)、[任务重试](job-retry-implementation.md) |
 | P2 | H5 产品化与体验 | 单页恢复、窄屏模拟和异常流程已有，深链路由、全面无障碍和真机体验仍待补齐 | [H5 设计](03-h5.md)、[移动端自查](audits/07-mobile-review.md) |
 
@@ -39,10 +39,12 @@
 
 ### 3. 真实验收与证据
 
-- 按 [交付计划](07-delivery.md) 跑完 T01–T13，留下设备、浏览器版本、构建号、配置摘要、预期、实测、证据位置和复测人。
+本机准备工具已就绪（`tests/evaluation/`，命令与 JSON 格式见 [第三批评测与证据核验工具](evaluation-toolkit.md)，均有自动化测试覆盖）：`device_acceptance.py` 生成并核验 T01–T13 证据包（拒绝占位字段、非真机声明、`syntheticDataUsed=true`、缺失/篡改哈希的证据文件，按用例校验 iOS Safari、Android Chrome 及 T13 桌面 Chrome 覆盖）；`blind_eval.py` 生成隐藏方法臂名且逐人乱序的双人盲评表、独立保管解盲钥匙并汇总分歧裁决后按 ≥80% 可用率与 0 严重反转计分；`anchor_bench.py` 通过全帧 `YMAX` 闪帧与 `silencedetect` 音频脉冲核对两版锚点误差（≤100 ms）与双版差（≤1 帧），并提供 20 次耗时 median/P95（升序第 19 个）统计函数。工具测试通过**不等于**以下真实验收已完成：
+
+- 按 [交付计划](07-delivery.md) 跑完 T01–T13 并用 `device_acceptance.py` 留存通过核验的证据包，记录设备、浏览器版本、构建号、配置摘要、预期、实测、证据位置和复测人。
 - 补齐 iOS Safari、Android Chrome 真机的选片、点播、拖动、下载、重新打开、软键盘、安全区、后台恢复和弱网续传证据。
-- 准备 20 条授权自然口播样片、人工句界/要点真值和双人盲评，统计选段可用率、保留原意、机械正确性、处理耗时和人工节省。
-- 测量固定 10 分钟 1080p 素材的分析中位数/P95、45 秒高清导出耗时、失败次数、资源峰值与单片成本。
+- 准备 20 条授权自然口播样片、人工句界/要点真值，用 `blind_eval.py` 完成双人独立盲评与第三人裁决，统计选段可用率（≥16/20）、保留原意（严重反转=0）；人工节省（5 人配对 `(B-C)/B` 中位数 ≥30%）仍需人工记录惯用工具与剪序主动耗时。
+- 测量固定 10 分钟 1080p 真实素材、模型已加载、禁用复用条件下 20 次独立分析（中位数 ≤300 s）与 45 秒高清导出（中位数 ≤90 s）的中位数/P95、失败次数，并用 `project_cost_report.py` 辅助归集资源占用与单片成本；目前只有统计函数与合成单测，未做 20 次真实基准。
 - 将真实素材、真实模型和真实 FFmpeg 的运行结果补充到对应验证记录；合成测试不能替代质量验收。
 
 ## P1：重要完善项
@@ -53,7 +55,7 @@
 - 将估算字宽换行升级为更完整的 Unicode 字素簇与断行处理（组合字符、变体选择符、emoji ZWJ、区域旗帜、语言断词），并保留清晰的安全回退。
 - 补充字幕对比度、描边/安全区、多行高度、超长字幕、极小分辨率、真实背景和不同字体的视觉验收。
 - 建立渲染配置版本升级清单：任何影响成片像素、字体、字幕样式、编码参数或质检规则的改动都应提升 `render_version`，并验证旧样片/旧成片/混合执行器的兼容行为。已按此流程将 `RENDER_VERSION` 从 `portrait-v2` 升至 `portrait-v3`（新增 `style`/`highlightWords` 随版本文档保存与 `restore` 还原，旧文档回落 `standard` 无高亮，默认样式 ASS 与真实 FFmpeg 渲染帧和 `portrait-v2` 一致），旧样片标记 `renderVersionCompatible=false`、拒导返回 `PREVIEW_VERSION_MISMATCH`，重试旧任务自动切到 `portrait-v3`（`tests/test_style_presets.py` 覆盖）。混部多版本执行器长时间并发运行的线上演练仍待做。
-- 导入被拒时的自助恢复：已在 `CODEC_UNSUPPORTED`（含 HEVC/H.265 与带 HDR 标记的非 H.264 编码）、`HDR_UNSUPPORTED`、`DIMENSION_UNSUPPORTED`、`SIZE_UNSUPPORTED` 的 `422` 响应中附带本地 FFmpeg 一键转码命令（`ffmpegArgs` / `ffmpegCommand` / `powershellCommand` / `transcodeHint`，仅含 `input.mp4` 占位路径），H5 展示 macOS/Linux 与 PowerShell 可切换、可复制的命令框；已在开发机用真实 HEVC（含 `smpte2084` PQ 标记）实测返回命令产出文件通过 `inspect_metadata`，并用 `pwsh` 实调子进程验证 PowerShell 参数不拆分。服务端不做自动 HEVC 转码队列；用户需自行安装含 `zscale`/`tonemap` 的 FFmpeg。
+- 导入被拒时的自助恢复：已在 `CODEC_UNSUPPORTED`（含 HEVC/H.265 与带 HDR 标记的非 H.264 编码）、`HDR_UNSUPPORTED`、`DIMENSION_UNSUPPORTED`、`SIZE_UNSUPPORTED` 的 `422` 响应中附带本地 FFmpeg 一键转码命令（`ffmpegArgs` / `ffmpegCommand` / `powershellCommand` / `transcodeHint`，仅含 `input.mp4` 占位路径），H5 展示 macOS/Linux 与 PowerShell 可切换、可复制的命令框；已在开发机用 `libx265` 合成的真实 HEVC 文件（含 `smpte2084` PQ HDR 标记）实测返回命令产出文件通过 `inspect_metadata`，并用 `pwsh` 实调子进程验证 PowerShell 参数不拆分、无头 Chromium 冒烟验证 H5 命令框展示。**仍缺 iPhone/安卓真机相册直出的 HEVC（及杜比视界等真机 HDR 变体）样本导入测试**；服务端不做自动 HEVC 转码队列，用户需自行安装含 `zscale`/`tonemap` 的 FFmpeg。
 - 补充 H5 对 `renderVersionCompatible=false`、`PREVIEW_VERSION_MISMATCH` 和旧任务恢复提示的真实浏览器验证；`tests/e2e/h5_deep_link_smoke.py` 已用无头 Chromium 验证任务失败码 `RENDER_VERSION_MISMATCH`（“渲染器版本不匹配，请重新导出。”）、恢复旧成功样片时 `renderVersionCompatible=false`（“样片由旧版渲染配置生成，请重新生成。”）以及确认导出被拒 `PREVIEW_VERSION_MISMATCH`（“样片由旧版渲染配置生成，请重新生成并确认。”）三种提示，并同时验证了“下载当前版本字幕 (SRT)”按钮的真实下载与内容；仍需覆盖混合执行器并发场景与手机真机。
 
 ### 5. 语音识别与词级时间戳
@@ -65,7 +67,8 @@
 
 ### 6. 选段与可选重排
 
-- 运行真实本地重排模型，评估质量提升、响应时延、资源占用和失败回退；当前只有模拟服务协议测试，未进行人工盲评。
+- 运行真实本地重排模型，评估质量提升、响应时延、资源占用和失败回退：已新增 `tests/evaluation/candidate_eval.py`，支持对预计算候选或本地生成的 `rules`、`vector-hashing`（非语义哈希基线）、`sentence-transformers`（仅 `local_files_only=True` 本地目录，绝不联网下载）、`ollama`（检查 `CUTFLOW_RERANK_MODEL`）臂做 IoU + 必含词机械代理对照与两两 McNemar 列联表，输出明确标注 `officialBlindReview=false`；该工具同时说明向量臂目前只对规则筛出的主题窗口重排，并非纯向量召回。仍缺本机合法语义模型目录/本地 Ollama 模型在授权语料上的真实运行、时延测量和 `blind_eval.py` 人工盲评。
+- 准备语义向量召回对照：真实语义模型需在目标机器上以本地模型目录准备（`sentence-transformers` 可选依赖未列入生产依赖，缺失或目录不存在时工具显式报错），先在开发调参集验证再进入冻结的 20 条盲评集，避免数据泄漏。
 - 完善规则排序的可解释性：主题线索误召回、必含词字面匹配、否定/条件/数值一致性仍需人工核对，不能把字面命中当作语义正确。
 - 在浏览器中复现旧任务结果缺失证据分类字段时的通用“依据”回退；该兼容路径尚未用真实旧数据检查。
 - 记录不同主题、时长、语速、噪声和专名样本上的候选覆盖率与空候选诊断，作为规则阈值调整依据。
@@ -88,7 +91,7 @@
 
 ## P2：后续可添加功能
 
-- 口播去停顿、去重复等节奏优化建议（调研文档列为后续可选方向），需先验证节奏主观偏好和误切风险。
+- 口播去停顿、去重复等节奏优化建议（调研文档列为后续可选方向），需先验证节奏主观偏好和误切风险。已新增离线半自动去停顿原型 `tests/evaluation/pause_trim.py`（10 ms 窗 RMS 静音建议 → `protected_intervals` 句词保护区过滤 → 人工按 `removeIds`/区间确认 → FFmpeg `trim`/`atrim` + `concat` 原速拼接并输出 EDL 与 `ffprobe` 实测时长校验），合成纯音测试已验证流程与 EDL 一致性。该工具独立于生产单区间 `render.py`（不改 `render_version`，不重映射字幕），输出固定标记 `OFFLINE_PROTOTYPE_REQUIRES_LISTENING_REVIEW`；**尚未在授权真人口播上做人声误切与听感盲听，也未接入 H5/生产队列**。
 - 更强的时间线/多轨编辑、批量项目处理或模板化剪辑；引入前先确认首版“找到连续片段并导出”的核心质量已达标。
 - 生产级部署配置：HTTPS 反向代理、同源静态资源、PostgreSQL、共享私有存储、独立回收器、集中监控和告警。
 - 面向试用的配额、使用统计和成本看板；模型/ASR 服务不可用时的可视化降级与切换提示。
