@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -102,7 +103,37 @@ def seed(root: Path):
         'warnings': [],
     }
     assert jobs.finish(analysis, claim['token'], analysis_result)
-    return {'project': project['id'], 'preview': preview, 'export': export, 'analysis': analysis}
+
+    def make_project_with_revision(key):
+        p = revisions.create(sentences, cues, 60000, '阴天', request_key='smoke-' + key,
+                             topic='窗边布光', target_sec=45, upload_id=upload)
+        doc = revisions.save(p['id'], p['intentId'], 0, 's1', 's2', [], 'contain')
+        payload = dict(base_payload, projectId=p['id'], intentId=p['intentId'], revision=1, document=doc)
+        return p, doc, payload
+
+    # Old successful preview (renderVersionCompatible=false on restore).
+    p_stale, _, stale_payload = make_project_with_revision('stale-preview')
+    stale_preview = jobs.create('preview', stale_payload)
+    claim = jobs.claim(kind='preview')
+    assert claim and claim['id'] == stale_preview
+    stale_name = f"{stale_preview}-{claim['token']}.mp4"
+    (root / 'artifacts' / stale_name).write_bytes(b'old-preview-placeholder')
+    assert jobs.finish(stale_preview, claim['token'], {
+        'artifact': stale_name, 'projectId': p_stale['id'], 'revision': 1, 'renderVersion': 'portrait-v1'})
+
+    # Initially current preview; upgraded to an old renderVersion after page load to test PREVIEW_VERSION_MISMATCH.
+    p_upgrade, _, up_payload = make_project_with_revision('upgrade-preview')
+    up_preview = jobs.create('preview', up_payload)
+    claim = jobs.claim(kind='preview')
+    assert claim and claim['id'] == up_preview
+    up_name = f"{up_preview}-{claim['token']}.mp4"
+    (root / 'artifacts' / up_name).write_bytes(b'current-preview-placeholder')
+    assert jobs.finish(up_preview, claim['token'], {
+        'artifact': up_name, 'projectId': p_upgrade['id'], 'revision': 1, 'renderVersion': RENDER_VERSION})
+
+    return {'project': project['id'], 'preview': preview, 'export': export, 'analysis': analysis,
+            'staleProject': p_stale['id'], 'stalePreview': stale_preview,
+            'upgradeProject': p_upgrade['id'], 'upgradePreview': up_preview}
 
 
 def main() -> int:
@@ -177,6 +208,43 @@ def main() -> int:
                 assert f"analysis={ids['analysis']}" in page.url and '/analysis/' not in page.url, page.url
                 assert not errors, errors
                 checks.append('path_analysis_alias')
+                context.close()
+
+                # renderVersionCompatible=false for an old succeeded preview on restore.
+                context, page, errors = open_page()
+                page.goto(f"{base}/?project={ids['staleProject']}", wait_until='domcontentloaded')
+                page.get_by_text('样片由旧版渲染配置生成，请重新生成。', exact=False).wait_for(timeout=15000)
+                assert not errors, errors
+                checks.append('stale_preview_incompatible_banner')
+                context.close()
+
+                # PREVIEW_VERSION_MISMATCH when confirming export after renderer upgrade.
+                context, page, errors = open_page()
+                page.on('dialog', lambda dialog: dialog.accept())
+                page.goto(f"{base}/?project={ids['upgradeProject']}", wait_until='domcontentloaded')
+                page.get_by_text('第 1 版样片已就绪。', exact=False).wait_for(timeout=15000)
+                # Also verify the new SRT download button in a real browser.
+                with page.expect_download(timeout=15000) as download_info:
+                    page.get_by_role('button', name='下载当前版本字幕 (SRT)').click()
+                download = download_info.value
+                assert download.suggested_filename == 'cutflow-v1.srt', download.suggested_filename
+                srt_body = Path(download.path()).read_text(encoding='utf-8')
+                assert '阴天的窗边布光很柔和。' in srt_body and '00:00:00,000 --> 00:00:45,000' in srt_body, srt_body
+                checks.append('srt_download_button')
+
+                db = sqlite3.connect(root / 'jobs.sqlite')
+                try:
+                    row = db.execute('SELECT result FROM jobs WHERE id=?', (ids['upgradePreview'],)).fetchone()
+                    result = json.loads(row[0])
+                    result['renderVersion'] = 'portrait-v1'
+                    db.execute('UPDATE jobs SET result=? WHERE id=?', (json.dumps(result), ids['upgradePreview']))
+                    db.commit()
+                finally:
+                    db.close()
+                page.get_by_role('button', name='确认并导出', exact=True).click()
+                page.get_by_text('样片由旧版渲染配置生成，请重新生成并确认。', exact=False).wait_for(timeout=15000)
+                assert not errors, errors
+                checks.append('preview_version_mismatch_on_export')
                 context.close()
                 browser.close()
         finally:

@@ -113,3 +113,9 @@
 安全区样式检查：页面声明 `viewport-fit=cover`，并为顶部、底部及左右安全区保留空间。桌面 Chromium 普通视口的安全区为 0，320、390 px 宽时左右留白为 18 px，768 px 时为 28 px，均无页面横向溢出。测试环境不具备非零安全区；刘海、圆角、横屏及系统手势条仍需真机验证。
 
 2026-12-23 深链与任务状态检查：使用临时数据库和本机 API + Vite 开发服务，以无头 Chromium 390×844 视口打开 `/p/<项目编号>/edit`。页面恢复项目主题，URL 归一化为 `?project=<编号>`，并显示“第 2 次尝试”“已耗时”和导出 `RENDER_VERSION_MISMATCH` 的“渲染器版本不匹配，请重新导出。”提示，无页面异常。另以新会话验证 `?project=<编号>` 和 `/analysis/<任务编号>` 深链恢复，分析页 URL 归一化为 `?analysis=<编号>` 并显示完成任务提示。该检查使用合成数据与桌面无头浏览器，不代表真实手机、真实媒体或完整阶段路径路由已验收。
+
+2026-12-24 渲染版本提示与 SRT 下载检查：扩展 `tests/e2e/h5_deep_link_smoke.py` 至 6 项检查（同上三项 + 以下三项），仍使用临时 SQLite 目录、合成转写文本与占位 MP4 文件（不经真实渲染，仅满足任务产物路径与状态条件），以无头 Chromium 390×844 视口验证通过（脚本输出 `ok: true`）：
+
+- 旧成功样片恢复（`renderVersionCompatible=false`）：预置 `state=SUCCEEDED` 且 `result.renderVersion='portrait-v1'` 的样片任务，打开 `?project=<旧版项目编号>` 恢复后，页面显示“样片由旧版渲染配置生成，请重新生成。”，无页面异常。
+- 外置 SRT 下载按钮：预置当前 `renderVersion` 的成功样片（`document` 为真实 `LocalRevisions.save` 返回的版本文档），打开项目等待“第 1 版样片已就绪。”后点击“下载当前版本字幕 (SRT)”，浏览器触发下载，文件名 `cutflow-v1.srt`，内容包含 `00:00:00,000 --> 00:00:45,000` 与 `阴天的窗边布光很柔和。`。由于 `restoreProjectJobs` 只恢复 `previewJob` 与 `exportJob`，未进入 `pollPreview` 的真实 FFmpeg 渲染流程，样片可预览状态与真实编码成片的一致性不在此用例范围内（真实渲染闭环见 `owned_media_smoke.py`）。
+- 确认导出被拒 `PREVIEW_VERSION_MISMATCH`：在同一已就绪页面上，将 SQLite 中该样片结果的 `renderVersion` 改为 `'portrait-v1'`（模拟页面打开后渲染器升级、旧样片失效），点击“确认并导出”（自动接受确认弹窗），页面显示“样片由旧版渲染配置生成，请重新生成并确认。”，无页面异常。

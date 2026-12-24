@@ -157,7 +157,7 @@ npm run build
 
 测试使用临时目录，验证上传、候选、预览、导出、账号隔离及已知文件清理；`RESIDUAL_REVIEW` 仍不代表所有副本已清除。
 
-若当前 Python 环境已安装 Playwright 与 Chromium，可选运行 H5 深链/状态浏览器冒烟检查（会使用本机 8000 端口启动临时 API）：
+若当前 Python 环境已安装 Playwright 与 Chromium，可选运行 H5 深链/状态浏览器冒烟检查（会使用本机 8000 端口启动临时 API 和随机端口的 Vite，验证深链归一化、第 2 次尝试与耗时、三种渲染版本不一致提示和外置 SRT 下载）：
 
 ```powershell
 python tests/e2e/h5_deep_link_smoke.py
