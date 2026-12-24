@@ -286,7 +286,7 @@ class LocalWorkerTest(unittest.TestCase):
     def test_worker_rejects_payloads_with_other_or_missing_render_version(self):
         artifacts = Path(self.tmp.name) / 'artifacts'
         for kind in ('preview', 'export'):
-            for version in (None, 'portrait-v1'):
+            for version in (None, 'portrait-v1', 'portrait-v2'):
                 payload = {'source': 'source.mp4', 'document': {}, 'projectId': 'p', 'revision': 1}
                 if version is not None:
                     payload['renderVersion'] = version

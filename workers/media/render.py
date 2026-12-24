@@ -17,12 +17,27 @@ else:
     from cancellable_process import run_cancellable
 
 
+STYLES = ('standard', 'bold', 'minimal')
+# ASS colours are &HAABBGGRR. Primary white stays unchanged; highlight uses warm gold.
+HIGHLIGHT_COLOR = '&H00D7FF'
+DEFAULT_PRIMARY_COLOR = '&Hffffff'
+STYLE_HEADERS = {
+    'standard': None,  # Keeps the legacy portrait-v2 ASS header byte-for-byte.
+    'bold': 'Style: Default,Arial,21,&Hffffff,&Hffffff,&H0,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,12,12,42,1',
+    'minimal': 'Style: Default,Arial,15,&Hffffff,&Hffffff,&H60000000,&H80000000,0,0,0,0,100,100,0,0,3,1,0,2,12,12,24,1',
+}
+
+
 def project_cues(cues: list[dict], start: int, end: int) -> list[dict]:
     result = []
     for cue in cues:
         left, right = max(start, cue['startMs']), min(end, cue['endMs'])
         if left < right:
-            result.append({'startMs': left - start, 'endMs': right - start, 'text': cue['text']})
+            item = {'startMs': left - start, 'endMs': right - start, 'text': cue['text']}
+            if cue.get('highlights'):
+                # Highlight spans index characters of cue['text'], which is never sliced.
+                item['highlights'] = cue['highlights']
+            result.append(item)
     return result
 
 
@@ -61,14 +76,16 @@ def ass_text(text: str) -> str:
     return text.replace('\\', '\\\u2060').replace('{', r'\{').replace('}', r'\}')
 
 
-def ass_wrapped_text(text: str) -> str:
+def ass_wrapped_text(text: str, ranges: list | None = None) -> str:
     """Insert display-only line breaks without interpreting user-provided ASS markup.
 
     Widths are conservative approximations, not font metrics. Keep combining marks,
     variation selectors and common joined emoji with the preceding base character.
+    Optional [start, end) character ranges mark literal keyword highlights.
     """
     clusters: list[str] = []
-    for char in text:
+    cluster_pos: list[int] = []
+    for index, char in enumerate(text):
         code = ord(char)
         attached = (unicodedata.category(char).startswith('M') or char == '\u200d'
                     or 0x1f3fb <= code <= 0x1f3ff or 0xe0020 <= code <= 0xe007f
@@ -81,6 +98,17 @@ def ass_wrapped_text(text: str) -> str:
             clusters[-1] += char
         else:
             clusters.append(char)
+            cluster_pos.append(index)
+    highlighted = []
+    for start_index in cluster_pos:
+        marked = False
+        for span in ranges or []:
+            if (isinstance(span, (list, tuple)) and len(span) == 2
+                    and all(type(v) is int for v in span)
+                    and span[0] <= start_index < span[1]):
+                marked = True
+                break
+        highlighted.append(marked)
     def width(cluster: str) -> int:
         return max(2 if unicodedata.east_asian_width(char) in ('W', 'F') or char in 'MWmw' else 1
                    for char in cluster)
@@ -112,14 +140,28 @@ def ass_wrapped_text(text: str) -> str:
                 end = choices[-1]
             elif end > start + 1 and unicodedata.category(clusters[end][0]).startswith('P'):
                 end -= 1
-        lines.append(''.join(clusters[start:end]))
+        if any(highlighted[start:end]):
+            segments = []
+            mode = None
+            for offset in range(start, end):
+                flag = highlighted[offset]
+                if flag != mode:
+                    segments.append((r'{\1c' + HIGHLIGHT_COLOR + '}') if flag else (r'{\1c' + DEFAULT_PRIMARY_COLOR + '}'))
+                    mode = flag
+                segments.append(ass_text(clusters[offset]))
+            lines.append(''.join(segments))
+        else:
+            lines.append(ass_text(''.join(clusters[start:end])))
         start = end
-    return (r'{\fs10}' if compact else '') + r'\N'.join(ass_text(line) for line in lines)
+    return (r'{\fs10}' if compact else '') + r'\N'.join(lines)
 
 
-def ass_document(cues: list[dict]) -> str:
+def ass_document(cues: list[dict], style: str = 'standard') -> str:
     # Match FFmpeg's default SRT-derived style and the previous force_style values.
-    header = '''[Script Info]
+    if style not in STYLE_HEADERS:
+        raise ValueError('Invalid caption style')
+    style_line = STYLE_HEADERS[style] or 'Style: Default,Arial,18,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,35,1'
+    header = f'''[Script Info]
 ScriptType: v4.00+
 PlayResX: 384
 PlayResY: 288
@@ -128,7 +170,7 @@ YCbCr Matrix: None
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,18,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,35,1
+{style_line}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -138,7 +180,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # ASS stores centiseconds; both ends round down so adjacent cues do not overlap.
         start = cue['startMs'] // 10
         end = cue['endMs'] // 10
-        events.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Default,,0,0,0,,{ass_wrapped_text(cue['text'])}")
+        ranges = cue.get('highlights') or None
+        events.append(f"Dialogue: 0,{ass_timestamp(start)},{ass_timestamp(end)},Default,,0,0,0,,{ass_wrapped_text(cue['text'], ranges)}")
     return header + '\n'.join(events) + '\n'
 
 
@@ -152,6 +195,9 @@ def render(source: Path, target: Path, edit: dict, quality: str, check_cancel=No
         raise ValueError('Invalid edit interval')
     if edit.get('layout', 'contain') not in ('contain', 'cover'):
         raise ValueError('Invalid layout')
+    style = edit.get('style', 'standard')
+    if style not in STYLES:
+        raise ValueError('Invalid caption style')
     probe_args = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'json', str(source)]
     probe = (run_cancellable(probe_args, check_cancel=check_cancel, capture_output=True, text=True, timeout=30)
              if check_cancel else subprocess.run(probe_args, capture_output=True, text=True, check=True, timeout=30))
@@ -164,6 +210,11 @@ def render(source: Path, target: Path, edit: dict, quality: str, check_cancel=No
             raise ValueError('Invalid subtitle text')
         if cue['endMs'] - cue['startMs'] < 10:
             raise ValueError('Subtitle duration must be at least 10 ms')
+        for span in cue.get('highlights') or []:
+            if (not isinstance(span, (list, tuple)) or len(span) != 2
+                    or not all(type(v) is int for v in span)
+                    or not 0 <= span[0] < span[1] <= len(cue['text'])):
+                raise ValueError('Invalid highlight range')
         if index and cues[index - 1]['endMs'] > cue['startMs']:
             raise ValueError('Overlapping subtitles')
     width, height = (540, 960) if quality == 'preview' else (1080, 1920)
@@ -182,7 +233,7 @@ def render(source: Path, target: Path, edit: dict, quality: str, check_cancel=No
         fit = f"crop=w='{cropped_width}':h='{cropped_height}',scale={width}:{height},setsar=1"
     with (nullcontext(str(work_dir)) if work_dir is not None else tempfile.TemporaryDirectory()) as temp:
         subtitle = Path(temp) / 'captions.ass'
-        subtitle.write_text(ass_document(cues), encoding='utf-8')
+        subtitle.write_text(ass_document(cues, style), encoding='utf-8')
         # Keep a safe fixed filename and use cwd to avoid FFmpeg filter path escaping.
         video = f'[0:v]trim=start={start/1000}:end={end/1000},setpts=PTS-{start/1000}/TB,{fit},fps=30'
         if cues:

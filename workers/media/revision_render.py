@@ -9,15 +9,18 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from .render import render, project_cues, srt_document
+    from .render import render, project_cues, srt_document, STYLES
     from .quality import check_output
 else:
-    from render import render, project_cues, srt_document
+    from render import render, project_cues, srt_document, STYLES
     from quality import check_output
 
 
 def render_spec(revision: dict) -> dict:
-    """Map projected caption times back to the source clock expected by render()."""
+    """Map projected caption times back to the source clock expected by render().
+
+    Legacy documents without style/highlightWords render identically under defaults.
+    """
     try:
         edit = revision['edit']
         start, end = edit['source']['inMs'], edit['source']['outMs']
@@ -26,6 +29,9 @@ def render_spec(revision: dict) -> dict:
             raise ValueError('Invalid source interval')
         if layout not in ('contain', 'cover') or not isinstance(captions, list):
             raise ValueError('Invalid layout or captions')
+        style = edit.get('style', 'standard')
+        if style not in STYLES:
+            raise ValueError('Invalid caption style')
         cues = []
         previous = 0
         for caption in captions:
@@ -33,9 +39,19 @@ def render_spec(revision: dict) -> dict:
             if (type(left) is not int or type(right) is not int or not previous <= left < right <= end - start or right - left < 10
                     or not isinstance(text, str) or len(text) > 100 or any(c in text for c in '\x00\r\n')):
                 raise ValueError('Invalid projected caption')
-            cues.append({'startMs': start + left, 'endMs': start + right, 'text': text})
+            item = {'startMs': start + left, 'endMs': start + right, 'text': text}
+            spans = caption.get('highlights')
+            if spans is not None:
+                if (not isinstance(spans, list)
+                        or any(not isinstance(s, (list, tuple)) or len(s) != 2
+                               or not all(type(v) is int for v in s) or not 0 <= s[0] < s[1] <= len(text)
+                               for s in spans)):
+                    raise ValueError('Invalid caption highlights')
+                if spans:
+                    item['highlights'] = [list(s) for s in spans]
+            cues.append(item)
             previous = right
-        return {'inMs': start, 'outMs': end, 'layout': layout, 'cues': cues}
+        return {'inMs': start, 'outMs': end, 'layout': layout, 'style': style, 'cues': cues}
     except (KeyError, TypeError) as exc:
         raise ValueError('Invalid revision document') from exc
 
@@ -43,7 +59,8 @@ def render_spec(revision: dict) -> dict:
 def revision_srt(revision: dict) -> str:
     """Build external SRT from the exact cues used by hard-subtitle rendering."""
     spec = render_spec(revision)
-    cues = project_cues(spec['cues'], spec['inMs'], spec['outMs'])
+    plain = [{'startMs': c['startMs'], 'endMs': c['endMs'], 'text': c['text']} for c in spec['cues']]
+    cues = project_cues(plain, spec['inMs'], spec['outMs'])
     return srt_document(cues)
 
 

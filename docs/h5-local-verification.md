@@ -119,3 +119,8 @@
 - 旧成功样片恢复（`renderVersionCompatible=false`）：预置 `state=SUCCEEDED` 且 `result.renderVersion='portrait-v1'` 的样片任务，打开 `?project=<旧版项目编号>` 恢复后，页面显示“样片由旧版渲染配置生成，请重新生成。”，无页面异常。
 - 外置 SRT 下载按钮：预置当前 `renderVersion` 的成功样片（`document` 为真实 `LocalRevisions.save` 返回的版本文档），打开项目等待“第 1 版样片已就绪。”后点击“下载当前版本字幕 (SRT)”，浏览器触发下载，文件名 `cutflow-v1.srt`，内容包含 `00:00:00,000 --> 00:00:45,000` 与 `阴天的窗边布光很柔和。`。由于 `restoreProjectJobs` 只恢复 `previewJob` 与 `exportJob`，未进入 `pollPreview` 的真实 FFmpeg 渲染流程，样片可预览状态与真实编码成片的一致性不在此用例范围内（真实渲染闭环见 `owned_media_smoke.py`）。
 - 确认导出被拒 `PREVIEW_VERSION_MISMATCH`：在同一已就绪页面上，将 SQLite 中该样片结果的 `renderVersion` 改为 `'portrait-v1'`（模拟页面打开后渲染器升级、旧样片失效），点击“确认并导出”（自动接受确认弹窗），页面显示“样片由旧版渲染配置生成，请重新生成并确认。”，无页面异常。
+
+2026-12-24 补充 `portrait-v3` 样式/高亮与 HEVC 导入指引浏览器验证（冒烟脚本扩展为 8 项检查，`ok: true`）：
+
+- 字幕样式与关键词高亮校验：打开独立当前版本项目，将“字幕样式”切为 `bold`、“关键词高亮”填入 `布光, 柔和`，点击“校验当前片段”后显示“校验通过 · …”；因编辑版本号变化，页面“确认并导出”按钮变为禁用状态，无页面异常。渲染像素层面的金色高亮与 `portrait-v2` 默认像素一致性由 `tests/test_style_presets.py` 用真实 FFmpeg 渲染验证（浏览器冒烟使用预置任务，不跑真实渲染）。
+- HEVC 导入拒绝与 FFmpeg 指引：用 FFmpeg `libx265` 生成 61 秒 320×180 的真实 HEVC 文件，在首页 `#video-file` 选择该文件、勾选授权并点击“上传素材到本地服务”，服务端 `/finish` 返回 `422 CODEC_UNSUPPORTED`；页面显示拒绝文案“请转为 H.264 视频和 AAC 音频后重试。”，并显示带 `aria-label="FFmpeg 一键转码命令"` 的只读文本框，默认命令含 `input.mp4`、`cutflow-input.mp4` 与 `-c:v libx264`，可切换 macOS/Linux 与 Windows PowerShell 格式；无页面异常。

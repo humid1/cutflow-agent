@@ -32,6 +32,12 @@ const selectedSize = computed(() => selectedFile.value ? `${selectedFile.value.s
 const uploadBusy = ref(false)
 const uploadAuthorized = ref(false)
 const uploadMessage = ref('')
+const uploadTranscode = ref<{ hint: string; command: string; powershell: string } | null>(null)
+const transcodeShell = ref<'bash' | 'powershell'>('bash')
+const transcodeCopyState = ref('')
+const transcodeCommandText = computed(() => uploadTranscode.value
+  ? (transcodeShell.value === 'powershell' ? uploadTranscode.value.powershell : uploadTranscode.value.command) : '')
+const transcodeBox = ref<HTMLTextAreaElement | null>(null)
 const uploadProgress = ref(0)
 const uploadedId = ref('')
 const sourceUrl = computed(() => uploadedId.value ? `/api/local/uploads/${uploadedId.value}/media` : mediaUrl.value)
@@ -57,6 +63,8 @@ const pendingRetries = new Map<string, { key: string; body: string }>()
 const firstId = ref('')
 const lastId = ref('')
 const layout = ref('contain')
+const captionStyle = ref('standard')
+const highlightInput = ref('')
 const captionEdits = ref<Record<string, string>>({})
 const selectedRange = computed(() => {
   const sentences = submittedSentences.value
@@ -662,6 +670,8 @@ async function restoreProject(discardPending = false) {
     firstId.value = edit?.source.firstSentenceId ?? project.sentences[0].id
     lastId.value = edit?.source.lastSentenceId ?? project.sentences[project.sentences.length - 1].id
     layout.value = edit?.layout ?? 'contain'
+    captionStyle.value = edit?.style ?? 'standard'
+    highlightInput.value = (edit?.highlightWords ?? []).join('，')
     captionEdits.value = Object.fromEntries(project.sentences.map((s: Sentence) => [s.id, s.text]))
     for (const override of edit?.captionOverrides ?? []) captionEdits.value[override.cueId] = override.text
     previewGeneration++
@@ -824,7 +834,7 @@ watch([topic, keyword, duration, transcript], () => {
   pendingExport = null
 }, { flush: 'sync' })
 watch(transcript, () => { analysisWarning.value = '' }, { flush: 'sync' })
-watch([firstId, lastId, layout, captionEdits], () => {
+watch([firstId, lastId, layout, captionStyle, highlightInput, captionEdits], () => {
   editVersion++
   validation.value = ''
   validationError.value = ''
@@ -985,6 +995,15 @@ async function createProject() {
     if (snapshot === inputVersion) saveMessage.value = e instanceof TypeError ? '创建结果未知，请直接重试当前内容。' : (e as Error).message
   } finally { saving.value = false }
 }
+function parsedHighlightWords(): string[] {
+  const seen = new Set<string>()
+  for (const part of highlightInput.value.split(/[\s,，、;；]+/)) {
+    const word = part.trim()
+    if (word) seen.add(word)
+  }
+  return [...seen]
+}
+
 async function saveRevision() {
   const project = localProject.value
   if (!project || !firstId.value || saving.value || !canSaveSelection.value) return
@@ -996,7 +1015,8 @@ async function saveRevision() {
   const captionOverrides = sentences.filter((s, i) => i >= first && i <= last && captionEdits.value[s.id] !== s.text)
     .map(s => ({ cueId: s.id, text: captionEdits.value[s.id] }))
   const body = JSON.stringify({ intentId: project.intentId, baseRevision: project.revision,
-    firstSentenceId: firstId.value, lastSentenceId: lastId.value, layout: layout.value, captionOverrides })
+    firstSentenceId: firstId.value, lastSentenceId: lastId.value, layout: layout.value,
+    style: captionStyle.value, highlightWords: parsedHighlightWords(), captionOverrides })
   if (pendingSave && pendingSave.body !== body) {
     saveMessage.value = '上次保存结果未知，请先恢复原编辑内容并重试。'
     return
@@ -1045,7 +1065,8 @@ async function validateEdit() {
   try {
     const response = await apiFetch('/api/local/edit/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), firstSentenceId: firstId.value, lastSentenceId: lastId.value,
-        requiredKeyword: keyword.value, layout: layout.value, sentences, cues: sentences.map(s => ({ ...s })), captionOverrides: overrides }) })
+        requiredKeyword: keyword.value, layout: layout.value, style: captionStyle.value, highlightWords: parsedHighlightWords(),
+        sentences, cues: sentences.map(s => ({ ...s })), captionOverrides: overrides }) })
     const result = await response.json()
     if (snapshot !== editVersion) return
     if (!response.ok) throw new Error(typeof result.detail?.message === 'string' ? result.detail.message : '片段校验失败，请检查内容。')
@@ -1069,6 +1090,8 @@ function selectVideo(event: Event) {
     return
   }
   inputVersion++
+  uploadTranscode.value = null
+  transcodeCopyState.value = ''
   transcript.value = ''
   submittedSentences.value = []
   candidates.value = null
@@ -1127,12 +1150,32 @@ function hashFile(file: File): Promise<string> {
     worker.postMessage(file)
   })
 }
+function selectTranscodeText(event: Event) {
+  const target = event.target
+  if (target instanceof HTMLTextAreaElement) target.select()
+}
+async function copyTranscodeCommand() {
+  const text = transcodeCommandText.value
+  if (!text) return
+  try {
+    if (!navigator.clipboard) throw new Error('no clipboard')
+    await navigator.clipboard.writeText(text)
+    transcodeCopyState.value = '已复制到剪贴板。'
+  } catch {
+    transcodeBox.value?.focus()
+    transcodeBox.value?.select()
+    transcodeCopyState.value = '已为你选中命令文本，请长按或使用 Ctrl+C 复制。'
+  }
+}
+
 async function uploadVideo() {
   const file = selectedFile.value
   if (!file || uploadBusy.value) return
   if (!uploadAuthorized.value) { uploadMessage.value = '请先确认有权处理该视频。'; return }
   if (file.size < 1 || file.size > 1024 ** 3) { uploadMessage.value = '文件大小需大于 0 且不超过 1 GiB。'; return }
   uploadBusy.value = true
+  uploadTranscode.value = null
+  transcodeCopyState.value = ''
   try {
     const digest = await hashFile(file)
     const key = `cutflow-upload:${digest}:${file.size}`
@@ -1179,6 +1222,15 @@ async function uploadVideo() {
     const finish = await apiFetch(`/api/local/uploads/${id}/finish`, { method: 'POST' })
     if (!finish.ok) {
       const result = await finish.json()
+      const detail = result?.detail
+      if (finish.status === 422 && detail && typeof detail.ffmpegCommand === 'string' && detail.ffmpegCommand) {
+        uploadTranscode.value = {
+          hint: typeof detail.transcodeHint === 'string' ? detail.transcodeHint : '',
+          command: detail.ffmpegCommand,
+          powershell: typeof detail.powershellCommand === 'string' && detail.powershellCommand ? detail.powershellCommand : detail.ffmpegCommand,
+        }
+        transcodeCopyState.value = ''
+      }
       if (finish.status === 422) {
         try {
           const discarded = await apiFetch(`/api/local/uploads/${id}`, { method: 'DELETE' })
@@ -1847,6 +1899,7 @@ async function submit() {
       <label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label>
       <button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy || !!selectedSizeError" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button>
       <progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
+      <div v-if="uploadTranscode" class="transcode-guide"><p class="hint">{{ uploadTranscode.hint }}</p><div class="row"><label class="consent"><input v-model="transcodeShell" type="radio" value="bash">macOS / Linux 终端</label><label class="consent"><input v-model="transcodeShell" type="radio" value="powershell">Windows PowerShell</label></div><textarea ref="transcodeBox" :value="transcodeCommandText" readonly rows="5" aria-label="FFmpeg 一键转码命令" @focus="selectTranscodeText"></textarea><p><button type="button" class="secondary" @click="copyTranscodeCommand">复制转码命令</button> <span v-if="transcodeCopyState" class="hint" role="status">{{ transcodeCopyState }}</span></p></div>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" :readonly="!!localProject" maxlength="200" placeholder="例如：窗边布光" required>
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration" :disabled="!!localProject"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" :readonly="!!localProject" maxlength="200" placeholder="例如：阴天"></div></div>
       <label v-if="rerankConfigured" class="consent"><input v-model="useLocalModel" type="checkbox" :disabled="busy || analysisBusy || saving">允许本机模型服务重排候选</label><p v-if="rerankConfigured" class="hint">启用后会向本机模型服务发送候选原文及上下文；请先确认该服务没有转发到外部。后台执行器也须配置同一模型。</p>
@@ -1863,7 +1916,7 @@ async function submit() {
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>
       <div class="range-summary" aria-live="polite"><p v-if="selectedRange.startMs !== undefined && selectedRange.endMs !== undefined && selectedRange.durationMs !== undefined">{{ preciseClock(selectedRange.startMs) }} — {{ preciseClock(selectedRange.endMs) }} · {{ secondsText(selectedRange.durationMs) }} 秒</p><p v-if="selectedRange.message" :class="selectedRange.valid ? 'warning' : 'error'">{{ selectedRange.message }}</p><p v-if="selectedRange.outsideEdits" class="warning">{{ selectedRange.outsideEdits }} 条已修改字幕在片段范围外，本次保存不会包含。</p></div>
       <p v-if="keywordCheckState === 'checking'" class="hint" role="status">正在核对所选原文中的必含词…</p><p v-else-if="keywordCheckState === 'missing'" class="error" role="status">所选原文不包含必含词；修改字幕不能改变原声，请调整片段或先移除必含词。</p><div v-else-if="keywordCheckState === 'error'"><p class="warning" role="status">暂时无法核对必含词，请检查连接并重试。</p><button type="button" class="secondary" @click="checkSelectedKeyword">重试核对</button></div>
-      <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，渲染时可能换成多行并缩小字号，仍可能遮挡画面或难以阅读。请检查样片，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
+      <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><label for="caption-style">字幕样式</label><select id="caption-style" v-model="captionStyle"><option value="standard">标准白字（与原样式一致）</option><option value="bold">醒目加粗（大字号描边）</option><option value="minimal">轻量小字（半透明底条）</option></select><label for="highlight-words">关键词高亮（可选）</label><input id="highlight-words" v-model="highlightInput" maxlength="400" placeholder="用逗号分隔，如：阴天, 布光"><p class="hint">按字面匹配字幕文字中的关键词并以暖金色高亮，最多 20 个词、每词 20 字；字幕样式或高亮变更会随版本保存，旧版本还原时一并保留。外置 SRT 不含颜色标签。</p><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，渲染时可能换成多行并缩小字号，仍可能遮挡画面或难以阅读。请检查样片，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
     <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。新项目将在创建 7 天后撤销访问并进入清理。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !canSaveSelection" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
       <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
     </section>

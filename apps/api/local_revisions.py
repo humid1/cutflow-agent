@@ -212,12 +212,17 @@ class LocalRevisions:
 
     def save(self, project_id: str, intent: str, base_revision: int, first: str, last: str,
              overrides: list[dict], layout: str, request_key: str | None = None,
-             restored_from: int | None = None, owner_id: str | None = None) -> dict:
+             restored_from: int | None = None, owner_id: str | None = None,
+             style: str = 'standard', highlight_words: list[str] | None = None) -> dict:
         require_owner_or_legacy(owner_id)
         if request_key is not None and (not request_key.strip() or len(request_key) > 128):
             raise ValueError('Invalid request key')
         request = {'intent': intent, 'baseRevision': base_revision, 'first': first, 'last': last,
                    'overrides': overrides, 'layout': layout}
+        if style != 'standard':
+            request['style'] = style
+        if highlight_words:
+            request['highlightWords'] = highlight_words
         if restored_from is not None:
             request['restoredFromRevision'] = restored_from
         digest = hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True,
@@ -252,7 +257,7 @@ class LocalRevisions:
             sentences = [Sentence(s['id'], s['startMs'], s['endMs'], s['text'])
                          for s in json.loads(project['transcript'])]
             edit = build_edit(sentences, json.loads(project['cues']), project['duration_ms'],
-                              first, last, project['keyword'], overrides, layout)
+                              first, last, project['keyword'], overrides, layout, style, highlight_words)
             revision = base_revision + 1
             document = {'revision': revision, 'parentRevision': base_revision, 'intentId': intent, 'edit': edit}
             if restored_from is not None:
@@ -275,7 +280,8 @@ class LocalRevisions:
         edit = old['edit']
         return self.save(project_id, intent, base_revision, edit['source']['firstSentenceId'],
                          edit['source']['lastSentenceId'], edit['captionOverrides'], edit['layout'],
-                         request_key=request_key, restored_from=target_revision, owner_id=owner_id)
+                         request_key=request_key, restored_from=target_revision, owner_id=owner_id,
+                         style=edit.get('style', 'standard'), highlight_words=edit.get('highlightWords'))
 
     def list_revisions(self, project_id: str, limit: int = 20, offset: int = 0, owner_id: str | None = None) -> dict | None:
         require_owner_or_legacy(owner_id)

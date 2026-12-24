@@ -2,7 +2,7 @@
 
 检查日期：2026-12-23。范围：当前本机原型代码、自动测试、规划文档与各轮审计记录。本文是后续工作清单，不替代 [交付验收](07-delivery.md) 和已有专项记录。
 
-当前状态：自动回归 `315` 项通过，H5 构建通过；字幕排版、渲染配置版本校验（`portrait-v2`）、来源级登录限流与受信代理识别、外置 SRT 导出、转写热词提示与回退、按项目成本/存储用量报表均已完成。以下事项仍需实现或验证。
+当前状态：自动回归 `326` 项通过，H5 构建通过；字幕排版、字幕样式预设与关键词高亮（渲染配置版本 `portrait-v3`）、导入拒绝时的本地 FFmpeg 转码指引、来源级登录限流与受信代理识别、外置 SRT 导出、转写热词提示与回退、按项目成本/存储用量报表均已完成。以下事项仍需实现或验证。
 
 ## 优先级总览
 
@@ -52,7 +52,8 @@
 - 选定可合法分发的中文字体并固定字重/回退策略，记录字体许可；当前依赖系统字体回退，跨系统可能缺字。
 - 将估算字宽换行升级为更完整的 Unicode 字素簇与断行处理（组合字符、变体选择符、emoji ZWJ、区域旗帜、语言断词），并保留清晰的安全回退。
 - 补充字幕对比度、描边/安全区、多行高度、超长字幕、极小分辨率、真实背景和不同字体的视觉验收。
-- 建立渲染配置版本升级清单：任何影响成片像素、字体、字幕样式、编码参数或质检规则的改动都应提升 `render_version`，并验证旧样片/旧成片/混合执行器的兼容行为。
+- 建立渲染配置版本升级清单：任何影响成片像素、字体、字幕样式、编码参数或质检规则的改动都应提升 `render_version`，并验证旧样片/旧成片/混合执行器的兼容行为。已按此流程将 `RENDER_VERSION` 从 `portrait-v2` 升至 `portrait-v3`（新增 `style`/`highlightWords` 随版本文档保存与 `restore` 还原，旧文档回落 `standard` 无高亮，默认样式 ASS 与真实 FFmpeg 渲染帧和 `portrait-v2` 一致），旧样片标记 `renderVersionCompatible=false`、拒导返回 `PREVIEW_VERSION_MISMATCH`，重试旧任务自动切到 `portrait-v3`（`tests/test_style_presets.py` 覆盖）。混部多版本执行器长时间并发运行的线上演练仍待做。
+- 导入被拒时的自助恢复：已在 `CODEC_UNSUPPORTED`（含 HEVC/H.265 与带 HDR 标记的非 H.264 编码）、`HDR_UNSUPPORTED`、`DIMENSION_UNSUPPORTED`、`SIZE_UNSUPPORTED` 的 `422` 响应中附带本地 FFmpeg 一键转码命令（`ffmpegArgs` / `ffmpegCommand` / `powershellCommand` / `transcodeHint`，仅含 `input.mp4` 占位路径），H5 展示 macOS/Linux 与 PowerShell 可切换、可复制的命令框；已在开发机用真实 HEVC（含 `smpte2084` PQ 标记）实测返回命令产出文件通过 `inspect_metadata`，并用 `pwsh` 实调子进程验证 PowerShell 参数不拆分。服务端不做自动 HEVC 转码队列；用户需自行安装含 `zscale`/`tonemap` 的 FFmpeg。
 - 补充 H5 对 `renderVersionCompatible=false`、`PREVIEW_VERSION_MISMATCH` 和旧任务恢复提示的真实浏览器验证；`tests/e2e/h5_deep_link_smoke.py` 已用无头 Chromium 验证任务失败码 `RENDER_VERSION_MISMATCH`（“渲染器版本不匹配，请重新导出。”）、恢复旧成功样片时 `renderVersionCompatible=false`（“样片由旧版渲染配置生成，请重新生成。”）以及确认导出被拒 `PREVIEW_VERSION_MISMATCH`（“样片由旧版渲染配置生成，请重新生成并确认。”）三种提示，并同时验证了“下载当前版本字幕 (SRT)”按钮的真实下载与内容；仍需覆盖混合执行器并发场景与手机真机。
 
 ### 5. 语音识别与词级时间戳
@@ -79,7 +80,7 @@
 
 ### 8. H5 与交互体验
 
-- 评估是否将当前单页状态恢复升级为规划中的 `/new`、`/p/:id/...` 各阶段完整路径路由；当前已支持 `?project=` / `?analysis=` 查询参数与 `/p/<id>` / `/analysis/<id>` 路径别名深链及 URL 同步，并用本机无头 Chromium 验证了项目/分析深链、第 2 次尝试、已耗时、三种渲染版本不一致提示和外置 SRT 下载；仍需各阶段路径路由与手机真机验收。
+- 评估是否将当前单页状态恢复升级为规划中的 `/new`、`/p/:id/...` 各阶段完整路径路由；当前已支持 `?project=` / `?analysis=` 查询参数与 `/p/<id>` / `/analysis/<id>` 路径别名深链及 URL 同步，并用本机无头 Chromium 验证了项目/分析深链、第 2 次尝试、已耗时、三种渲染版本不一致提示、外置 SRT 下载、样式预设与关键词高亮校验以及真实 HEVC 文件上传被拒后的 FFmpeg 转码指引展示（共 8 项浏览器检查）；仍需各阶段路径路由与手机真机验收。
 - 补齐屏幕阅读器、键盘导航、焦点顺序、颜色对比度和禁用状态的全面无障碍检查；当前只验证了部分控件和颜色。
 - 在真机验证播放器自动播放被拒、音频失败提示、下载、后台暂停、页面恢复和低内存场景。
 - 验证跨标签页/外部工具修改会话、禁用 BroadcastChannel、长时间离线以及代理超时时的恢复行为。

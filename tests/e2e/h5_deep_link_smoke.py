@@ -104,6 +104,15 @@ def seed(root: Path):
     }
     assert jobs.finish(analysis, claim['token'], analysis_result)
 
+    # A real HEVC/H.265 file (SDR) to trigger import rejection and FFmpeg guidance in Chromium.
+    hevc_path = root / 'hevc-sample.mp4'
+    subprocess.run(['ffmpeg', '-v', 'error', '-y',
+                    '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=10:d=61',
+                    '-f', 'lavfi', '-i', 'sine=duration=61',
+                    '-c:v', 'libx265', '-preset', 'ultrafast',
+                    '-x265-params', 'pools=1:frame-threads=1:log-level=error', '-c:a', 'aac', str(hevc_path)],
+                   check=True, capture_output=True, timeout=120)
+
     def make_project_with_revision(key):
         p = revisions.create(sentences, cues, 60000, '阴天', request_key='smoke-' + key,
                              topic='窗边布光', target_sec=45, upload_id=upload)
@@ -131,7 +140,18 @@ def seed(root: Path):
     assert jobs.finish(up_preview, claim['token'], {
         'artifact': up_name, 'projectId': p_upgrade['id'], 'revision': 1, 'renderVersion': RENDER_VERSION})
 
+    # Separate clean preview for caption style/highlight checks (untouched by mismatch tests).
+    p_style, _, style_payload = make_project_with_revision('style-preview')
+    style_preview = jobs.create('preview', style_payload)
+    claim = jobs.claim(kind='preview')
+    assert claim and claim['id'] == style_preview
+    style_name = f"{style_preview}-{claim['token']}.mp4"
+    (root / 'artifacts' / style_name).write_bytes(b'style-preview-placeholder')
+    assert jobs.finish(style_preview, claim['token'], {
+        'artifact': style_name, 'projectId': p_style['id'], 'revision': 1, 'renderVersion': RENDER_VERSION})
+
     return {'project': project['id'], 'preview': preview, 'export': export, 'analysis': analysis,
+            'hevcPath': str(hevc_path), 'styleProject': p_style['id'],
             'staleProject': p_stale['id'], 'stalePreview': stale_preview,
             'upgradeProject': p_upgrade['id'], 'upgradePreview': up_preview}
 
@@ -245,6 +265,38 @@ def main() -> int:
                 page.get_by_text('样片由旧版渲染配置生成，请重新生成并确认。', exact=False).wait_for(timeout=15000)
                 assert not errors, errors
                 checks.append('preview_version_mismatch_on_export')
+                context.close()
+                # Style preset and keyword highlight round-trip through /edit/validate.
+                context, page, errors = open_page()
+                page.goto(f"{base}/?project={ids['styleProject']}", wait_until='domcontentloaded')
+                page.get_by_text('第 1 版样片已就绪。', exact=False).wait_for(timeout=15000)
+                page.locator('#caption-style').select_option('bold')
+                page.locator('#highlight-words').fill('布光, 柔和')
+                page.get_by_role('button', name='校验当前片段', exact=True).click()
+                page.get_by_text('校验通过 · ', exact=False).wait_for(timeout=15000)
+                # Editing style/highlight invalidates the current preview and disables export.
+                export_button = page.get_by_role('button', name='确认并导出', exact=True)
+                export_button.wait_for(timeout=15000)
+                assert export_button.is_disabled(), 'export should be disabled after unsaved style change'
+                assert not errors, errors
+                checks.append('caption_style_and_highlight_validation')
+                context.close()
+
+                # HEVC rejection shows local FFmpeg conversion guidance in a real browser.
+                context, page, errors = open_page()
+                page.on('dialog', lambda dialog: dialog.accept())
+                page.goto(base + '/', wait_until='domcontentloaded')
+                page.locator('#video-file').set_input_files(ids['hevcPath'])
+                page.get_by_text('上传素材到本地服务', exact=False).wait_for(timeout=15000)
+                page.locator('label.consent input[type="checkbox"]').first.check()
+                page.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                guide_box = page.get_by_label('FFmpeg 一键转码命令')
+                guide_box.wait_for(timeout=30000)
+                command_text = guide_box.input_value()
+                assert '-c:v libx264' in command_text and 'input.mp4' in command_text and 'cutflow-input.mp4' in command_text, command_text
+                page.get_by_text('请转为 H.264 视频和 AAC 音频后重试。', exact=False).wait_for(timeout=15000)
+                assert not errors, errors
+                checks.append('hevc_rejection_ffmpeg_guidance')
                 context.close()
                 browser.close()
         finally:

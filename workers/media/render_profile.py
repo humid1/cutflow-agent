@@ -2,4 +2,4 @@
 
 # Bump whenever rendered pixels or subtitle layout change so previews confirmed
 # under an older renderer cannot be reused for a newer export.
-RENDER_VERSION = 'portrait-v2'
+RENDER_VERSION = 'portrait-v3'

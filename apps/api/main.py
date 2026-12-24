@@ -25,7 +25,7 @@ from apps.api.guarded_media import GuardedMediaResponse
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 from apps.api.local_jobs import LocalJobs
-from workers.media.probe import probe as probe_media, MediaError
+from workers.media.probe import probe as probe_media, MediaError, media_error_detail
 from workers.media.render_profile import RENDER_VERSION
 from workers.media.revision_render import revision_srt
 
@@ -165,6 +165,8 @@ class EditRequest(BaseModel):
     lastSentenceId: str
     requiredKeyword: str = Field(default='', max_length=200)
     layout: str = 'contain'
+    style: str = Field(default='standard', max_length=20)
+    highlightWords: list[str] = Field(default_factory=list, max_length=20)
     sentences: list[TranscriptSentence] = Field(max_length=2000)
     cues: list[Caption] = Field(max_length=5000)
     captionOverrides: list[CaptionOverride] = Field(default_factory=list, max_length=5000)
@@ -193,6 +195,8 @@ class LocalRevisionRequest(BaseModel):
     firstSentenceId: str
     lastSentenceId: str
     layout: str = 'contain'
+    style: str = Field(default='standard', max_length=20)
+    highlightWords: list[str] = Field(default_factory=list, max_length=20)
     captionOverrides: list[CaptionOverride] = Field(default_factory=list, max_length=5000)
 
 
@@ -399,7 +403,8 @@ def validate_edit(request: EditRequest):
         sentences = [Sentence(s.id, s.startMs, s.endMs, s.text) for s in request.sentences]
         return build_edit(sentences, [cue.model_dump() for cue in request.cues], request.durationMs,
                           request.firstSentenceId, request.lastSentenceId, request.requiredKeyword,
-                          [override.model_dump() for override in request.captionOverrides], request.layout)
+                          [override.model_dump() for override in request.captionOverrides], request.layout,
+                          request.style, request.highlightWords)
     except EditError as exc:
         raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
     except ValueError as exc:
@@ -445,7 +450,7 @@ def create_local_project(http_request: Request, request: LocalProjectRequest, id
     except UploadError as exc:
         raise upload_http_error(exc) from exc
     except MediaError as exc:
-        raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
+        raise HTTPException(status_code=422, detail=media_error_detail(exc)) from exc
     except Conflict as exc:
         raise conflict_http_error(exc) from exc
     except ValueError as exc:
@@ -517,7 +522,8 @@ def save_local_revision(project_id: str, request: LocalRevisionRequest, http_req
         return revision_store().save(project_id, request.intentId, request.baseRevision,
                                      request.firstSentenceId, request.lastSentenceId,
                                      [cue.model_dump() for cue in request.captionOverrides], request.layout,
-                                     request_key=idempotency_key, owner_id=owner_of(http_request))
+                                     request_key=idempotency_key, owner_id=owner_of(http_request),
+                                     style=request.style, highlight_words=request.highlightWords)
     except Conflict as exc:
         raise conflict_http_error(exc) from exc
     except EditError as exc:
@@ -668,7 +674,7 @@ def finish_local_upload(upload_id: str, http_request: Request):
     except UploadError as exc:
         raise upload_http_error(exc) from exc
     except MediaError as exc:
-        raise HTTPException(status_code=422, detail={'code': exc.code, 'message': str(exc)}) from exc
+        raise HTTPException(status_code=422, detail=media_error_detail(exc)) from exc
 
 
 @app.delete('/api/local/uploads/{upload_id}', status_code=204)
