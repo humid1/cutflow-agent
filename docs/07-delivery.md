@@ -49,7 +49,7 @@ M0 首批任务按顺序为固定测试样片和句界真值、锁定清单样�
 
 真机范围为 iOS Safari、Android Chrome 各至少一台，以及桌面 Chrome。记录具体系统、浏览器版本和网络。微信内置浏览器作为兼容性观察项，受限时核对外部打开指引。单条记录至少包含用例 ID、样片代号、构建号、设备、配置摘要、预期、实测、证据位置、结论、复测人和日期。
 
-上述盲评、证据包、锚点、耗时和选段/去停顿离线对照已有本机辅助工具（`tests/evaluation/blind_eval.py`、`device_acceptance.py`、`anchor_bench.py`、`candidate_eval.py`、`pause_trim.py`），格式、命令与边界见 [第三批评测与证据核验工具](evaluation-toolkit.md)。这些工具只负责打包、核验和按本文口径计算指标，工具自测通过不代表本节验收目标已达成。
+上述盲评、证据包、锚点（含字幕锚点与 T11 旋转/VFR/原始音画偏移）、耗时（含模型常驻 20 次实测脚本 `latency_bench.py`）、句界绝对误差（`boundary_eval.py`）、人工节省与 8 阶段耗时分解（`human_metrics.py`）和选段/去停顿离线对照已有本机辅助工具（`tests/evaluation/`），格式、命令与边界见 [第三批评测与证据核验工具](evaluation-toolkit.md)。这些工具只负责打包、核验和按本文口径计算指标，工具自测通过不代表本节验收目标已达成。
 
 ## 4. 资源预算和放行
 

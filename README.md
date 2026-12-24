@@ -173,7 +173,7 @@ python tests/e2e/h5_deep_link_smoke.py
 
 可用 `tests/evaluation/cer.py` 和 `cer_batch.py` 在本机计算单样本或多样本字错率；参考稿应事先按统一规范整理，工具不会自动转换繁简体。命令、失败处理和样例见 [评测工具说明](docs/asr-evaluation.md)。
 
-针对验收计划中依赖外部条件的项目，另备有本机离线评测、证据核验与原型脚手架工具（`tests/evaluation/blind_eval.py`、`candidate_eval.py`、`device_acceptance.py`、`anchor_bench.py`、`pause_trim.py`），用于双人盲评打包/裁决计分、选段与重排机械代理对照、T01–T13 证据包完整性与 SHA-256 核验、闪帧/音频脉冲机械锚点与耗时统计以及离线半自动去停顿建议确认。**这些工具的自动化测试通过不代表真机验收、20 条授权口播盲评或听感验收已通过**，命令、数据格式与边界见 [第三批评测与证据核验工具](docs/evaluation-toolkit.md)。
+针对验收计划中依赖外部条件的项目，另备有本机离线评测、证据核验与原型脚手架工具（`tests/evaluation/` 下 `blind_eval.py`、`candidate_eval.py`、`device_acceptance.py`、`anchor_bench.py`、`pause_trim.py`、`boundary_eval.py`、`latency_bench.py`、`human_metrics.py`），用于双人盲评打包/裁决计分、选段与重排机械代理对照、T01–T13 证据包完整性与 SHA-256 核验、闪帧/音频脉冲/字幕锚点与 T11 旋转/VFR/原始音画偏移核对、模型常驻且禁用复用的 20 次耗时基准、句界绝对误差中位数与 P95、5 人配对人工节省与 8 阶段耗时分解，以及离线半自动去停顿建议确认。**这些工具的自动化测试或合成负载实测通过不代表真机验收、20 条授权口播盲评或听感验收已通过**，命令、数据格式与边界见 [第三批评测与证据核验工具](docs/evaluation-toolkit.md)。
 
 ## 当前限制
 

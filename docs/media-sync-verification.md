@@ -27,3 +27,11 @@
 2026-12-23 补充配置文件版本校验：当前渲染配置版本为 `portrait-v2`，它随样片/成片任务载荷和执行器结果传递，并参与复用去重与导出确认。旧执行器生成的结果不带当前版本，不会被复用或用于确认导出；新执行器不会处理缺少或不匹配版本的任务，重试旧任务时会切换到当前版本。版本校验只保证配置一致，不代表不同字体或真实素材的画面已通过视觉验收。
 
 2026-12-24 版本升级记录（`portrait-v2` → `portrait-v3`）：因新增字幕样式预设（`standard`/`bold`/`minimal`）与字面关键词高亮，按升级清单将 `RENDER_VERSION` 提升为 `portrait-v3`。`portrait-v2` 及更早样片/成片不再复用，`renderVersionCompatible=false`；旧版本导出确认返回 `409 PREVIEW_VERSION_MISMATCH`；旧任务重试写入 `portrait-v3`。旧存储文档无 `style`/`highlightWords` 字段时按 `standard` 无高亮渲染，默认样式无高亮的 ASS 文本与真实 FFmpeg 渲染 RGB 帧均与旧逻辑一致（`tests/test_style_presets.py` 像素比对通过）；高亮开启时渲染帧检出金色高亮像素且与普通白字帧不同。
+
+2026-12-24 人工字幕锚点与 T11 音画偏移保留专项核对（`tests/evaluation/anchor_bench.py` 扩展，`tests/test_anchor_subtitles_t11.py` 覆盖）：
+
+- **字幕锚点核对**：新增 `compare_srt_cues`（外置 SRT 逐条一对一核对）与 `compare_burned_captions`（将带字幕渲染片与同区间**无字幕干净参考渲染**做逐帧 `blend=difference` 差分检测字幕出现/消失区间，避免背景运动干扰）。在 50 s 合成源片（含 3 个闪帧/脉冲锚点）剪取 `[2000, 47000)`、含 3 段中文字幕（`style='bold'`）实测：外置 SRT 最大误差 0 ms；`preview`（540×960 补边）与 `export`（1080×1920 补边）的烧录字幕起止像素区间最大误差均为 0 ms（门槛 ≤100 ms）。人为把 SRT 整体后移 450 ms 时核对返回失败（`maxAbsErrorMs=450`）。
+- **原始音画偏移保留核对**：在测试之外另用 `itsoffset` 延迟 0.35 s 的素材验证生产 `render.py` 音频链（`atrim` → `asetpts` → `aresample=async=1:first_pts=0`），实测音频晚 0.35 s 时闪帧在成片 1.000 s、脉冲在 1.350 s（偏移保留 350.0 ms）；容器 `start_time=5 s` 与“音轨早于视频 0.4 s”两种组合实测偏移也均保留。说明生产音频链不会把延迟音轨强行前拉对齐。
+- **T11 旋转 + VFR + 原始音画偏移组合核对**：`make_t11_source` 生成带 `rotation` 显示矩阵、真实 VFR（保留丢帧后的原始 PTS 间隔）、音频相对闪帧偏移 ±350 / -220 ms 及红/绿/蓝方位标记的基准片，分别用生产 `render()` 以 `contain`（补边）与 `cover`（裁切）渲染 `preview` 与 `export`：4 组正例（`+350ms/rot90/contain`、`+350ms/rot90/cover`、`-220ms/rot270/contain`、`0ms/rot0` 非 VFR）的 `mechanicalPass` 均为 `true`（闪帧误差 0 ms、时长误差 0 ms、音画偏移误差 0 ms、双版差 0 帧，向量夹角方向检查通过）。两组负例验证敏感性：输出画面多做一次 `transpose` 旋转（方向错 90°）判 `False`（方向项失败）；素材无音画偏移但按 `expected_av_offset_ms=350` 核对判 `False`（`avSkew` 项失败）。
+- **末尾脉冲裁切配对边界**：单测 `test_t11_last_pulse_trimmed_out_keeps_flash_pulse_alignment` 验证当最后一个闪帧（源 46.0 s）在剪辑区间 `[2000, 47000)` 内、但其 +1500 ms 延迟脉冲（源 47.5 s）落在区间外被剪掉时，闪帧检查仍覆盖全部 4 个区间内核验锚点、脉冲与音画偏移检查按源锚点索引配对剩余 3 对（不会把后续闪帧与错位脉冲 zip 在一起），`mechanicalPass=True`。
+- **边界**：以上均为本机合成基准片在开发机 FFmpeg 9.0 下的机械处理验证，覆盖 `render.py` 本身，**尚未在 iOS Safari / Android Chrome 真机上完成 T11 的上传、选段、审片与下载核验，也不证明真机拍摄的可变帧率/杜比视界/防抖素材表现**。正式 T11 仍需真机证据包（`device_acceptance.py`）。

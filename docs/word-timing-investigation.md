@@ -71,6 +71,32 @@
 
 逐样本输出包含状态和编号。音频不可用、标注无效、识别异常、无识别片段或比较异常时，输出通用错误码，不将该样本的局部误差加入统计；默认在首个失败后停止。指定 `--continue-on-error` 可继续处理其余样本，但只要有失败，进程仍以非零状态退出。汇总中的 `requested_samples`、`successful_samples`、`failed_samples` 和 `not_attempted_samples` 分别标明请求、成功、失败及尚未尝试的样本数量；词条指标仅来自成功样本。标注 JSON 无法解析、模型初始化失败等批次级错误会直接终止，不能保证输出汇总。
 
+## 自动声学参考的句界/切点误差诊断与停顿打分失效观察（2026-12-24）
+
+本节为**诊断性观察，不是人工句界真值验收**：参考区间由 `silencedetect=noise=-40dB:d=0.35` 从音频自动提取非静音段得到（非人耳/人工标注），工具 `tests/evaluation/boundary_eval.py` 对此类输入固定输出 `truthSource='audio-silence-auto'`、`humanVerified=false`、`officialEligible=false`。
+
+输入为已有的 `output/commonvoice/combined.wav`（12 条 CC0 普通话短句拼接、约 38.0 s，非自然连续口播）与现有分析结果 `output/commonvoice-analysis.json`（此前生成的 tiny 模型转写，12 个 segment）。复现命令：
+
+```powershell
+.venv/Scripts/python tests/evaluation/boundary_eval.py from-audio `
+  --audio output/commonvoice/combined.wav --hypothesis output/commonvoice-analysis.json
+```
+
+实测结果：
+
+| 指标 | 样本数 | 中位数 | P95（升序第 ceil(0.95N) 个） | 最小–最大 |
+| --- | ---: | ---: | ---: | ---: |
+| 配对句 `startMs` 绝对误差 | 12 | 420.0 ms | 943.0 ms | 118–943 ms |
+| 配对句 `endMs` 绝对误差 | 12 | 828.5 ms | 1130.0 ms | 561–1130 ms |
+| 相邻句中点切点绝对误差（在全部 11 个内部切点均找到对应切点） | 11 / 11 | 230.0 ms | 502.0 ms | 20–502 ms |
+
+直接观察到的结构现象与影响（比上表误差数字更值得后续验证）：
+
+1. **Whisper segment 时间戳首尾严格相接，吞掉句间静音。** 上述转写中 `s1` 为 `500–3580 ms`、`s2` 为 `3580–6900 ms`、`s3` 为 `6900–10740 ms`，相邻句之间 `endMs == startMs`；但声学非静音区间实际在 `882–2848 ms`、`4523–6318 ms`……中间存在 0.6–1.2 s 的静音。句尾绝对误差中位数 828.5 ms 主要来自这部分被并入上一句尾部的停顿。
+2. **规则排序的“切点停顿质量”项在当前转写形态下恒为 0。** `packages/planner/planner.py` 计算 `before = start - sentences[left - 1].end_ms` 与 `after = sentences[right + 1].start_ms - end` 作为 `pause = min(1, max(0, before)/500, max(0, after)/500)`（权重 0.10，设计见 [Agent 规划](04-agent.md)）。当转写句两两首尾相接时，`before` 与 `after` 对内部句界恒为 `0`（仅首句前或末句后例外），因此这 0.10 权重在常规分析输出上**不起区分作用**，切点倾向于切在停顿结束处而非静音中段。
+3. **选段区间与字幕 cue 继承了被拉长的句边界。** `planner.select` 的 `inMs/outMs` 与 `edit.build_edit` 的首尾句时间直接取 `start_ms` / `end_ms`。在句尾吞掉约 0.6–1.1 s 停顿的情况下，导出片段开头/结尾可能带入邻句尾音或长停顿，硬字幕与外置 SRT 的显示区间也会覆盖这段静音。这不改变时间映射的机械一致性（`render` 与 `srt` 同源，渲染锚点误差实测仍为 0 ms），但影响听感节奏与字幕出现时机。
+4. **处理边界（不擅自改生产行为）**：本次没有修改 `transcribe.py`、`planner.py` 或字幕映射逻辑——因为按静音收紧句界会改变字幕 `cues` 区间、触碰 `transcript` 与 `cues` 的同源契约与现有测试预期，且句首内收若过早可能切掉轻声辅音（例如首句 `silence_end` 882 ms 而 Whisper 给 500 ms，哪一端更接近人声起点需人工复听授权语料判断）。按 [词级时间戳调研](#下一步与三轮自查) 的原则，先用 `boundary_eval.py` 在授权口播的人工句界真值上对比“原始 segment 时间”与“声学收紧/词时间戳收紧”两种候选规则的中位数、P95 与误切风险，再决定是否改动生产。
+
 ## 下一步与三轮自查
 
 1. **需求**：需要授权的自然连续口播及人工句界真值，先统计多句片段比例和可用切点；公开短句拼接不能代替该样本。

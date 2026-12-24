@@ -46,7 +46,7 @@
 
 句界探索：[词级时间戳可行性检查](word-timing-investigation.md)。
 
-评测工具：[转写字错率单样本与多样本计算](asr-evaluation.md)。
+评测工具：[转写字错率单样本与多样本计算](asr-evaluation.md)；[第三批评测、证据核验与人工计时工具](evaluation-toolkit.md)。
 
 ## 立项时优先验证
 
