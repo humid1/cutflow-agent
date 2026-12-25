@@ -744,6 +744,11 @@ def current_render_artifact(job):
     return path
 
 
+def preserve_incompatible_render(job):
+    """Keep readable historical media available without reusing it as current."""
+    return local_media_path(job) is not None and job['result'].get('renderVersion') != RENDER_VERSION
+
+
 def require_current_preview(preview, project_id: str, revision: int):
     if (not preview or preview['kind'] != 'preview' or preview['state'] != 'SUCCEEDED'
             or not isinstance(preview['result'], dict) or preview['result'].get('projectId') != project_id
@@ -827,7 +832,7 @@ def retry_local_job(job_id: str, request: LocalRetryRequest, http_request: Reque
                 return store.retry(job_id, idempotency_key, original, owner, dedupe_key=dedupe,
                                    reusable=lambda job: current_render_artifact(job) is not None,
                                    request_context=context, next_payload=next_payload,
-                                   trace_id=trace_id_of(http_request))
+                                   trace_id=trace_id_of(http_request), preserve_unusable=preserve_incompatible_render)
             retry_id = revision_store().with_current_revision(project_id, intent, revision, retry_render, owner)
         else:
             raise ValueError('INVALID_JOB')
@@ -853,7 +858,7 @@ def create_local_preview(project_id: str, request: LocalPreviewRequest, http_req
                                       'renderVersion': RENDER_VERSION},
                                       idempotency_key, f'preview:{project_id}:{request.revision}:{RENDER_VERSION}',
                                       reusable=lambda job: current_render_artifact(job) is not None, owner_id=owner,
-                                      trace_id=trace_id_of(http_request))
+                                      trace_id=trace_id_of(http_request), preserve_unusable=preserve_incompatible_render)
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
         raise conflict_http_error(exc) from exc
@@ -880,7 +885,7 @@ def create_local_export(project_id: str, request: LocalExportRequest, http_reque
                        'source': str(source), 'document': revision, 'renderVersion': RENDER_VERSION}
             return job_store().create('export', payload, idempotency_key, f'export:{project_id}:{request.revision}:{RENDER_VERSION}',
                                       reusable=lambda job: current_render_artifact(job) is not None, owner_id=owner,
-                                      trace_id=trace_id_of(http_request))
+                                      trace_id=trace_id_of(http_request), preserve_unusable=preserve_incompatible_render)
         return {'jobId': revision_store().with_current_revision(project_id, request.intentId, request.revision, create_job, owner)}
     except Conflict as exc:
         raise conflict_http_error(exc) from exc

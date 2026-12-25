@@ -32,9 +32,13 @@
 
 字幕排版：[长字幕换行三轮自查](audits/09-caption-layout.md)。
 
+渲染交付：[版本混部与字幕一致性三轮自查](audits/10-render-delivery.md)。
+
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
 后续完善：[后续完善与新增功能盘点](remaining-improvements.md)。
+
+迭代规划：[后续里程碑、验收与三轮自查](next-iteration-plan.md)。
 
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 

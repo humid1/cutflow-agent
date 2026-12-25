@@ -6,6 +6,8 @@ CutFlow helps creators find a continuous clip in a Chinese spoken video, review 
 
 ## What works today
 
+When a recovered export uses an older render profile and its file remains accessible, the page labels it as historical and allows playback or download. An older preview cannot confirm an export under the current profile. Project recovery shows current associated jobs, not a complete historical export list. The scope of upgrade and caption checks is documented in [the render delivery review](docs/audits/10-render-delivery.md) (Chinese).
+
 - See file size and available duration after selecting a video, with an immediate 1 GiB size check. Resume an interrupted upload by selecting the same file again.
 - Enter a timestamped transcript, or configure a local faster-whisper model and submit a background transcription job. Transcription passes the required phrase and topic as `hotwords` hints (falling back once to plain decoding on decoder failure or pathological repetition). Find candidates by topic, target duration and an optional required phrase, or select a continuous range manually. Conspicuous repetition in an automatic transcript triggers a listening warning without rewriting the source text; manual edits are not checked again automatically.
 - When a required phrase is absent, show up to three source sentences with a one-character difference as listening clues. A manual range is checked before saving, then validated again against the stored transcript on the server; caption edits and similar clues cannot satisfy the required phrase.

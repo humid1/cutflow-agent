@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,21 @@ def populate_bundle(root: Path):
 
 
 class DeviceAcceptanceTest(unittest.TestCase):
+    def test_redirected_json_and_errors_are_utf8_under_legacy_codepage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / '中文资料'
+            env = {**os.environ, 'PYTHONIOENCODING': 'cp1252'}
+            created = subprocess.run([sys.executable, str(EVALUATION / 'device_acceptance.py'), 'init',
+                                      '--bundle-dir', str(root), '--build', '版本一'], capture_output=True, env=env)
+            self.assertEqual(created.returncode, 0, created.stderr.decode('utf-8', errors='strict'))
+            output = json.loads(created.stdout.decode('utf-8', errors='strict'))
+            self.assertIn('中文资料', output['manifest'])
+            missing = subprocess.run([sys.executable, str(EVALUATION / 'device_acceptance.py'), 'add-record',
+                                      '--bundle-dir', str(root), '--case-id', 'T01', '--record',
+                                      str(root / '缺少.json')], capture_output=True, env=env)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('缺少.json', missing.stderr.decode('utf-8', errors='strict'))
+
     def test_empty_template_never_passes_and_complete_bundle_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'bundle'
@@ -52,16 +68,25 @@ class DeviceAcceptanceTest(unittest.TestCase):
             empty = device_acceptance.verify_bundle(root)
             self.assertFalse(empty['all13CasesAccepted'])
             self.assertEqual(empty['acceptedCount'], 0)
+            env = {**os.environ, 'PYTHONIOENCODING': 'cp1252'}
             proc = subprocess.run([sys.executable, str(EVALUATION / 'device_acceptance.py'), 'verify',
-                                   '--bundle-dir', str(root)], capture_output=True, text=True, encoding='utf-8')
+                                   '--bundle-dir', str(root)], capture_output=True, env=env)
             self.assertEqual(proc.returncode, 1)
+            failed_report = json.loads(proc.stdout.decode('utf-8', errors='strict'))
+            self.assertFalse(failed_report['all13CasesAccepted'])
+            self.assertIn('脚本只核验', failed_report['scopeNotice'])
+            self.assertEqual(proc.stderr, b'')
 
             populate_bundle(root)
             passed = device_acceptance.verify_bundle(root)
             self.assertTrue(passed['all13CasesAccepted'], passed)
             proc2 = subprocess.run([sys.executable, str(EVALUATION / 'device_acceptance.py'), 'verify',
-                                    '--bundle-dir', str(root)], capture_output=True, text=True, encoding='utf-8')
-            self.assertEqual(proc2.returncode, 0, proc2.stdout)
+                                    '--bundle-dir', str(root)], capture_output=True, env=env)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            passed_report = json.loads(proc2.stdout.decode('utf-8', errors='strict'))
+            self.assertTrue(passed_report['all13CasesAccepted'])
+            self.assertIn('脚本只核验', passed_report['scopeNotice'])
+            self.assertEqual(proc2.stderr, b'')
 
     def test_tampered_evidence_or_desktop_only_mobile_case_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

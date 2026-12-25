@@ -669,8 +669,9 @@ class ApiTest(unittest.TestCase):
                 replacement = second.json()['jobId']
                 self.assertNotEqual(replacement, job_id)
                 stale = api.app.state.jobs.get(job_id)
-                self.assertEqual(stale['state'], 'FAILED')
-                self.assertEqual(stale['result'], {'stage': 'artifact_missing'})
+                self.assertEqual(stale['state'], 'SUCCEEDED')
+                self.assertEqual(stale['result']['artifact'], name)
+                self.assertEqual(self.client.get(f'/api/local/jobs/{job_id}/media').content, b'preview')
                 claim = api.app.state.jobs.claim(kind='preview')
                 self.assertEqual(claim['id'], replacement)
                 preview_name = f"{replacement}-{claim['token']}.mp4"
@@ -698,7 +699,8 @@ class ApiTest(unittest.TestCase):
                                                  headers={'Idempotency-Key': 'export-two'})
                 self.assertEqual(second_export.status_code, 202)
                 self.assertNotEqual(second_export.json()['jobId'], export_id)
-                self.assertEqual(api.app.state.jobs.get(export_id)['result'], {'stage': 'artifact_missing'})
+                self.assertEqual(api.app.state.jobs.get(export_id)['state'], 'SUCCEEDED')
+                self.assertEqual(self.client.get(f'/api/local/jobs/{export_id}/media').content, b'export')
             finally:
                 api.app.state.uploads = api.app.state.revisions = api.app.state.jobs = api.app.state.artifact_dir = None
 

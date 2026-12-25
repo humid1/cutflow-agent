@@ -129,6 +129,13 @@ def seed(root: Path):
     (root / 'artifacts' / stale_name).write_bytes(b'old-preview-placeholder')
     assert jobs.finish(stale_preview, claim['token'], {
         'artifact': stale_name, 'projectId': p_stale['id'], 'revision': 1, 'renderVersion': 'portrait-v1'})
+    stale_export = jobs.create('export', stale_payload)
+    claim = jobs.claim(kind='export')
+    assert claim and claim['id'] == stale_export
+    stale_export_name = f"{stale_export}-{claim['token']}.mp4"
+    (root / 'artifacts' / stale_export_name).write_bytes(b'old-export-placeholder')
+    assert jobs.finish(stale_export, claim['token'], {
+        'artifact': stale_export_name, 'projectId': p_stale['id'], 'revision': 1, 'renderVersion': 'portrait-v1'})
 
     # Initially current preview; upgraded to an old renderVersion after page load to test PREVIEW_VERSION_MISMATCH.
     p_upgrade, _, up_payload = make_project_with_revision('upgrade-preview')
@@ -234,8 +241,11 @@ def main() -> int:
                 context, page, errors = open_page()
                 page.goto(f"{base}/?project={ids['staleProject']}", wait_until='domcontentloaded')
                 page.get_by_text('样片由旧版渲染配置生成，请重新生成。', exact=False).wait_for(timeout=15000)
+                page.get_by_text('成片使用旧版渲染配置，可查看和下载', exact=False).wait_for(timeout=15000)
+                page.get_by_role('link', name='下载第 1 版成片').wait_for(timeout=15000)
+                assert page.get_by_role('button', name='确认并导出', exact=True).is_disabled()
                 assert not errors, errors
-                checks.append('stale_preview_incompatible_banner')
+                checks.append('stale_preview_blocked_historical_export_available')
                 context.close()
 
                 # PREVIEW_VERSION_MISMATCH when confirming export after renderer upgrade.

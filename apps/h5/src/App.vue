@@ -1281,13 +1281,13 @@ async function pollExport(jobId: string, generation: number, revision: number) {
     if (generation !== exportGeneration) return
     exportJobStatus.value = job.state
     if (job.state === 'SUCCEEDED') {
-      if (job.renderVersionCompatible === false) {
-        exportReady.value = false; exportState.value = '成片由旧版渲染配置生成，请重新导出。'; return
-      }
+      const historical = job.renderVersionCompatible === false
       const media = await apiFetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
       if (generation !== exportGeneration) return
       if (!media.ok) { exportReady.value = false; exportState.value = '成片文件无法读取，请重新导出。'; return }
-      exportReady.value = true; exportState.value = `第 ${revision} 版导出完成。`; return
+      exportReady.value = true
+      exportState.value = historical ? `第 ${revision} 版成片使用旧版渲染配置，可查看和下载；如需新配置，请重新生成样片并导出。` : `第 ${revision} 版导出完成。`
+      return
     }
     if (job.state === 'FAILED' || job.state === 'CANCELLED') {
       exportReady.value = false

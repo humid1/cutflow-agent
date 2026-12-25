@@ -139,7 +139,13 @@ class LocalJobsTest(unittest.TestCase):
         done = self.jobs.get(job)
         self.assertIsNotNone(done['finishedAt'])
         self.assertEqual(done['elapsedSeconds'], done['finishedAt'] - done['createdAt'])
-        self.assertEqual(done['createdAt'] + 10, done['finishedAt'])
+        self.assertGreaterEqual(done['elapsedSeconds'], 10)
+        # Pin both timestamps for the exact arithmetic check; finishing can
+        # legitimately cross a real clock-second boundary after the update above.
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET created=1000, finished_at=1010 WHERE id=?', (job,))
+        fixed = self.jobs.get(job)
+        self.assertEqual((fixed['createdAt'], fixed['finishedAt'], fixed['elapsedSeconds']), (1000, 1010, 10))
 
     def test_retry_can_upgrade_payload_and_checks_dedupe_against_successor(self):
         owner, project = 'a' * 32, 'c' * 32
@@ -225,6 +231,24 @@ class LocalJobsTest(unittest.TestCase):
         self.assertNotEqual(old, replacements[0])
         self.assertEqual(self.jobs.get(old)['result']['stage'], 'artifact_missing')
         self.assertEqual(self.jobs.create('export', {}, 'original', 'same', reusable=lambda job: False), old)
+
+    def test_retry_preserves_unusable_history_and_waits_for_execution_exit(self):
+        original = self.jobs.create('preview', {'version': 3})
+        self.assertTrue(self.jobs.cancel(original))
+        historical = self.jobs.create('preview', {'version': 3}, dedupe_key='same')
+        claim = self.jobs.claim(kind='preview')
+        self.assertEqual(claim['id'], historical)
+        self.assertTrue(self.jobs.finish(historical, claim['token'], {'version': 2, 'artifact': 'old'}))
+        options = {'dedupe_key': 'same', 'reusable': lambda job: False,
+                   'preserve_unusable': lambda job: job['result']['version'] == 2}
+        expected = self.jobs.retry_source(original)
+        with self.assertRaisesRegex(ValueError, 'EXECUTION_NOT_STOPPED'):
+            self.jobs.retry(original, 'retry', expected, **options)
+        self.assertTrue(self.jobs.acknowledge_stopped(historical, claim['token']))
+        successor = self.jobs.retry(original, 'retry', expected, **options)
+        self.assertNotIn(successor, (original, historical))
+        self.assertEqual(self.jobs.get(historical)['result'], {'version': 2, 'artifact': 'old'})
+        self.assertEqual(self.jobs.get(historical)['state'], 'SUCCEEDED')
 
     def test_expired_lease_cannot_renew_or_commit(self):
         job_id = self.jobs.create('preview', {})

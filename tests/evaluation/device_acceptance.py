@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -207,6 +208,12 @@ def add_record_to_case(bundle_dir: Path, case_id: str, record_file: Path) -> Pat
 
 
 def main() -> None:
+    # JSON and diagnostics sent to a pipe or redirected file have a stable UTF-8
+    # contract even when Windows uses a legacy system code page. Keep the
+    # terminal's configured encoding when writing directly to an interactive TTY.
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty() and hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='strict')
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
 

@@ -115,6 +115,8 @@
 
 ## 3. 真机验收证据包核验：`device_acceptance.py`
 
+该命令在标准输出或错误输出被重定向时使用 UTF-8；交互式终端保留终端自身编码。将 JSON 交给其他程序时应按 UTF-8 解码，并检查退出码及报告内容。
+
 按 `docs/07-delivery.md` 第 2 节管理 T01–T13 证据目录：
 
 - `init` 生成 `acceptance_manifest.json` 与 `evidence/` 目录。默认平台要求：`T01`、`T02`、`T05`、`T07`、`T08`、`T11`、`T12` 必须有 `ios-safari` 与 `android-chrome` 记录；`T13`（桌面上传、手机登录审片）额外要求 `desktop-chrome`；其余用例默认要求 `desktop-chrome` 记录，也可自行补充移动端记录。微信内置浏览器 `wechat-webview` 作为允许的观察项，不替代上述必需平台。

@@ -84,7 +84,8 @@ class LocalJobs:
             db.close()
 
     def create(self, kind: str, payload: dict, request_key: str | None = None, dedupe_key: str | None = None,
-               reusable=None, owner_id: str | None = None, trace_id: str | None = None) -> str:
+               reusable=None, owner_id: str | None = None, trace_id: str | None = None,
+               preserve_unusable=None) -> str:
         if kind not in ('analyze', 'preview', 'export'):
             raise ValueError('Unsupported job type')
         require_owner_or_legacy(owner_id)
@@ -103,8 +104,9 @@ class LocalJobs:
                     job = dict(row)
                     job['result'] = json.loads(job['result']) if job['result'] else None
                     if not reusable(job):
-                        db.execute("UPDATE jobs SET state='FAILED', stage='failed', result=? WHERE id=? AND state='SUCCEEDED'",
-                                   (json.dumps({'stage': 'artifact_missing'}), row['id']))
+                        if preserve_unusable is None or not preserve_unusable(job):
+                            db.execute("UPDATE jobs SET state='FAILED', stage='failed', result=? WHERE id=? AND state='SUCCEEDED'",
+                                       (json.dumps({'stage': 'artifact_missing'}), row['id']))
                         return False
                 return bool(row and row['state'] in ('QUEUED', 'RUNNING', 'SUCCEEDED'))
             if request_key is not None:
@@ -150,7 +152,7 @@ class LocalJobs:
 
     def retry(self, job_id: str, request_key: str, expected: dict, owner_id: str | None = None,
               dedupe_key: str | None = None, reusable=None, request_context: dict | None = None,
-              next_payload: dict | None = None, trace_id: str | None = None) -> str:
+              next_payload: dict | None = None, trace_id: str | None = None, preserve_unusable=None) -> str:
         """Create one successor for a terminal, fully stopped job under the job write lock."""
         require_owner_or_legacy(owner_id)
         validate_trace_id(trace_id)
@@ -214,8 +216,9 @@ class LocalJobs:
                     if existing['state'] != 'SUCCEEDED' or (reusable is not None and reusable(candidate)):
                         retry_id = existing['id']
                     else:
-                        db.execute("UPDATE jobs SET state='FAILED', stage='failed', result=? WHERE id=? AND state='SUCCEEDED'",
-                                   (json.dumps({'stage': 'artifact_missing'}), existing['id']))
+                        if preserve_unusable is None or not preserve_unusable(candidate):
+                            db.execute("UPDATE jobs SET state='FAILED', stage='failed', result=? WHERE id=? AND state='SUCCEEDED'",
+                                       (json.dumps({'stage': 'artifact_missing'}), existing['id']))
                 if existing is not None and retry_id is None:
                     require_stopped(db, existing['id'])
             if retry_id is None:
