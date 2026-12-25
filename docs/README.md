@@ -34,6 +34,8 @@
 
 渲染交付：[版本混部与字幕一致性三轮自查](audits/10-render-delivery.md)。
 
+数据安全：[本机数据安全与异常恢复三轮自查](audits/11-local-recovery.md)。
+
 实现进展：[项目生命周期基础与删除入口阻断项](project-lifecycle-implementation.md)。
 
 后续完善：[后续完善与新增功能盘点](remaining-improvements.md)。

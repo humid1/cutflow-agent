@@ -73,6 +73,8 @@ After cleanup, verify known local residuals and compact SQLite databases once th
 .venv/Scripts/python workers/media/storage_admin.py compact (Join-Path $work 'projects.sqlite') (Join-Path $work 'jobs.sqlite') (Join-Path $work 'uploads/uploads.sqlite') --confirm
 ```
 
+`verify-project` reports `knownDataCleared` as `false` when residuals are found, `null` when evidence is incomplete or ownership cannot be established, and `true` only when its supported checks are complete and clear. `checkedDataClear` covers only checks actually performed; inspect `unverifiedChecks` and active shared-upload references. Cleanup removes the original project-to-upload link, so routine cleanup currently yields `null` when no other residuals are found. Add `--require-clear` for a nonzero exit on either `false` or `null`; it currently exits nonzero even after routine cleanup. Redirected output is UTF-8; existing consumers must handle the nullable field. Neither the report nor its exit code proves physical erasure.
+
 Use the read-only job report to summarize task kinds, states, stages, duration distributions and desensitized failure reasons without printing media, transcript text, captions or internal paths:
 
 ```powershell

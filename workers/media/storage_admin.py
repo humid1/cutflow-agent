@@ -5,7 +5,14 @@ import argparse
 import json
 import re
 import sqlite3
+import sys
+from contextlib import closing
 from pathlib import Path
+
+if __package__:
+    from .artifact_cleanup import FINAL, TEMP, ANALYSIS
+else:
+    from artifact_cleanup import FINAL, TEMP, ANALYSIS
 
 SIDECARS = ('-wal', '-shm', '-journal')
 PROJECT_ID = re.compile(r'^[0-9a-f]{32}$')
@@ -14,19 +21,21 @@ PROJECT_ID = re.compile(r'^[0-9a-f]{32}$')
 def _open_readonly(database: Path) -> sqlite3.Connection:
     if not database.is_file():
         raise ValueError('DATABASE_NOT_FOUND')
-    db = sqlite3.connect(database, timeout=10)
+    db = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
     db.row_factory = sqlite3.Row
     return db
 
 
 def _json_present(value: object) -> bool:
     if not isinstance(value, str) or not value:
-        return False
+        return True
     try:
         parsed = json.loads(value)
     except (TypeError, ValueError):
         return True
-    return bool(parsed)
+    # These columns are expected to contain arrays; malformed or different
+    # JSON types cannot be treated as proof that the original data was scrubbed.
+    return not isinstance(parsed, list) or bool(parsed)
 
 
 def _sidecars(databases: list[Path]) -> list[dict]:
@@ -35,10 +44,14 @@ def _sidecars(databases: list[Path]) -> list[dict]:
     for database in databases:
         for suffix in SIDECARS:
             path = Path(str(database) + suffix)
-            if path in seen or not path.exists():
+            if path in seen:
+                continue
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
                 continue
             seen.add(path)
-            found.append({'path': path.name, 'sizeBytes': path.stat().st_size})
+            found.append({'path': path.name, 'sizeBytes': metadata.st_size})
     return found
 
 
@@ -49,8 +62,8 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
         raise ValueError('INVALID_PROJECT')
     if upload_id is not None and (not isinstance(upload_id, str) or not PROJECT_ID.fullmatch(upload_id)):
         raise ValueError('INVALID_UPLOAD')
-    with _open_readonly(projects_db) as db:
-        project = db.execute('SELECT lifecycle_state, scrubbed_at, topic, transcript, cues '
+    with closing(_open_readonly(projects_db)) as db:
+        project = db.execute('SELECT lifecycle_state, scrubbed_at, topic, keyword, intent_id, duration_ms, transcript, cues, upload_id '
                              'FROM projects WHERE id=?', (project_id,)).fetchone()
         counts = {
             'revisions': db.execute('SELECT count(*) FROM revisions WHERE project_id=?', (project_id,)).fetchone()[0],
@@ -58,34 +71,96 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
             'intentRequests': db.execute('SELECT count(*) FROM intent_requests WHERE project_id=?', (project_id,)).fetchone()[0],
             'revisionRequests': db.execute('SELECT count(*) FROM revision_requests WHERE project_id=?', (project_id,)).fetchone()[0],
         }
+        active_upload_references = (db.execute(
+            "SELECT count(*) FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE'", (upload_id,)).fetchone()[0]
+            if upload_id is not None else None)
     project_report = {
         'exists': project is not None,
         'lifecycleState': project['lifecycle_state'] if project else None,
         'scrubbed': bool(project and project['scrubbed_at'] is not None),
         'hasTopic': bool(project and project['topic']),
+        'hasKeyword': bool(project and project['keyword']),
+        'hasIntentId': bool(project and project['intent_id']),
+        'hasUploadReference': bool(project and project['upload_id']),
+        'hasDuration': bool(project and project['duration_ms']),
         'hasTranscript': bool(project and _json_present(project['transcript'])),
         'hasCues': bool(project and _json_present(project['cues'])),
         **counts,
     }
     residuals = []
-    if project is not None and (not project_report['scrubbed'] or project_report['hasTopic']
+    unverified = []
+    if project is None:
+        unverified.append('project_not_found')
+    elif project['upload_id'] is None:
+        # Scrubbing clears this link, so an operator-provided upload ID cannot
+        # independently prove that it belonged to this project.
+        unverified.append('original_upload_association_unknown')
+    elif upload_id is None:
+        unverified.append('upload_id_not_provided')
+    elif project['upload_id'] != upload_id:
+        unverified.append('upload_id_does_not_match_project')
+    if active_upload_references:
+        unverified.append('upload_has_active_project_references')
+    if project is not None and (project_report['lifecycleState'] != 'DELETING' or not project_report['scrubbed'] or project_report['hasTopic']
+                                or project_report['hasKeyword'] or project_report['hasIntentId']
+                                or project_report['hasUploadReference'] or project_report['hasDuration']
                                 or project_report['hasTranscript'] or project_report['hasCues']
                                 or any(counts.values())):
         residuals.append('project_data')
 
-    jobs_report = {'checked': False, 'count': 0, 'executions': 0, 'retryLinks': 0, 'requestRows': 0,
-                   'dedupeRows': 0, 'artifacts': []}
+    jobs_report = {'checked': False, 'count': 0, 'uploadJobCount': 0, 'executions': 0, 'retryLinks': 0, 'requestRows': 0,
+                   'dedupeRows': 0, 'artifacts': [], 'unattributedArtifactCount': 0, 'unrecognizedEntryCount': 0,
+                   'unattributableJobCount': 0, 'orphanRelationCount': 0}
     job_ids = []
+    all_job_ids = set()
     if jobs_db is not None:
-        with _open_readonly(jobs_db) as db:
+        with closing(_open_readonly(jobs_db)) as db:
             rows = db.execute(
                 "SELECT id FROM jobs WHERE "
                 "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.projectId') END=? OR "
-                "CASE WHEN json_valid(result) THEN json_extract(result, '$.projectId') END=?",
-                (project_id, project_id)).fetchall()
+                "CASE WHEN json_valid(result) THEN json_extract(result, '$.projectId') END=? OR "
+                "(? IS NOT NULL AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.uploadId') END=?)",
+                (project_id, project_id, upload_id, upload_id)).fetchall()
             job_ids = [row['id'] for row in rows]
             jobs_report['checked'] = True
             jobs_report['count'] = len(job_ids)
+            if upload_id is not None:
+                jobs_report['uploadJobCount'] = db.execute(
+                    "SELECT count(*) FROM jobs WHERE CASE WHEN json_valid(payload) THEN json_extract(payload, '$.uploadId') END=?",
+                    (upload_id,)).fetchone()[0]
+            for row in db.execute('SELECT id,kind,payload,result FROM jobs'):
+                all_job_ids.add(row['id'])
+                try:
+                    if not isinstance(row['id'], str) or not PROJECT_ID.fullmatch(row['id']):
+                        raise ValueError('Invalid job identifier')
+                    payload = json.loads(row['payload'])
+                    result = json.loads(row['result']) if row['result'] is not None else None
+                    if not isinstance(payload, dict) or (row['result'] is not None and not isinstance(result, dict)):
+                        raise ValueError('Invalid job data')
+                    if row['kind'] in ('preview', 'export'):
+                        subjects = [value for value in (payload.get('projectId'), (result or {}).get('projectId')) if value is not None]
+                    elif row['kind'] == 'analyze':
+                        if payload.get('projectId') is not None:
+                            raise ValueError('Ambiguous analysis ownership')
+                        subjects = [payload.get('uploadId')]
+                    else:
+                        subjects = []
+                    if (not subjects or any(not isinstance(value, str) or not PROJECT_ID.fullmatch(value) for value in subjects)
+                            or len(set(subjects)) != 1):
+                        raise ValueError('Ambiguous job ownership')
+                except (TypeError, ValueError):
+                    jobs_report['unattributableJobCount'] += 1
+            if jobs_report['unattributableJobCount']:
+                unverified.append('unattributable_job_metadata')
+            for table in ('job_requests', 'job_deduplication', 'job_executions', 'job_attempts', 'job_stage_events'):
+                jobs_report['orphanRelationCount'] += db.execute(
+                    f'SELECT count(*) FROM {table} t LEFT JOIN jobs j ON j.id=t.job_id WHERE j.id IS NULL').fetchone()[0]
+            for table in ('job_retries', 'job_retry_requests'):
+                jobs_report['orphanRelationCount'] += db.execute(
+                    f'SELECT count(*) FROM {table} t LEFT JOIN jobs a ON a.id=t.original_job_id '
+                    'LEFT JOIN jobs b ON b.id=t.retry_job_id WHERE a.id IS NULL OR b.id IS NULL').fetchone()[0]
+            if jobs_report['orphanRelationCount']:
+                unverified.append('orphan_job_relations')
             if job_ids:
                 marks = ','.join('?' for _ in job_ids)
                 jobs_report['executions'] = db.execute(
@@ -97,11 +172,28 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
                     f'SELECT count(*) FROM job_requests WHERE job_id IN ({marks})', job_ids).fetchone()[0]
                 jobs_report['dedupeRows'] = db.execute(
                     f'SELECT count(*) FROM job_deduplication WHERE job_id IN ({marks})', job_ids).fetchone()[0]
-    if artifacts is not None and artifacts.is_dir() and job_ids:
+    else:
+        unverified.append('jobs_db_not_provided')
+    if artifacts is None:
+        unverified.append('artifacts_directory_not_provided')
+    elif not artifacts.is_dir():
+        unverified.append('artifacts_directory_unavailable')
+    elif jobs_db is None:
+        unverified.append('artifact_attribution_requires_jobs_db')
+    else:
         for path in sorted(artifacts.iterdir(), key=lambda item: item.name):
             if any(path.name.startswith(prefix) for job_id in job_ids
                    for prefix in (job_id + '-', '.cutflow-render-' + job_id + '-', '.cf-a-' + job_id + '-')):
                 jobs_report['artifacts'].append(path.name)
+            match = FINAL.fullmatch(path.name) or TEMP.fullmatch(path.name) or ANALYSIS.fullmatch(path.name)
+            if match and match[1] not in all_job_ids:
+                jobs_report['unattributedArtifactCount'] += 1
+            elif not match:
+                jobs_report['unrecognizedEntryCount'] += 1
+        if jobs_report['unattributedArtifactCount']:
+            unverified.append('unattributed_artifacts')
+        if jobs_report['unrecognizedEntryCount']:
+            unverified.append('unrecognized_artifact_entries')
     if (jobs_report['count'] or jobs_report['executions'] or jobs_report['retryLinks']
             or jobs_report['requestRows'] or jobs_report['dedupeRows'] or jobs_report['artifacts']):
         residuals.append('project_jobs')
@@ -109,14 +201,23 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
         residuals.append('artifact_files')
 
     upload_report = {'checked': False, 'uploadId': upload_id, 'rowExists': False, 'fileExists': False,
-                     'requestRows': 0}
+                     'requestRows': 0, 'activeProjectReferences': active_upload_references}
+    if uploads_db is None:
+        unverified.append('uploads_db_not_provided')
+    if upload_id is None and 'upload_id_not_provided' not in unverified:
+        unverified.append('upload_id_not_provided')
     if uploads_db is not None and upload_id is not None:
-        with _open_readonly(uploads_db) as db:
+        with closing(_open_readonly(uploads_db)) as db:
             upload_report['checked'] = True
             upload_report['rowExists'] = db.execute('SELECT 1 FROM uploads WHERE id=?', (upload_id,)).fetchone() is not None
             upload_report['requestRows'] = db.execute('SELECT count(*) FROM upload_requests WHERE upload_id=?',
                                                        (upload_id,)).fetchone()[0]
-        upload_report['fileExists'] = (uploads_db.parent / (upload_id + '.bin')).is_file()
+        upload_path = uploads_db.parent / (upload_id + '.bin')
+        try:
+            upload_path.lstat()
+            upload_report['fileExists'] = True
+        except FileNotFoundError:
+            pass
     if upload_report['rowExists'] or upload_report['fileExists'] or upload_report['requestRows']:
         residuals.append('upload_data')
 
@@ -135,8 +236,11 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
         'upload': upload_report,
         'auxiliaryFiles': sidecars,
         'knownResiduals': residuals,
-        'knownDataCleared': not residuals,
-        'note': '仅检查已知本地记录、可识别文件和 SQLite 侧车文件，不代表备份或物理介质已清除。',
+        'verificationComplete': not unverified,
+        'unverifiedChecks': unverified,
+        'checkedDataClear': not residuals,
+        'knownDataCleared': False if residuals else (True if not unverified else None),
+        'note': '仅检查已提供范围内的本地记录、可识别文件和 SQLite 侧车文件；跨库及目录检查不是原子快照，null 表示证据不足，不代表备份或物理介质已清除。',
     }
 
 
@@ -159,6 +263,9 @@ def compact_database(database: Path) -> dict:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty() and hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='strict')
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     verify = commands.add_parser('verify-project', help='Report known local residuals for one project')
@@ -168,6 +275,8 @@ def main() -> int:
     verify.add_argument('--uploads-db', type=Path)
     verify.add_argument('--upload-id')
     verify.add_argument('--artifacts', type=Path)
+    verify.add_argument('--require-clear', action='store_true',
+                        help='Exit nonzero unless all supported checks are complete and clear')
     compact = commands.add_parser('compact', help='Checkpoint WAL and VACUUM local SQLite databases')
     compact.add_argument('databases', type=Path, nargs='+')
     compact.add_argument('--confirm', action='store_true')
@@ -186,6 +295,8 @@ def main() -> int:
         print(json.dumps({'error': error}, ensure_ascii=False))
         return 1
     print(json.dumps(result, ensure_ascii=False))
+    if args.command == 'verify-project' and args.require_clear and result['knownDataCleared'] is not True:
+        return 1
     return 0
 
 

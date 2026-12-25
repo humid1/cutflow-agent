@@ -73,6 +73,8 @@ npm run dev
 .venv/Scripts/python workers/media/storage_admin.py compact (Join-Path $work 'projects.sqlite') (Join-Path $work 'jobs.sqlite') (Join-Path $work 'uploads/uploads.sqlite') --confirm
 ```
 
+`verify-project` 的 `knownDataCleared` 现在为三态：`false` 表示发现残留，`null` 表示检查不完整或归属无法确认，`true` 才表示支持的检查均完成且未发现已知残留。`checkedDataClear` 仅针对已检查范围；查看 `unverifiedChecks` 和共享素材的活动引用数量。清理后原项目与素材的关联会被移除，因此当前正常清理后若未观察到其他残留会得到 `null`。如用于脚本，可加 `--require-clear`，此时 `false` 和 `null` 均返回非零；当前正常清理后该选项也会返回非零。重定向输出使用 UTF-8，已有调用方须兼容 `null`；报告和退出码均不证明物理擦除。
+
 可用只读任务报表汇总任务类型、状态、阶段、耗时分布和脱敏失败原因，不输出素材、原话、字幕或内部路径：
 
 ```powershell

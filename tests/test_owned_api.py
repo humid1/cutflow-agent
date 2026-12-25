@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import socket
+import subprocess
+import sys
 import time
 import importlib.util
 import tempfile
@@ -407,6 +409,99 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(self.client_a.get(f"/api/local/projects/{second.json()['id']}").status_code, 200)
         self.assertEqual(self.client_a.get(f'/api/local/uploads/{upload}/media').content, data)
         self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload}/media').status_code, 404)
+
+    def test_shared_source_and_account_isolation_survive_worker_crash_and_recovery(self):
+        root = Path(self.tmp.name)
+        repo = Path(__file__).resolve().parents[1]
+        def upload_media(client, data):
+            result = client.post('/api/local/uploads', json={'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+            self.assertEqual(result.status_code, 201, result.text)
+            upload_id = result.json()['id']
+            self.assertEqual(client.patch(f'/api/local/uploads/{upload_id}', content=data,
+                headers={'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}).status_code, 200)
+            self.assertEqual(client.post(f'/api/local/uploads/{upload_id}/finish').status_code, 200)
+            return upload_id
+        def project_for(client, upload_id, key):
+            response = client.post('/api/local/projects', headers={'Idempotency-Key': key}, json={
+                'durationMs': 45000, 'uploadId': upload_id, 'topic': '窗边',
+                'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '阴天窗边。'}], 'cues': []})
+            self.assertEqual(response.status_code, 201, response.text)
+            return response.json()['id']
+        def cleanup_process():
+            return subprocess.run([sys.executable, str(repo / 'workers/media/local_worker.py'),
+                str(root / 'jobs.sqlite'), '--projects', str(root / 'projects.sqlite'),
+                '--artifacts', str(root / 'artifacts'), '--uploads', str(root / 'uploads')],
+                cwd=repo, capture_output=True, timeout=20)
+
+        source_a, source_b = b'account-a-private', b'account-b-private'
+        upload_a, upload_b = upload_media(self.client_a, source_a), upload_media(self.client_b, source_b)
+        first = project_for(self.client_a, upload_a, 'shared-first')
+        second = project_for(self.client_a, upload_a, 'shared-second')
+        other = project_for(self.client_b, upload_b, 'other-account')
+        self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload_a}/media').status_code, 404)
+        self.assertEqual(self.client_b.delete(f'/api/local/projects/{first}',
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 404)
+        self.assertEqual(self.client_a.delete(f'/api/local/projects/{first}',
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        cleaned = cleanup_process()
+        self.assertEqual(cleaned.returncode, 0, cleaned.stderr.decode(errors='replace'))
+        self.assertEqual(self.client_a.get(f'/api/local/projects/{first}').status_code, 404)
+        self.assertEqual(self.client_a.get(f'/api/local/projects/{second}').status_code, 200)
+        self.assertEqual(self.client_a.get(f'/api/local/uploads/{upload_a}/media').content, source_a)
+        self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload_b}/media').content, source_b)
+
+        job_id = api.app.state.jobs.create('analyze', {'uploadId': upload_a, 'topic': '私密主题'}, owner_id=self.a)
+        self.assertEqual(self.client_b.get(f'/api/local/jobs/{job_id}').status_code, 404)
+        marker = root / 'execution-token'
+        script = r'''
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from local_jobs import LocalJobs
+jobs = LocalJobs(Path(sys.argv[2]))
+job = jobs.claim(kind='analyze')
+assert job and job['id'] == sys.argv[3]
+Path(sys.argv[4]).write_text(job['token'], encoding='ascii')
+scratch = Path(sys.argv[5]) / ('.cf-a-' + job['id'] + '-' + job['token'] + '-abcdefgh')
+scratch.mkdir()
+(scratch / 'speech.wav').write_bytes(b'partial private audio')
+os._exit(73)
+'''
+        crashed = subprocess.run([sys.executable, '-c', script, str(repo / 'apps/api'), str(root / 'jobs.sqlite'),
+                                  job_id, str(marker), str(root / 'artifacts')], cwd=repo, capture_output=True, timeout=20)
+        self.assertEqual(crashed.returncode, 73, crashed.stderr.decode(errors='replace'))
+        token = marker.read_text(encoding='ascii')
+        scratch = root / 'artifacts' / f'.cf-a-{job_id}-{token}-abcdefgh'
+        self.assertEqual(self.client_a.delete(f'/api/local/projects/{second}',
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        self.assertEqual(self.client_a.get(f'/api/local/uploads/{upload_a}/media').status_code, 404)
+        self.assertEqual(self.client_a.get(f'/api/local/jobs/{job_id}').status_code, 404)
+        cleaned = cleanup_process()
+        self.assertEqual(cleaned.returncode, 0, cleaned.stderr.decode(errors='replace'))
+        self.assertTrue((root / 'uploads' / f'{upload_a}.bin').is_file())
+        self.assertTrue((scratch / 'speech.wav').is_file())
+        self.assertFalse(api.app.state.jobs.finish(job_id, token, {'transcript': 'late result'}))
+        receipts = self.client_a.get('/api/local/deletions').json()['deletions']
+        self.assertTrue(any(item.get('blocker') == 'UNCONFIRMED_EXECUTION' for item in receipts))
+        self.assertNotIn(token, str(receipts))
+        self.assertNotIn(upload_a, str(receipts))
+        self.assertNotIn(job_id, str(receipts))
+        self.assertNotIn('私密主题', str(receipts))
+        self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
+        self.assertEqual(self.client_b.get(f'/api/local/projects/{other}').status_code, 200)
+        self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload_b}/media').content, source_b)
+
+        # The test subprocess exited and created no child process; only then is
+        # operator confirmation safe in this controlled fixture.
+        self.assertTrue(api.app.state.jobs.confirm_execution_stopped(job_id, token))
+        cleaned = cleanup_process()
+        self.assertEqual(cleaned.returncode, 0, cleaned.stderr.decode(errors='replace'))
+        self.assertFalse((root / 'uploads' / f'{upload_a}.bin').exists())
+        self.assertFalse(scratch.exists())
+        self.assertIsNone(api.app.state.jobs.get(job_id))
+        self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload_b}/media').content, source_b)
+        self.assertTrue(all(item['state'] == 'RESIDUAL_REVIEW'
+                            for item in self.client_a.get('/api/local/deletions').json()['deletions']))
 
     def test_deletion_receipt_reports_unconfirmed_retired_upload_execution(self):
         from workers.media.local_worker import cleanup_once
