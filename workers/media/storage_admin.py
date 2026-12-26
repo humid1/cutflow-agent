@@ -109,6 +109,14 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
             'intentRequests': db.execute('SELECT count(*) FROM intent_requests WHERE project_id=?', (project_id,)).fetchone()[0],
             'revisionRequests': db.execute('SELECT count(*) FROM revision_requests WHERE project_id=?', (project_id,)).fetchone()[0],
         }
+        observation_unavailable = False
+        observation_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_cleanup_observations'").fetchone()
+        try:
+            counts['cleanupObservations'] = (db.execute('SELECT count(*) FROM project_cleanup_observations WHERE project_id=?',
+                                                        (project_id,)).fetchone()[0] if observation_table else 0)
+        except sqlite3.Error:
+            counts['cleanupObservations'] = 0
+            observation_unavailable = True
         active_upload_references = (db.execute(
             "SELECT count(*) FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE'", (upload_id,)).fetchone()[0]
             if upload_id is not None else None)
@@ -127,6 +135,8 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
     }
     residuals = []
     unverified = []
+    if observation_unavailable:
+        unverified.append('cleanup_observations_unavailable')
     if project is None:
         unverified.append('project_not_found')
     elif association_problem is not None:

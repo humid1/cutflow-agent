@@ -59,7 +59,7 @@
 
 `tests/test_owned_api.py` 在临时数据库中以两个账号、同账号两个项目共享素材以及另一个账号的独立素材，模拟分析执行子进程突然退出；确认共享源保留、最后一个项目删除后访问被拒、未确认退出阻塞清理和迟到结果、另一个账号数据与回执隔离。该测试只在测试子进程确实退出且未创建后代后模拟运维确认，再验证可识别数据回收和 `RESIDUAL_REVIEW`；不能据此自动确认真实生产进程或后代已经退出。
 
-`workers/media/cleanup_report.py` 以只读方式汇总待删除项目、`CLEANING`/`RESIDUAL_REVIEW` 数量、最老等待时间及 `DIAGNOSTICS_UNAVAILABLE`、`UNCONFIRMED_EXECUTION`、`CONSISTENCY_REVIEW` 阻塞数量；不输出主题、原文、上传编号或媒体路径。该报表只反映本地数据库状态，不证明文件、备份或物理介质已清除。
+`workers/media/cleanup_report.py` 以只读方式汇总待删除项目、`CLEANING`/`RESIDUAL_REVIEW` 数量、最老等待时间及实时可见阻塞数量。执行器还为待清理项目保存最近一次失败观察的固定原因和时间，报表与账号隔离回执分别显示 `lastAttempt` 和 `byLastAttempt`；不存储异常文本、主题、原文、上传编号或媒体路径。完成清理时同事务删除观察记录，无法记录诊断时不应阻塞清理。观察可能过时、缺失或受并发影响，不是防篡改日志；排查与恢复步骤见 [本机清理恢复指引](cleanup-recovery-runbook.md)。该报表不证明文件、备份或物理介质已清除。
 
 ## 异常执行恢复的限制
 

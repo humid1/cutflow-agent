@@ -61,6 +61,9 @@ class CleanupReportTest(unittest.TestCase):
         still = json.loads(self.cli(str(self.projects_db), '--jobs-db', str(self.jobs_db)).stdout)
         self.assertEqual(still['byState'], {'CLEANING': 1})
         self.assertEqual(still['byBlocker'], {'UNCONFIRMED_EXECUTION': 1})
+        self.assertEqual(still['byLastAttempt'], {'UNCONFIRMED_EXECUTION': 1})
+        self.assertEqual(still['deletions'][0]['lastAttempt']['reason'], 'UNCONFIRMED_EXECUTION')
+        self.assertNotIn(upload, json.dumps(still))
         with self.jobs.connect() as db:
             token = db.execute('SELECT token FROM job_executions WHERE job_id=?', (job,)).fetchone()[0]
         self.assertTrue(self.jobs.acknowledge_stopped(job, token))
@@ -68,6 +71,7 @@ class CleanupReportTest(unittest.TestCase):
         residual = json.loads(self.cli(str(self.projects_db), '--jobs-db', str(self.jobs_db)).stdout)
         self.assertEqual(residual['byState'], {'RESIDUAL_REVIEW': 1})
         self.assertEqual(residual['byBlocker'], {})
+        self.assertEqual(residual['byLastAttempt'], {})
 
     def test_missing_jobs_database_reports_diagnostic_blocker_and_validates_limit(self):
         _, project = self.make_project()
@@ -82,6 +86,17 @@ class CleanupReportTest(unittest.TestCase):
         missing_db = self.cli(str(self.root / 'missing.sqlite'))
         self.assertEqual(missing_db.returncode, 1)
         self.assertEqual(json.loads(missing_db.stdout)['error'], 'DATABASE_NOT_FOUND')
+
+    def test_report_works_with_legacy_missing_observation_table(self):
+        _, project = self.make_project()
+        self.revisions.begin_deletion(project['id'])
+        with self.revisions.connect() as db:
+            db.execute('DROP TABLE project_cleanup_observations')
+        result = self.cli(str(self.projects_db), '--jobs-db', str(self.jobs_db))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['byLastAttempt'], {})
+        self.assertNotIn('lastAttempt', report['deletions'][0])
 
 
 if __name__ == '__main__':

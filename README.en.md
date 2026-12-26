@@ -89,6 +89,8 @@ Use the read-only cleanup report to summarize pending deletions, cleaning/residu
 .venv/Scripts/python workers/media/cleanup_report.py (Join-Path $work 'projects.sqlite') --jobs-db (Join-Path $work 'jobs.sqlite')
 ```
 
+The page and report can show a sanitized reason and timestamp from the last cleanup attempt. This is a possibly stale observation; its absence does not establish healthy cleanup. See the [local cleanup recovery runbook](docs/cleanup-recovery-runbook.md) for configuration, unconfirmed executions, ownership conflicts and blocked files.
+
 With the same `--projects`, `--uploads` and `--artifacts` locations as the API, the worker processes internally pending-deletion projects: it waits for related executions to stop, removes identifiable job artifacts and database contents, and removes the original upload and related analyses when no active project references it. Unconfirmed exits, locked files or ambiguous ownership remain pending. Minimal creation-request key digests kept for replay protection are removed by the worker after 30 days. The deletion endpoint is available, but deletion receipts remain `RESIDUAL_REVIEW` (not proof of physical erasure) because legacy temporary files, database journals and backups have not all been verified.
 
 Use the read-only project cost report to aggregate per-project task counts, active execution seconds (excluding queue wait, including failures and retries) and identified source/artifact byte sizes; shared source bytes are reported separately so they are not double-counted in totals, and no topic, transcript or path is printed:

@@ -1,8 +1,10 @@
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +46,23 @@ class ExecutionAdminTest(unittest.TestCase):
         missing = self.cli('confirm-stopped', job, 'missing')
         self.assertEqual(missing.returncode, 1)
         self.assertEqual(json.loads(missing.stdout)['error'], 'EXECUTION_NOT_FOUND')
+
+    def test_missing_or_wrong_database_is_rejected_without_creation_or_migration(self):
+        root = Path(self.tmp.name)
+        missing = root / 'missing.sqlite'
+        wrong = root / 'other.sqlite'
+        with closing(sqlite3.connect(wrong)) as db:
+            db.execute('CREATE TABLE unrelated (id INTEGER)')
+            db.commit()
+        for path, expected in ((missing, 'DATABASE_NOT_FOUND'), (wrong, 'INVALID_JOBS_DATABASE')):
+            for command in (['list'], ['confirm-stopped', 'a' * 32, 'token']):
+                result = subprocess.run([sys.executable, str(ROOT / 'workers/media/execution_admin.py'),
+                                         str(path), *command], cwd=ROOT, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stdout)['error'], expected)
+        self.assertFalse(missing.exists())
+        with closing(sqlite3.connect(wrong)) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")], ['unrelated'])
 
 
 if __name__ == '__main__':

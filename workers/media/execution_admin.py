@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
@@ -19,6 +21,17 @@ def main() -> int:
     confirm.add_argument('job_id')
     confirm.add_argument('token')
     args = parser.parse_args()
+    if not args.database.is_file():
+        print(json.dumps({'error': 'DATABASE_NOT_FOUND'}, ensure_ascii=False))
+        return 1
+    try:
+        with closing(sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {'jobs', 'job_executions'}.issubset(tables):
+                raise ValueError('INVALID_JOBS_DATABASE')
+    except (sqlite3.Error, OSError, ValueError):
+        print(json.dumps({'error': 'INVALID_JOBS_DATABASE'}, ensure_ascii=False))
+        return 1
     jobs = LocalJobs(args.database)
     if args.command == 'list':
         print(json.dumps({'executions': jobs.unconfirmed_executions()}, ensure_ascii=False))

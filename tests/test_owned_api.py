@@ -565,6 +565,21 @@ os._exit(73)
         finally:
             api.app.state.jobs = jobs
 
+    def test_last_cleanup_attempt_is_owner_scoped_and_clears_after_retry(self):
+        from workers.media.local_worker import cleanup_once
+        project = self.create_project(self.client_a, 'diagnostic')
+        self.assertEqual(self.client_a.delete(f"/api/local/projects/{project['id']}",
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        cleanup_once(api.app.state.uploads, api.app.state.jobs, None, api.app.state.revisions)
+        receipt = self.client_a.get('/api/local/deletions').json()['deletions'][0]
+        self.assertEqual(receipt['lastAttempt']['reason'], 'CONFIGURATION_REQUIRED')
+        self.assertIsInstance(receipt['lastAttempt']['observedAt'], int)
+        self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
+        cleanup_once(api.app.state.uploads, api.app.state.jobs, api.app.state.artifact_dir, api.app.state.revisions)
+        receipt = self.client_a.get('/api/local/deletions').json()['deletions'][0]
+        self.assertEqual(receipt['state'], 'RESIDUAL_REVIEW')
+        self.assertNotIn('lastAttempt', receipt)
+
     def test_deletion_receipt_warns_about_conflicting_upload_reference(self):
         data = b'private video'
         upload = self.client_a.post('/api/local/uploads', json={

@@ -7,7 +7,17 @@ type Diagnostics = { code: string; suggestions: { sentenceId: string; startMs: n
 type Ranking = { mode: 'rules' | 'model' | 'rules_fallback' }
 type AnalysisContext = { uploadId: string; topic: string; targetSec: number; requiredKeyword: string }
 type ProjectSummary = { id: string; topic: string; revision: number; targetSec: number; updatedAt: number | null; expiresAt: number | null }
-type DeletionReceipt = { id: string; startedAt: number; state: 'CLEANING' | 'RESIDUAL_REVIEW'; blocker?: 'UNCONFIRMED_EXECUTION' | 'DIAGNOSTICS_UNAVAILABLE' | 'CONSISTENCY_REVIEW' }
+type DeletionReceipt = { id: string; startedAt: number; state: 'CLEANING' | 'RESIDUAL_REVIEW'; blocker?: 'UNCONFIRMED_EXECUTION' | 'DIAGNOSTICS_UNAVAILABLE' | 'CONSISTENCY_REVIEW'; lastAttempt?: { reason: string; observedAt: number } }
+const cleanupAttemptMessage: Record<string, string> = {
+  CONFIGURATION_REQUIRED: '执行器配置不完整',
+  ARTIFACT_DIRECTORY_UNAVAILABLE: '产物目录不可用',
+  UNCONFIRMED_EXECUTION: '等待任务退出确认',
+  CONSISTENCY_REVIEW: '数据归属或引用需核验',
+  ARTIFACTS_REMAIN: '部分任务文件尚未清理',
+  UPLOAD_CLEANUP_PENDING: '素材清理尚未完成',
+  PROJECT_CLEANUP_PENDING: '项目清理尚未完成',
+  CLEANUP_ERROR: '清理执行出错',
+}
 type RevisionSummary = { revision: number; inMs: number; outMs: number; layout: string; restorable: boolean; restoredFromRevision: number | null }
 const topic = ref('')
 const keyword = ref('')
@@ -1881,7 +1891,7 @@ async function submit() {
       <details>
         <summary>清理状态（{{ deletions.length }}{{ deletionsMore ? '+' : '' }}）</summary>
         <p class="hint">执行器需保持运行。只显示最近 20 条记录，不代表完全删除。</p>
-        <ul v-if="deletions.length" class="deletion-list"><li v-for="item in deletions" :key="item.id"><span>项目 {{ item.id }}</span><strong>{{ item.blocker === 'UNCONFIRMED_EXECUTION' ? '等待任务退出确认；持续等待请联系本机管理员' : item.blocker === 'DIAGNOSTICS_UNAVAILABLE' ? '清理状态暂不可检查；请联系本机管理员' : item.blocker === 'CONSISTENCY_REVIEW' ? '素材引用状态需核验；请联系本机管理员' : item.state === 'CLEANING' ? '清理中' : '已处理已知数据，残留待核验' }}</strong></li></ul>
+        <ul v-if="deletions.length" class="deletion-list"><li v-for="item in deletions" :key="item.id"><span>项目 {{ item.id }}</span><strong>{{ item.blocker === 'UNCONFIRMED_EXECUTION' ? '等待任务退出确认；持续等待请联系本机管理员' : item.blocker === 'DIAGNOSTICS_UNAVAILABLE' ? '清理状态暂不可检查；请联系本机管理员' : item.blocker === 'CONSISTENCY_REVIEW' ? '素材引用状态需核验；请联系本机管理员' : item.state === 'CLEANING' ? '清理中' : '已处理已知数据，残留待核验' }}</strong><span v-if="item.lastAttempt" class="hint">上次尝试（{{ new Date(item.lastAttempt.observedAt * 1000).toLocaleString() }}）：{{ cleanupAttemptMessage[item.lastAttempt.reason] || '状态待核验' }}；持续受阻请联系本机管理员。此记录可能已过时。</span></li></ul>
         <p v-else-if="!deletionsLoading" class="hint">暂无清理记录。</p>
         <button type="button" class="secondary" :disabled="deletionsLoading" @click="loadDeletions()">刷新清理状态</button>
       </details>

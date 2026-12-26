@@ -183,19 +183,31 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
             cleanup_artifacts(jobs, artifact_dir)
         except Exception:
             logging.exception('Media artifact cleanup failed; will retry')
-    if revisions is not None and jobs is not None and artifact_dir is not None:
+    if revisions is not None:
         try:
             after_id = ''
             while True:
                 batch = revisions.pending_deletions_batch(limit=100, after_id=after_id)
                 for project in batch:
+                    observation = []
                     try:
-                        if uploads is not None:
-                            scrub_pending_project(revisions, jobs, uploads, project, artifact_dir)
-                        else:
-                            cleanup_project_jobs(revisions, jobs, project['id'], artifact_dir)
+                        if jobs is None or artifact_dir is None:
+                            observation.append('CONFIGURATION_REQUIRED')
+                        elif uploads is not None:
+                            scrub_pending_project(revisions, jobs, uploads, project, artifact_dir, observation)
+                        elif cleanup_project_jobs(revisions, jobs, project['id'], artifact_dir, observation):
+                            observation.append('CONFIGURATION_REQUIRED')
                     except Exception:
-                        logging.exception('Project job cleanup failed; will retry')
+                        # Exceptions can contain private paths or job payloads; expose only a fixed category.
+                        logging.error('Project job cleanup failed; will retry')
+                        observation[:] = ['CLEANUP_ERROR']
+                    if observation:
+                        try:
+                            record = getattr(revisions, 'record_cleanup_observation', None)
+                            if record is not None:
+                                record(project['id'], observation[0])
+                        except Exception:
+                            logging.error('Could not record cleanup observation; will retry')
                 if len(batch) < 100:
                     break
                 after_id = batch[-1]['id']

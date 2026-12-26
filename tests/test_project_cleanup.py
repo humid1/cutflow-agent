@@ -1,5 +1,6 @@
 import sys
 import hashlib
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -251,6 +252,84 @@ class ProjectScrubTest(unittest.TestCase):
     def scrub(self, project):
         return scrub_pending_project(self.revisions, self.jobs, self.uploads, project, self.artifacts)
 
+    def test_observation_records_configuration_and_recovers_after_restart(self):
+        self.revisions.begin_deletion(self.first['id'])
+        local_worker.cleanup_once(self.uploads, self.jobs, None, self.revisions)
+        receipt = self.revisions.deletion_receipts()['deletions'][0]
+        self.assertEqual(receipt['lastAttempt']['reason'], 'CONFIGURATION_REQUIRED')
+        self.assertIsInstance(receipt['lastAttempt']['observedAt'], int)
+        restarted = LocalRevisions(self.revisions.database)
+        self.assertEqual(restarted.deletion_receipts()['deletions'][0]['lastAttempt'], receipt['lastAttempt'])
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, restarted)
+        receipt = restarted.deletion_receipts()['deletions'][0]
+        self.assertEqual(receipt['state'], 'RESIDUAL_REVIEW')
+        self.assertNotIn('lastAttempt', receipt)
+        self.assertFalse(restarted.record_cleanup_observation(self.first['id'], 'CLEANUP_ERROR'))
+        self.assertTrue(self.source.exists())  # The other active project still owns the shared source.
+        with self.assertRaises(ValueError):
+            restarted.record_cleanup_observation(self.second['id'], 'raw private details')
+
+    def test_missing_artifact_directory_observed_then_retries(self):
+        self.revisions.begin_deletion(self.first['id'])
+        missing = self.root / 'missing'
+        local_worker.cleanup_once(self.uploads, self.jobs, missing, self.revisions)
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['lastAttempt']['reason'],
+                         'ARTIFACT_DIRECTORY_UNAVAILABLE')
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['state'], 'RESIDUAL_REVIEW')
+
+    def test_missing_upload_configuration_is_reported_and_recovers(self):
+        self.revisions.begin_deletion(self.first['id'])
+        local_worker.cleanup_once(None, self.jobs, self.artifacts, self.revisions)
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['lastAttempt']['reason'], 'CONFIGURATION_REQUIRED')
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['state'], 'RESIDUAL_REVIEW')
+
+    def test_remaining_artifact_is_observed_and_removed_on_retry(self):
+        self.revisions.begin_deletion(self.first['id'])
+        job = self.jobs.create('preview', {'projectId': self.first['id']})
+        path = self.artifacts / f'{job}-{"a" * 32}.mp4'
+        path.write_bytes(b'private artifact')
+        with patch.object(local_worker, 'cleanup_artifacts'), patch('project_cleanup.cleanup_artifacts'):
+            local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['lastAttempt']['reason'], 'ARTIFACTS_REMAIN')
+        self.assertTrue(path.exists())
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['state'], 'RESIDUAL_REVIEW')
+
+    def test_diagnostics_table_missing_does_not_break_receipts_or_cleanup(self):
+        self.revisions.begin_deletion(self.first['id'])
+        with self.revisions.connect() as db:
+            db.execute('DROP TABLE project_cleanup_observations')
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['state'], 'CLEANING')
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['state'], 'RESIDUAL_REVIEW')
+
+    def test_observation_write_failure_does_not_block_other_project(self):
+        self.revisions.begin_deletion(self.first['id'])
+        self.revisions.begin_deletion(self.second['id'])
+        def cleanup(revisions, jobs, uploads, project, artifact_dir, observation):
+            if project['id'] == self.first['id']:
+                observation.append('CLEANUP_ERROR')
+                return False
+            return scrub_pending_project(revisions, jobs, uploads, project, artifact_dir, observation)
+        with patch.object(local_worker, 'scrub_pending_project', side_effect=cleanup), \
+             patch.object(self.revisions, 'record_cleanup_observation', side_effect=sqlite3.OperationalError('injected')):
+            local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        self.assertTrue(self.revisions.project_needs_scrub(self.first['id']))
+        self.assertFalse(self.revisions.project_needs_scrub(self.second['id']))
+
+    def test_cleanup_exception_is_sanitized_and_retried(self):
+        self.revisions.begin_deletion(self.first['id'])
+        with patch.object(local_worker, 'scrub_pending_project', side_effect=OSError('private path or content')):
+            local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        receipt = self.revisions.deletion_receipts()['deletions'][0]
+        self.assertEqual(receipt['lastAttempt']['reason'], 'CLEANUP_ERROR')
+        self.assertNotIn('private path or content', str(receipt))
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        self.assertEqual(self.revisions.deletion_receipts()['deletions'][0]['state'], 'RESIDUAL_REVIEW')
+
     def test_cross_account_upload_mismatch_blocks_before_touching_foreign_data(self):
         data = b'other account private video'
         owner_a, owner_b = 'a' * 32, 'b' * 32
@@ -268,6 +347,11 @@ class ProjectScrubTest(unittest.TestCase):
         self.assertTrue(self.revisions.project_needs_scrub(project['id']))
         with self.revisions.connect() as db:
             self.assertIsNone(db.execute('SELECT 1 FROM project_cleanup_associations WHERE project_id=?', (project['id'],)).fetchone())
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        receipt = self.revisions.deletion_receipts(owner_id=owner_a)['deletions'][0]
+        self.assertEqual(receipt['lastAttempt']['reason'], 'CONSISTENCY_REVIEW')
+        self.assertNotIn(upload, str(receipt))
+        self.assertEqual(self.revisions.deletion_receipts(owner_id=owner_b)['deletions'], [])
 
     def test_foreign_analysis_job_blocks_cleanup_before_cancellation(self):
         data = b'owned source'
@@ -509,7 +593,7 @@ raise SystemExit(1)
             expire_due=lambda: 0,
             pending_deletions_batch=lambda limit, after_id: [item for item in pending if item['id'] > after_id][:limit])
         uploads = SimpleNamespace(cleanup_expired=lambda: 0)
-        def scrub(_revisions, _jobs, _uploads, project, _artifacts):
+        def scrub(_revisions, _jobs, _uploads, project, _artifacts, _observation):
             seen.append(project['id'])
             if int(project['id']) % 2 == 0:
                 pending.remove(project)
@@ -528,7 +612,7 @@ raise SystemExit(1)
             return [item for item in pending if item['id'] > after_id][:limit]
         revisions = SimpleNamespace(expire_due=lambda: 0, pending_deletions_batch=scan)
         uploads = SimpleNamespace(cleanup_expired=lambda: 0)
-        def scrub(_revisions, _jobs, _uploads, project, _artifacts):
+        def scrub(_revisions, _jobs, _uploads, project, _artifacts, _observation):
             seen.append(project['id'])
         with patch.object(local_worker, 'cleanup_artifacts'), patch.object(local_worker, 'scrub_pending_project', side_effect=scrub):
             local_worker.cleanup_once(uploads, self.jobs, self.artifacts, revisions)

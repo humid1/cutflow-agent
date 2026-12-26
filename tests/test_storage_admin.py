@@ -171,6 +171,17 @@ class StorageAdminTest(unittest.TestCase):
         self.assertTrue(report['upload']['notApplicable'])
         self.assertTrue(report['knownDataCleared'], report)
 
+    def test_stale_cleanup_observation_is_reported_as_residual(self):
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '')
+        self.revisions.begin_deletion(project['id'])
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        with self.revisions.connect() as db:
+            db.execute("INSERT INTO project_cleanup_observations VALUES (?, 'CLEANUP_ERROR', unixepoch())", (project['id'],))
+        report = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db, artifacts=self.artifacts)
+        self.assertEqual(report['project']['cleanupObservations'], 1)
+        self.assertIn('project_data', report['knownResiduals'])
+        self.assertFalse(report['knownDataCleared'])
+
     def test_expired_and_legacy_associations_stay_unknown(self):
         project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '')
         self.revisions.begin_deletion(project['id'])

@@ -25,6 +25,9 @@ class Conflict(ValueError):
 PROJECT_TTL_SECONDS = 7 * 24 * 60 * 60
 REQUEST_KEY_RETENTION_SECONDS = 30 * 24 * 60 * 60
 CLEANUP_ASSOCIATION_RETENTION_SECONDS = 30 * 24 * 60 * 60
+CLEANUP_OBSERVATIONS = frozenset({'CONFIGURATION_REQUIRED', 'ARTIFACT_DIRECTORY_UNAVAILABLE',
+    'UNCONFIRMED_EXECUTION', 'CONSISTENCY_REVIEW', 'ARTIFACTS_REMAIN',
+    'UPLOAD_CLEANUP_PENDING', 'PROJECT_CLEANUP_PENDING', 'CLEANUP_ERROR'})
 
 
 class LocalRevisions:
@@ -65,6 +68,10 @@ class LocalRevisions:
                     project_id TEXT PRIMARY KEY, has_upload INTEGER NOT NULL CHECK(has_upload IN (0, 1)),
                     upload_id TEXT, recorded_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
                     CHECK((has_upload=0 AND upload_id IS NULL) OR (has_upload=1 AND upload_id IS NOT NULL)),
+                    FOREIGN KEY (project_id) REFERENCES projects(id)
+                );
+                CREATE TABLE IF NOT EXISTS project_cleanup_observations (
+                    project_id TEXT PRIMARY KEY, reason TEXT NOT NULL, observed_at INTEGER NOT NULL,
                     FOREIGN KEY (project_id) REFERENCES projects(id)
                 );
             ''')
@@ -417,6 +424,17 @@ class LocalRevisions:
             return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='DELETING' AND scrubbed_at IS NULL",
                               (project_id,)).fetchone() is not None
 
+    def record_cleanup_observation(self, project_id: str, reason: str) -> bool:
+        """Keep only a sanitized last observation while the project remains pending."""
+        if reason not in CLEANUP_OBSERVATIONS:
+            raise ValueError('Invalid cleanup observation')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return db.execute("INSERT INTO project_cleanup_observations (project_id, reason, observed_at) "
+                              "SELECT id, ?, unixepoch() FROM projects WHERE id=? AND lifecycle_state='DELETING' AND scrubbed_at IS NULL "
+                              "ON CONFLICT(project_id) DO UPDATE SET reason=excluded.reason, observed_at=excluded.observed_at",
+                              (reason, project_id)).rowcount == 1
+
     def upload_retiring(self, upload_id: str) -> bool:
         with self.connect() as db:
             return self._upload_unavailable(db, upload_id)
@@ -480,6 +498,11 @@ class LocalRevisions:
             db.execute("UPDATE projects SET scrubbed_at=unixepoch(), intent_id='', revision=0, "
                        "transcript='[]', cues='[]', duration_ms=0, keyword='', topic='', target_sec=45, "
                        "upload_id=NULL, created_at=NULL, updated_at=NULL, expires_at=NULL WHERE id=?", (project_id,))
+            try:
+                db.execute('DELETE FROM project_cleanup_observations WHERE project_id=?', (project_id,))
+            except sqlite3.OperationalError:
+                # Diagnostics are advisory; a missing or incompatible table must not block scrubbing.
+                pass
             return True
 
     def prune_cleanup_associations(self) -> int:
@@ -563,6 +586,19 @@ class LocalRevisions:
         with self.connect() as db:
             rows = db.execute("SELECT id, deleting_at, scrubbed_at FROM projects WHERE lifecycle_state='DELETING' "
                               'AND (? IS NULL OR owner_id=?) ORDER BY deleting_at DESC, rowid DESC LIMIT ?', (owner_id, owner_id, limit + 1,)).fetchall()
+            try:
+                ids = [row['id'] for row in rows[:limit]]
+                marks = ','.join('?' for _ in ids)
+                observations = ({row['project_id']: row for row in db.execute(
+                    f'SELECT project_id, reason, observed_at FROM project_cleanup_observations WHERE project_id IN ({marks})',
+                    ids).fetchall()} if ids else {})
+            except sqlite3.Error:
+                observations = {}
         return {'deletions': [{'id': row['id'], 'startedAt': row['deleting_at'],
-                               'state': 'RESIDUAL_REVIEW' if row['scrubbed_at'] is not None else 'CLEANING'}
+                               'state': 'RESIDUAL_REVIEW' if row['scrubbed_at'] is not None else 'CLEANING',
+                               **({'lastAttempt': {'reason': observations[row['id']]['reason'], 'observedAt': observations[row['id']]['observed_at']}}
+                                  if row['scrubbed_at'] is None and row['id'] in observations
+                                  and observations[row['id']]['reason'] in CLEANUP_OBSERVATIONS
+                                  and type(observations[row['id']]['observed_at']) is int
+                                  and observations[row['id']]['observed_at'] > 0 else {})}
                               for row in rows[:limit]], 'hasMore': len(rows) > limit}

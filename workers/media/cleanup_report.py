@@ -4,13 +4,17 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
+from local_revisions import CLEANUP_OBSERVATIONS
 
 
 def _open(database: Path) -> sqlite3.Connection:
     if not database.is_file():
         raise ValueError('DATABASE_NOT_FOUND')
-    db = sqlite3.connect(database, timeout=10)
+    db = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
     db.row_factory = sqlite3.Row
     return db
 
@@ -54,6 +58,13 @@ def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 10
             'SELECT upload_id, cleaned_at FROM retiring_uploads').fetchall()}
         active_uploads = {row['upload_id'] for row in db.execute(
             "SELECT DISTINCT upload_id FROM projects WHERE lifecycle_state='ACTIVE' AND upload_id IS NOT NULL").fetchall()}
+        has_observations = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_cleanup_observations'").fetchone()
+        try:
+            observations = ({row['project_id']: row for row in db.execute(
+                'SELECT project_id, reason, observed_at FROM project_cleanup_observations').fetchall()}
+                if has_observations else {})
+        except sqlite3.Error:
+            observations = {}
     finally:
         db.close()
     jobs = None
@@ -85,22 +96,31 @@ def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 10
                                 blocker = 'UNCONFIRMED_EXECUTION'
                         except sqlite3.Error:
                             blocker = 'DIAGNOSTICS_UNAVAILABLE'
+            observation = observations.get(row['id'])
+            last_attempt = ({'lastAttempt': {'reason': observation['reason'], 'observedAt': observation['observed_at']}}
+                            if state == 'CLEANING' and observation and observation['reason'] in CLEANUP_OBSERVATIONS
+                            and type(observation['observed_at']) is int and observation['observed_at'] > 0 else {})
             items.append({'id': row['id'], 'state': state, 'startedAt': row['deleting_at'],
-                          'ageSeconds': age, **({'blocker': blocker} if blocker else {})})
+                          'ageSeconds': age, **({'blocker': blocker} if blocker else {}), **last_attempt})
     finally:
         if jobs is not None:
             jobs.close()
     by_state: dict[str, int] = {}
     by_blocker: dict[str, int] = {}
+    by_last_attempt: dict[str, int] = {}
     for item in items:
         by_state[item['state']] = by_state.get(item['state'], 0) + 1
         if item.get('blocker'):
             by_blocker[item['blocker']] = by_blocker.get(item['blocker'], 0) + 1
+        if item.get('lastAttempt'):
+            reason = item['lastAttempt']['reason']
+            by_last_attempt[reason] = by_last_attempt.get(reason, 0) + 1
     return {
         'generatedAt': now,
         'totalDeleting': len(items),
         'byState': by_state,
         'byBlocker': by_blocker,
+        'byLastAttempt': by_last_attempt,
         'oldestAgeSeconds': max((item['ageSeconds'] for item in items), default=0),
         'deletions': items[:limit],
         'hasMore': len(items) > limit,
