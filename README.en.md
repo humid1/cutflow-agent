@@ -31,6 +31,8 @@ python -m venv .venv
 .venv/Scripts/python -m pip install -r apps/api/requirements.txt
 $work = Join-Path $env:LOCALAPPDATA 'CutFlowDev'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+# Initialize the artifact directory only for a new instance; verify the original path during recovery.
+New-Item -ItemType Directory -Force -Path (Join-Path $work 'artifacts') | Out-Null
 $env:CUTFLOW_LOCAL_DB = Join-Path $work 'projects.sqlite'
 $env:CUTFLOW_JOBS_DB = Join-Path $work 'jobs.sqlite'
 $env:CUTFLOW_UPLOAD_DIR = Join-Path $work 'uploads'
@@ -103,6 +105,7 @@ If a pending deletion stays blocked by an unconfirmed execution after an abnorma
 
 ```powershell
 .venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') list
+.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') list-project (Join-Path $work 'projects.sqlite') 'project-id'
 .venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') confirm-stopped 'job-id' 'execution-token'
 ```
 

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,8 @@ class CleanupReportTest(unittest.TestCase):
 
     def cli(self, *args):
         return subprocess.run([sys.executable, str(ROOT / 'workers/media/cleanup_report.py'), *args],
-                              cwd=ROOT, capture_output=True, text=True, timeout=15)
+                              cwd=ROOT, capture_output=True, text=True, encoding='utf-8', timeout=15,
+                              env={**os.environ, 'PYTHONIOENCODING': 'cp1252'})
 
     def make_project(self):
         data = b'private original video'
@@ -97,6 +99,20 @@ class CleanupReportTest(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual(report['byLastAttempt'], {})
         self.assertNotIn('lastAttempt', report['deletions'][0])
+
+    def test_unattributable_jobs_or_orphan_execution_make_diagnostics_unavailable(self):
+        _, project = self.make_project()
+        self.revisions.begin_deletion(project['id'])
+        job = self.jobs.create('preview', {'projectId': project['id']})
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET payload=? WHERE id=?', ('{broken', job))
+        report = json.loads(self.cli(str(self.projects_db), '--jobs-db', str(self.jobs_db)).stdout)
+        self.assertEqual(report['byBlocker'], {'DIAGNOSTICS_UNAVAILABLE': 1})
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps({'projectId': project['id']}), job))
+            db.execute("INSERT INTO job_executions (job_id, token) VALUES (?, 'orphan')", ('f' * 32,))
+        report = json.loads(self.cli(str(self.projects_db), '--jobs-db', str(self.jobs_db)).stdout)
+        self.assertEqual(report['byBlocker'], {'DIAGNOSTICS_UNAVAILABLE': 1})
 
 
 if __name__ == '__main__':

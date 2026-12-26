@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
@@ -227,6 +228,18 @@ def cleanup_loop(uploads: LocalUploads | None, stop: threading.Event, interval: 
             break
 
 
+def _existing_store(database: Path, table: str, required_columns: set[str]) -> bool:
+    """Check existing stores without creating or migrating files during preflight."""
+    if not database.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+            columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+            return required_columns <= columns
+    except (sqlite3.Error, OSError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('database', type=Path)
@@ -241,6 +254,16 @@ def main():
         parser.error('--projects requires the configured --artifacts directory')
     if args.projects and not args.projects.is_file():
         parser.error('Project database must already exist')
+    if args.projects:
+        if not _existing_store(args.projects, 'projects', {'id', 'transcript', 'cues'}):
+            parser.error('Project database is invalid or unavailable')
+        if not _existing_store(args.database, 'jobs', {'id', 'kind', 'payload', 'state'}):
+            parser.error('Job database must already exist and be valid')
+        if not args.artifacts.is_dir():
+            parser.error('Artifact directory must already exist')
+        if args.uploads and (not args.uploads.is_dir() or not _existing_store(
+                args.uploads / 'uploads.sqlite', 'uploads', {'id', 'size', 'digest', 'state'})):
+            parser.error('Upload directory and database must already exist and be valid')
     if args.artifacts:
         args.artifacts.mkdir(parents=True, exist_ok=True)
     jobs = LocalJobs(args.database)

@@ -1,5 +1,7 @@
 import asyncio
 import hashlib
+import json
+import os
 import socket
 import subprocess
 import sys
@@ -490,10 +492,32 @@ os._exit(73)
         self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
         self.assertEqual(self.client_b.get(f'/api/local/projects/{other}').status_code, 200)
         self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload_b}/media').content, source_b)
+        report_cmd = [sys.executable, str(repo / 'workers/media/cleanup_report.py'),
+                      str(root / 'projects.sqlite'), '--jobs-db', str(root / 'jobs.sqlite')]
+        blocked_report = subprocess.run(report_cmd, cwd=repo, capture_output=True, timeout=20)
+        self.assertEqual(blocked_report.returncode, 0, blocked_report.stderr.decode(errors='replace'))
+        self.assertEqual(json.loads(blocked_report.stdout.decode('utf-8'))['byBlocker']['UNCONFIRMED_EXECUTION'], 1)
 
         # The test subprocess exited and created no child process; only then is
         # operator confirmation safe in this controlled fixture.
-        self.assertTrue(api.app.state.jobs.confirm_execution_stopped(job_id, token))
+        admin = str(repo / 'workers/media/execution_admin.py')
+        listed = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'list-project',
+                                 str(root / 'projects.sqlite'), second], cwd=repo, capture_output=True, timeout=20,
+                                env={**os.environ, 'PYTHONIOENCODING': 'cp1252'})
+        self.assertEqual(listed.returncode, 0, listed.stdout.decode('utf-8', errors='replace'))
+        scoped = json.loads(listed.stdout.decode('utf-8', errors='strict'))
+        self.assertEqual(scoped['scope'], 'project_and_retired_upload')
+        self.assertEqual([(item['jobId'], item['token']) for item in scoped['executions']], [(job_id, token)])
+        self.assertNotIn(upload_b, str(scoped))
+        self.assertNotIn('私密主题', str(scoped))
+        confirmed = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id, token],
+                                   cwd=repo, capture_output=True, timeout=20)
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout.decode('utf-8', errors='replace'))
+        self.assertTrue(json.loads(confirmed.stdout.decode('utf-8'))['confirmed'])
+        repeated = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id, token],
+                                  cwd=repo, capture_output=True, timeout=20)
+        self.assertEqual(repeated.returncode, 0)
+        self.assertFalse(json.loads(repeated.stdout.decode('utf-8'))['confirmed'])
         cleaned = cleanup_process()
         self.assertEqual(cleaned.returncode, 0, cleaned.stderr.decode(errors='replace'))
         self.assertFalse((root / 'uploads' / f'{upload_a}.bin').exists())
@@ -511,6 +535,12 @@ os._exit(73)
             self.assertEqual(report['association']['status'], 'retained')
             self.assertEqual(report['upload']['uploadId'], upload_a)
             self.assertTrue(report['knownDataCleared'], report)
+            verify = subprocess.run([sys.executable, str(repo / 'workers/media/storage_admin.py'), 'verify-project',
+                str(root / 'projects.sqlite'), project_id, '--jobs-db', str(root / 'jobs.sqlite'),
+                '--uploads-db', str(root / 'uploads/uploads.sqlite'), '--artifacts', str(root / 'artifacts'),
+                '--require-clear'], cwd=repo, capture_output=True, timeout=20)
+            self.assertEqual(verify.returncode, 0, verify.stdout.decode('utf-8', errors='replace'))
+            self.assertTrue(json.loads(verify.stdout.decode('utf-8'))['knownDataCleared'])
 
     def test_deletion_receipt_reports_unconfirmed_retired_upload_execution(self):
         from workers.media.local_worker import cleanup_once

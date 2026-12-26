@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from contextlib import closing
 from unittest.mock import patch
 from types import SimpleNamespace
 
@@ -251,6 +252,43 @@ class ProjectScrubTest(unittest.TestCase):
 
     def scrub(self, project):
         return scrub_pending_project(self.revisions, self.jobs, self.uploads, project, self.artifacts)
+
+    def test_worker_preflight_rejects_missing_and_wrong_stores_without_cleaning(self):
+        self.revisions.begin_deletion(self.first['id'])
+        self.revisions.begin_deletion(self.second['id'])
+        bad_db = self.root / 'wrong.sqlite'
+        with closing(sqlite3.connect(bad_db)) as db:
+            db.execute('CREATE TABLE unrelated (id INTEGER)')
+            db.commit()
+        missing_jobs = self.root / 'missing-jobs.sqlite'
+        missing_uploads = self.root / 'missing-uploads'
+        missing_artifacts = self.root / 'missing-artifacts'
+        cases = [
+            (missing_jobs, self.revisions.database, self.artifacts, self.uploads.root),
+            (bad_db, self.revisions.database, self.artifacts, self.uploads.root),
+            (self.jobs.database, bad_db, self.artifacts, self.uploads.root),
+            (self.jobs.database, self.revisions.database, missing_artifacts, self.uploads.root),
+            (self.jobs.database, self.revisions.database, self.artifacts, missing_uploads),
+        ]
+        for jobs_db, projects_db, artifacts, uploads in cases:
+            with self.subTest(jobs=jobs_db, projects=projects_db, artifacts=artifacts, uploads=uploads):
+                result = subprocess.run([sys.executable, str(ROOT / 'workers/media/local_worker.py'), str(jobs_db),
+                    '--projects', str(projects_db), '--artifacts', str(artifacts), '--uploads', str(uploads)],
+                    cwd=ROOT, capture_output=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(self.revisions.project_needs_scrub(self.first['id']))
+                self.assertTrue(self.revisions.project_needs_scrub(self.second['id']))
+                self.assertTrue(self.source.exists())
+        self.assertFalse(missing_jobs.exists())
+        self.assertFalse(missing_uploads.exists())
+        self.assertFalse(missing_artifacts.exists())
+        recovered = subprocess.run([sys.executable, str(ROOT / 'workers/media/local_worker.py'), str(self.jobs.database),
+            '--projects', str(self.revisions.database), '--artifacts', str(self.artifacts),
+            '--uploads', str(self.uploads.root)], cwd=ROOT, capture_output=True, timeout=20)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr.decode(errors='replace'))
+        self.assertFalse(self.revisions.project_needs_scrub(self.first['id']))
+        self.assertFalse(self.revisions.project_needs_scrub(self.second['id']))
+        self.assertFalse(self.source.exists())
 
     def test_observation_records_configuration_and_recovers_after_restart(self):
         self.revisions.begin_deletion(self.first['id'])

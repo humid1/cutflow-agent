@@ -72,6 +72,12 @@ def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 10
     if jobs_db is not None:
         try:
             jobs = _open(jobs_db)
+            malformed = jobs.execute("SELECT 1 FROM jobs WHERE "
+                "CASE WHEN json_valid(payload) THEN json_type(payload) ELSE NULL END IS NOT 'object' OR "
+                "(result IS NOT NULL AND CASE WHEN json_valid(result) THEN json_type(result) ELSE NULL END IS NOT 'object') LIMIT 1").fetchone()
+            orphan = jobs.execute('SELECT 1 FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
+                                  'WHERE e.stopped_at IS NULL AND j.id IS NULL LIMIT 1').fetchone()
+            diagnostics_unavailable = malformed is not None or orphan is not None
         except (ValueError, sqlite3.Error):
             diagnostics_unavailable = True
     items = []
@@ -129,6 +135,9 @@ def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 10
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty() and hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='strict')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('projects_db', type=Path)
     parser.add_argument('--jobs-db', type=Path)
