@@ -384,7 +384,7 @@ class LocalJobs:
 
     @staticmethod
     def _project_jobs(db, project_id: str):
-        return db.execute("SELECT id, kind, payload, result FROM jobs WHERE "
+        return db.execute("SELECT id, kind, payload, result, owner_id FROM jobs WHERE "
                           "json_extract(payload, '$.projectId')=? OR "
                           "(json_valid(result) AND json_extract(result, '$.projectId')=?) ORDER BY id",
                           (project_id, project_id)).fetchall()
@@ -399,7 +399,7 @@ class LocalJobs:
             return any(db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
                                   (row['id'],)).fetchone() is not None for row in rows)
 
-    def prepare_project_cleanup(self, project_id: str) -> tuple[list[dict], bool]:
+    def prepare_project_cleanup(self, project_id: str, expected_owner: str | None) -> tuple[list[dict], bool]:
         """Fence pending work and report whether every execution has stopped."""
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -407,7 +407,8 @@ class LocalJobs:
             for row in rows:
                 payload = json.loads(row['payload'])
                 result = json.loads(row['result']) if row['result'] else None
-                if not isinstance(payload, dict) or (result is not None and not isinstance(result, dict)):
+                if (row['owner_id'] != expected_owner or not isinstance(payload, dict)
+                        or (result is not None and not isinstance(result, dict))):
                     raise ValueError('Ambiguous project job')
                 subjects = [value for value in (payload.get('projectId'), (result or {}).get('projectId')) if value is not None]
                 if not subjects or any(value != project_id for value in subjects):
@@ -424,13 +425,15 @@ class LocalJobs:
                                     (row['id'],)).fetchone() for row in rows)
             return [dict(row) for row in rows], not active
 
-    def mark_project_outputs_for_cleanup(self, project_id: str, expected_ids: list[str]) -> bool:
+    def mark_project_outputs_for_cleanup(self, project_id: str, expected_ids: list[str], expected_owner: str | None) -> bool:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             rows = self._project_jobs(db, project_id)
             if [row['id'] for row in rows] != expected_ids:
                 return False
             for row in rows:
+                if row['owner_id'] != expected_owner:
+                    return False
                 if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
                               (row['id'],)).fetchone():
                     return False
@@ -443,7 +446,7 @@ class LocalJobs:
                            "outcome='CANCELLED', stage='cancelled' WHERE job_id=? AND finished_at IS NULL", (row['id'],))
             return True
 
-    def purge_project_jobs(self, project_id: str, expected_ids: list[str]) -> bool:
+    def purge_project_jobs(self, project_id: str, expected_ids: list[str], expected_owner: str | None) -> bool:
         """Remove only the previously verified, quiescent project jobs."""
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -451,6 +454,8 @@ class LocalJobs:
             if [row['id'] for row in rows] != expected_ids:
                 return False
             for row in rows:
+                if row['owner_id'] != expected_owner:
+                    return False
                 if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
                               (row['id'],)).fetchone():
                     return False
@@ -464,16 +469,17 @@ class LocalJobs:
 
     @staticmethod
     def _upload_jobs(db, upload_id: str):
-        return db.execute("SELECT id, kind, payload, result FROM jobs WHERE json_extract(payload, '$.uploadId')=? ORDER BY id",
+        return db.execute("SELECT id, kind, payload, result, owner_id FROM jobs WHERE json_extract(payload, '$.uploadId')=? ORDER BY id",
                           (upload_id,)).fetchall()
 
-    def prepare_upload_cleanup(self, upload_id: str) -> tuple[list[dict], bool]:
+    def prepare_upload_cleanup(self, upload_id: str, expected_owner: str | None) -> tuple[list[dict], bool]:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             rows = self._upload_jobs(db, upload_id)
             for row in rows:
                 payload = json.loads(row['payload'])
-                if row['kind'] != 'analyze' or not isinstance(payload, dict) or payload.get('projectId') is not None:
+                if (row['kind'] != 'analyze' or row['owner_id'] != expected_owner
+                        or not isinstance(payload, dict) or payload.get('projectId') is not None):
                     raise ValueError('Ambiguous upload job')
             for row in rows:
                 changed = db.execute("UPDATE jobs SET state='CANCELLED', stage='cancelled', token=NULL, lease_until=NULL, "
@@ -487,7 +493,7 @@ class LocalJobs:
                                     (row['id'],)).fetchone() for row in rows)
             return [dict(row) for row in rows], not active
 
-    def purge_upload_jobs(self, upload_id: str, expected_ids: list[str]) -> bool:
+    def purge_upload_jobs(self, upload_id: str, expected_ids: list[str], expected_owner: str | None) -> bool:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             rows = self._upload_jobs(db, upload_id)
@@ -495,7 +501,8 @@ class LocalJobs:
                 return False
             for row in rows:
                 payload = json.loads(row['payload'])
-                if row['kind'] != 'analyze' or not isinstance(payload, dict) or payload.get('projectId') is not None:
+                if (row['kind'] != 'analyze' or row['owner_id'] != expected_owner
+                        or not isinstance(payload, dict) or payload.get('projectId') is not None):
                     return False
                 if db.execute('SELECT 1 FROM job_executions WHERE job_id=? AND stopped_at IS NULL LIMIT 1',
                               (row['id'],)).fetchone():

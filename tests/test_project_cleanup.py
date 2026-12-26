@@ -139,6 +139,17 @@ class ProjectCleanupTest(unittest.TestCase):
         self.assertEqual(self.jobs.get(job)['state'], 'RUNNING')
         self.assertTrue(self.jobs.renew(job, claim['token']))
 
+    def test_foreign_project_job_is_not_cancelled_or_removed(self):
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}],
+                                        [], 45000, '', owner_id='a' * 32)
+        job = self.jobs.create('preview', {'projectId': project['id']}, owner_id='b' * 32)
+        claim = self.jobs.claim(kind='preview')
+        self.assertTrue(self.revisions.begin_deletion(project['id'], owner_id='a' * 32))
+        with self.assertRaisesRegex(ValueError, 'Ambiguous project job'):
+            cleanup_project_jobs(self.revisions, self.jobs, project['id'], self.artifacts)
+        self.assertEqual(self.jobs.get(job, 'b' * 32)['state'], 'RUNNING')
+        self.assertTrue(self.jobs.renew(job, claim['token']))
+
     def test_running_worker_acknowledges_stop_before_cleanup(self):
         job = self.jobs.create('preview', {'projectId': self.project['id'], 'source': 'input',
                                            'document': {}, 'revision': 1,
@@ -239,6 +250,39 @@ class ProjectScrubTest(unittest.TestCase):
 
     def scrub(self, project):
         return scrub_pending_project(self.revisions, self.jobs, self.uploads, project, self.artifacts)
+
+    def test_cross_account_upload_mismatch_blocks_before_touching_foreign_data(self):
+        data = b'other account private video'
+        owner_a, owner_b = 'a' * 32, 'b' * 32
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner_b)
+        self.uploads.append(upload, 0, data, owner_id=owner_b)
+        source = self.uploads.finish(upload, owner_id=owner_b)
+        # Deliberately bypass the API's ownership check to model corrupt or legacy metadata.
+        project = self.revisions.create(self.sentences, [], 45000, '', upload_id=upload, owner_id=owner_a)
+        job = self.jobs.create('analyze', {'uploadId': upload}, owner_id=owner_b)
+        self.assertFalse(self.uploads.erase_retired(upload, expected_owner=owner_a))
+        self.assertTrue(self.revisions.begin_deletion(project['id'], owner_id=owner_a))
+        self.assertFalse(self.scrub(self.pending(project['id'])))
+        self.assertTrue(source.is_file())
+        self.assertEqual(self.jobs.get(job, owner_b)['state'], 'QUEUED')
+        self.assertTrue(self.revisions.project_needs_scrub(project['id']))
+        with self.revisions.connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM project_cleanup_associations WHERE project_id=?', (project['id'],)).fetchone())
+
+    def test_foreign_analysis_job_blocks_cleanup_before_cancellation(self):
+        data = b'owned source'
+        owner_a, owner_b = 'a' * 32, 'b' * 32
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner_a)
+        self.uploads.append(upload, 0, data, owner_id=owner_a)
+        source = self.uploads.finish(upload, owner_id=owner_a)
+        project = self.revisions.create(self.sentences, [], 45000, '', upload_id=upload, owner_id=owner_a)
+        job = self.jobs.create('analyze', {'uploadId': upload}, owner_id=owner_b)
+        self.assertTrue(self.revisions.begin_deletion(project['id'], owner_id=owner_a))
+        with self.assertRaisesRegex(ValueError, 'Ambiguous upload job'):
+            self.scrub(self.pending(project['id']))
+        self.assertTrue(source.is_file())
+        self.assertEqual(self.jobs.get(job, owner_b)['state'], 'QUEUED')
+        self.assertTrue(self.revisions.project_needs_scrub(project['id']))
 
     def test_blocker_diagnostics_distinguish_project_and_retired_upload(self):
         project_job = self.jobs.create('preview', {'projectId': self.first['id']})
@@ -342,7 +386,7 @@ revisions = LocalRevisions(root / 'projects.sqlite')
 jobs = LocalJobs(root / 'jobs.sqlite')
 uploads = LocalUploads(root / 'uploads')
 if point == 'after_jobs':
-    uploads.erase_retired = lambda *args: os._exit(73)
+    uploads.erase_retired = lambda *args, **kwargs: os._exit(73)
 elif point == 'after_unlink':
     target = uploads._path(upload_id)
     path_type = type(target)

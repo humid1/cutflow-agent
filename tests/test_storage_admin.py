@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'apps/api'))
 sys.path.insert(0, str(ROOT / 'workers/media'))
 from local_jobs import LocalJobs
-from local_revisions import LocalRevisions
+from local_revisions import LocalRevisions, CLEANUP_ASSOCIATION_RETENTION_SECONDS
 from local_uploads import LocalUploads
 import local_worker
 import storage_admin
@@ -67,11 +67,17 @@ class StorageAdminTest(unittest.TestCase):
                          '--upload-id', upload, '--artifacts', str(self.artifacts))
         self.assertEqual(after.returncode, 0, after.stdout)
         report = json.loads(after.stdout)
-        self.assertIsNone(report['knownDataCleared'], report)
+        self.assertTrue(report['knownDataCleared'], report)
         self.assertTrue(report['checkedDataClear'])
-        self.assertFalse(report['verificationComplete'])
-        self.assertIn('original_upload_association_unknown', report['unverifiedChecks'])
+        self.assertTrue(report['verificationComplete'])
+        self.assertEqual(report['association']['status'], 'retained')
+        self.assertTrue(report['association']['hasUpload'])
         self.assertEqual(report['knownResiduals'], [])
+        auto = self.cli('verify-project', str(self.projects_db), project['id'],
+                        '--jobs-db', str(self.jobs_db), '--uploads-db', str(self.uploads_db),
+                        '--artifacts', str(self.artifacts), '--require-clear')
+        self.assertEqual(auto.returncode, 0, auto.stdout)
+        self.assertEqual(json.loads(auto.stdout)['upload']['uploadId'], upload)
         sidecar = Path(str(self.projects_db) + '-wal')
         sidecar.write_bytes(b'wal')
         flagged = json.loads(self.cli('verify-project', str(self.projects_db), project['id']).stdout)
@@ -91,7 +97,8 @@ class StorageAdminTest(unittest.TestCase):
         partial = storage_admin.verify_project(self.projects_db, project['id'])
         self.assertIsNone(partial['knownDataCleared'])
         self.assertIn('jobs_db_not_provided', partial['unverifiedChecks'])
-        self.assertIn('uploads_db_not_provided', partial['unverifiedChecks'])
+        self.assertTrue(partial['upload']['notApplicable'])
+        self.assertNotIn('uploads_db_not_provided', partial['unverifiedChecks'])
         self.assertIn('artifacts_directory_not_provided', partial['unverifiedChecks'])
         strict = self.cli('verify-project', str(self.projects_db), project['id'], '--require-clear')
         self.assertEqual(strict.returncode, 1)
@@ -113,6 +120,179 @@ class StorageAdminTest(unittest.TestCase):
         unavailable = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db,
                                                    self.uploads_db, 'b' * 32, self.root / 'missing')
         self.assertIn('artifacts_directory_unavailable', unavailable['unverifiedChecks'])
+
+    def test_shared_association_is_retained_and_resolves_after_last_reference(self):
+        data = b'shared source'
+        upload = self.uploads.create(len(data), __import__('hashlib').sha256(data).hexdigest(), owner_id='a' * 32)
+        self.uploads.append(upload, 0, data, owner_id='a' * 32)
+        self.uploads.finish(upload, owner_id='a' * 32)
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}]
+        first = self.revisions.create(sentences, [], 45000, '', upload_id=upload, owner_id='a' * 32)
+        second = self.revisions.create(sentences, [], 45000, '', upload_id=upload, owner_id='a' * 32)
+        self.revisions.begin_deletion(first['id'], owner_id='a' * 32)
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        retained = storage_admin.verify_project(self.projects_db, first['id'], self.jobs_db, self.uploads_db,
+                                                artifacts=self.artifacts)
+        self.assertEqual(retained['association']['status'], 'retained')
+        self.assertEqual(retained['upload']['uploadId'], upload)
+        self.assertEqual(retained['upload']['activeProjectReferences'], 1)
+        self.assertIn('upload_has_active_project_references', retained['unverifiedChecks'])
+        self.assertFalse(retained['knownDataCleared'])
+        self.assertTrue(self.uploads.completed_path(upload, 'a' * 32).exists())
+        wrong = storage_admin.verify_project(self.projects_db, first['id'], self.jobs_db, self.uploads_db,
+                                             'f' * 32, self.artifacts)
+        self.assertIn('upload_id_does_not_match_project', wrong['unverifiedChecks'])
+        self.assertEqual(wrong['upload']['uploadId'], upload)
+        self.revisions.begin_deletion(second['id'], owner_id='a' * 32)
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        for project in (first, second):
+            report = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db, self.uploads_db,
+                                                  artifacts=self.artifacts)
+            self.assertTrue(report['knownDataCleared'], report)
+            self.assertEqual(report['upload']['activeProjectReferences'], 0)
+            self.assertFalse(report['upload']['fileExists'])
+        wrong_after = storage_admin.verify_project(self.projects_db, first['id'], self.jobs_db, self.uploads_db,
+                                                   'f' * 32, self.artifacts)
+        self.assertIsNone(wrong_after['knownDataCleared'])
+        self.assertIn('upload_id_does_not_match_project', wrong_after['unverifiedChecks'])
+        self.assertEqual(wrong_after['upload']['uploadId'], upload)
+        self.assertEqual(self.revisions.deletion_receipts(owner_id='b' * 32)['deletions'], [])
+        receipts = self.revisions.deletion_receipts(owner_id='a' * 32)['deletions']
+        self.assertTrue(all(item['state'] == 'RESIDUAL_REVIEW' for item in receipts))
+        self.assertNotIn(upload, str(receipts))
+
+    def test_no_upload_association_needs_no_upload_database(self):
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '')
+        self.revisions.begin_deletion(project['id'])
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        report = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db, artifacts=self.artifacts)
+        self.assertEqual(report['association']['status'], 'retained')
+        self.assertFalse(report['association']['hasUpload'])
+        self.assertTrue(report['upload']['notApplicable'])
+        self.assertTrue(report['knownDataCleared'], report)
+
+    def test_expired_and_legacy_associations_stay_unknown(self):
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '')
+        self.revisions.begin_deletion(project['id'])
+        other = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '另一账号'}], [], 45000, '', owner_id='b' * 32)
+        self.revisions.begin_deletion(other['id'], owner_id='b' * 32)
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        with self.revisions.connect() as db:
+            row = db.execute('SELECT recorded_at,expires_at FROM project_cleanup_associations WHERE project_id=?', (project['id'],)).fetchone()
+            self.assertEqual(row['expires_at'] - row['recorded_at'], CLEANUP_ASSOCIATION_RETENTION_SECONDS)
+            other_expires = db.execute('SELECT expires_at FROM project_cleanup_associations WHERE project_id=?', (other['id'],)).fetchone()[0]
+            db.execute('UPDATE project_cleanup_associations SET recorded_at=unixepoch()-?, expires_at=unixepoch()-1 WHERE project_id=?',
+                       (CLEANUP_ASSOCIATION_RETENTION_SECONDS + 1, project['id']))
+        expired = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db, artifacts=self.artifacts)
+        self.assertIsNone(expired['knownDataCleared'])
+        self.assertEqual(expired['association']['status'], 'expired')
+        self.assertIn('cleanup_association_expired', expired['unverifiedChecks'])
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        with self.revisions.connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM project_cleanup_associations WHERE project_id=?', (project['id'],)).fetchone())
+        other_report = storage_admin.verify_project(self.projects_db, other['id'], self.jobs_db, artifacts=self.artifacts)
+        self.assertTrue(other_report['knownDataCleared'], other_report)
+        self.assertEqual(other_report['association']['expiresAt'], other_expires)
+        legacy = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db, self.uploads_db,
+                                              'a' * 32, self.artifacts)
+        self.assertIsNone(legacy['knownDataCleared'])
+        self.assertIn('original_upload_association_unknown', legacy['unverifiedChecks'])
+        self.assertEqual(legacy['association']['status'], 'unknown')
+
+    def test_legacy_database_without_association_table_is_unknown_not_migrated(self):
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '')
+        self.revisions.begin_deletion(project['id'])
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        with self.revisions.connect() as db:
+            db.execute('DROP TABLE project_cleanup_associations')
+        report = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db, self.uploads_db,
+                                              'a' * 32, self.artifacts)
+        self.assertIsNone(report['knownDataCleared'])
+        self.assertEqual(report['association']['status'], 'unknown')
+        self.assertIn('original_upload_association_unknown', report['unverifiedChecks'])
+        with self.revisions.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_cleanup_associations'").fetchone())
+
+    def test_foreign_upload_owner_is_reported_as_inconsistent(self):
+        data = b'other account media'
+        upload = self.uploads.create(len(data), __import__('hashlib').sha256(data).hexdigest(), owner_id='b' * 32)
+        self.uploads.append(upload, 0, data, owner_id='b' * 32)
+        self.uploads.finish(upload, owner_id='b' * 32)
+        # Bypass the API deliberately to emulate inconsistent local databases.
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '',
+                                        upload_id=upload, owner_id='a' * 32)
+        report = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db, self.uploads_db,
+                                              artifacts=self.artifacts)
+        self.assertIn('upload_owner_mismatch', report['unverifiedChecks'])
+        self.assertFalse(report['knownDataCleared'])
+        self.assertFalse(report['verificationComplete'])
+
+    def test_failed_scrub_rolls_back_association_and_preserves_project_data(self):
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '私密原话'}], [], 45000, '')
+        self.revisions.begin_deletion(project['id'])
+        with self.revisions.connect() as db:
+            db.execute("CREATE TRIGGER fail_scrub BEFORE UPDATE OF scrubbed_at ON projects BEGIN SELECT RAISE(ABORT, 'injected'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.revisions.scrub_project_data(project['id'])
+        with self.revisions.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM project_cleanup_associations WHERE project_id=?', (project['id'],)).fetchone()[0], 0)
+            row = db.execute('SELECT transcript,scrubbed_at FROM projects WHERE id=?', (project['id'],)).fetchone()
+            self.assertIn('私密原话', row['transcript'])
+            self.assertIsNone(row['scrubbed_at'])
+            db.execute('DROP TRIGGER fail_scrub')
+        self.assertTrue(self.revisions.scrub_project_data(project['id']))
+        with self.revisions.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM project_cleanup_associations WHERE project_id=?', (project['id'],)).fetchone()[0], 1)
+
+    def test_process_exit_between_association_and_scrub_rolls_back(self):
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '私密原话'}], [], 45000, '')
+        self.revisions.begin_deletion(project['id'])
+        script = '''
+import os, sqlite3, sys
+from contextlib import contextmanager
+from local_revisions import LocalRevisions
+class CrashConnection(sqlite3.Connection):
+    def execute(self, sql, *args, **kwargs):
+        if sql.startswith('UPDATE projects SET scrubbed_at='):
+            os._exit(73)
+        return super().execute(sql, *args, **kwargs)
+revision = LocalRevisions(sys.argv[1])
+@contextmanager
+def connect():
+    db = sqlite3.connect(sys.argv[1], timeout=10, factory=CrashConnection)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys=ON')
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+revision.connect = connect
+revision.scrub_project_data(sys.argv[2])
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api')}
+        result = subprocess.run([sys.executable, '-c', script, str(self.projects_db), project['id']],
+                                cwd=ROOT, env=env, timeout=15)
+        self.assertEqual(result.returncode, 73)
+        with self.revisions.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM project_cleanup_associations WHERE project_id=?', (project['id'],)).fetchone()[0], 0)
+            row = db.execute('SELECT transcript,scrubbed_at FROM projects WHERE id=?', (project['id'],)).fetchone()
+            self.assertIn('私密原话', row['transcript'])
+            self.assertIsNone(row['scrubbed_at'])
+        self.assertTrue(self.revisions.scrub_project_data(project['id']))
+
+    def test_corrupt_association_cannot_establish_clearance(self):
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '')
+        self.revisions.begin_deletion(project['id'])
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        with self.revisions.connect() as db:
+            db.execute('PRAGMA ignore_check_constraints=ON')
+            db.execute("UPDATE project_cleanup_associations SET has_upload=1, upload_id='bad' WHERE project_id=?", (project['id'],))
+        report = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db, self.uploads_db,
+                                              artifacts=self.artifacts)
+        self.assertEqual(report['association']['status'], 'invalid')
+        self.assertIn('cleanup_association_invalid', report['unverifiedChecks'])
+        self.assertIsNone(report['knownDataCleared'])
 
     def test_upload_analysis_and_wrong_upload_are_reported_conservatively(self):
         data = b'shared source'

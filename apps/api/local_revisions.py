@@ -24,6 +24,7 @@ class Conflict(ValueError):
 
 PROJECT_TTL_SECONDS = 7 * 24 * 60 * 60
 REQUEST_KEY_RETENTION_SECONDS = 30 * 24 * 60 * 60
+CLEANUP_ASSOCIATION_RETENTION_SECONDS = 30 * 24 * 60 * 60
 
 
 class LocalRevisions:
@@ -59,6 +60,12 @@ class LocalRevisions:
                 );
                 CREATE TABLE IF NOT EXISTS deleted_project_request_keys (
                     key_hash TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS project_cleanup_associations (
+                    project_id TEXT PRIMARY KEY, has_upload INTEGER NOT NULL CHECK(has_upload IN (0, 1)),
+                    upload_id TEXT, recorded_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                    CHECK((has_upload=0 AND upload_id IS NULL) OR (has_upload=1 AND upload_id IS NOT NULL)),
+                    FOREIGN KEY (project_id) REFERENCES projects(id)
                 );
             ''')
             db.execute('BEGIN IMMEDIATE')
@@ -400,6 +407,11 @@ class LocalRevisions:
         with self.connect() as db:
             return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='DELETING'", (project_id,)).fetchone() is not None
 
+    def deleting_project_owner(self, project_id: str) -> tuple[bool, str | None]:
+        with self.connect() as db:
+            row = db.execute("SELECT owner_id FROM projects WHERE id=? AND lifecycle_state='DELETING'", (project_id,)).fetchone()
+            return (row is not None, row['owner_id'] if row is not None else None)
+
     def project_needs_scrub(self, project_id: str) -> bool:
         with self.connect() as db:
             return db.execute("SELECT 1 FROM projects WHERE id=? AND lifecycle_state='DELETING' AND scrubbed_at IS NULL",
@@ -417,6 +429,14 @@ class LocalRevisions:
             if db.execute("SELECT 1 FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE'", (upload_id,)).fetchone():
                 return 'CONFLICT'
             return 'CLEANED' if row['cleaned_at'] is not None else 'PENDING'
+
+    def retired_upload_owner(self, upload_id: str) -> tuple[bool, str | None]:
+        """Require one consistent project owner before retiring a shared source."""
+        with self.connect() as db:
+            rows = db.execute('SELECT DISTINCT owner_id FROM projects WHERE upload_id=?', (upload_id,)).fetchall()
+            if len(rows) != 1:
+                return False, None
+            return True, rows[0]['owner_id']
 
     def mark_retired_upload_cleaned(self, upload_id: str) -> bool:
         with self.connect() as db:
@@ -445,6 +465,12 @@ class LocalRevisions:
                 if retired is None and not db.execute("SELECT 1 FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE'",
                                                       (upload_id,)).fetchone():
                     return False
+            # Capture only the identifier needed for later local verification.
+            # The insert and removal of the live reference commit atomically.
+            db.execute('INSERT INTO project_cleanup_associations '
+                       '(project_id, has_upload, upload_id, recorded_at, expires_at) '
+                       'VALUES (?, ?, ?, unixepoch(), unixepoch()+?)',
+                       (project_id, int(upload_id is not None), upload_id, CLEANUP_ASSOCIATION_RETENTION_SECONDS))
             for row in db.execute('SELECT request_key FROM project_requests WHERE project_id=?', (project_id,)).fetchall():
                 request_hash = key_hash(row['request_key'])
                 db.execute('INSERT OR IGNORE INTO deleted_project_request_keys (key_hash, deleted_at) VALUES (?, unixepoch())',
@@ -455,6 +481,12 @@ class LocalRevisions:
                        "transcript='[]', cues='[]', duration_ms=0, keyword='', topic='', target_sec=45, "
                        "upload_id=NULL, created_at=NULL, updated_at=NULL, expires_at=NULL WHERE id=?", (project_id,))
             return True
+
+    def prune_cleanup_associations(self) -> int:
+        """Forget expired local verification associations; never renew on read."""
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return db.execute('DELETE FROM project_cleanup_associations WHERE expires_at <= unixepoch()').rowcount
 
     def prune_deleted_request_keys(self, retention_seconds: int = REQUEST_KEY_RETENTION_SECONDS) -> int:
         """Forget replay tombstones after the documented retention period."""

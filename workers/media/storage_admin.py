@@ -62,9 +62,47 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
         raise ValueError('INVALID_PROJECT')
     if upload_id is not None and (not isinstance(upload_id, str) or not PROJECT_ID.fullmatch(upload_id)):
         raise ValueError('INVALID_UPLOAD')
+    supplied_upload_id = upload_id
+    association = {'status': 'unknown', 'hasUpload': None, 'expiresAt': None}
+    association_problem = None
     with closing(_open_readonly(projects_db)) as db:
-        project = db.execute('SELECT lifecycle_state, scrubbed_at, topic, keyword, intent_id, duration_ms, transcript, cues, upload_id '
+        project = db.execute('SELECT lifecycle_state, scrubbed_at, topic, keyword, intent_id, duration_ms, transcript, cues, upload_id, owner_id '
                              'FROM projects WHERE id=?', (project_id,)).fetchone()
+        association_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_cleanup_associations'").fetchone()
+        record = (db.execute('SELECT has_upload, upload_id, recorded_at, expires_at, unixepoch() AS now '
+                             'FROM project_cleanup_associations WHERE project_id=?', (project_id,)).fetchone()
+                  if association_exists else None)
+        if project is not None and project['scrubbed_at'] is None:
+            current_upload = project['upload_id']
+            if current_upload is not None and (not isinstance(current_upload, str) or not PROJECT_ID.fullmatch(current_upload)):
+                association_problem = 'invalid_project_upload_reference'
+            else:
+                association = {'status': 'project_record', 'hasUpload': current_upload is not None, 'expiresAt': None}
+                if supplied_upload_id is not None and supplied_upload_id != current_upload:
+                    association_problem = 'upload_id_does_not_match_project'
+                upload_id = current_upload
+        elif project is not None and record is not None:
+            valid = (project['lifecycle_state'] == 'DELETING' and project['upload_id'] is None
+                     and type(project['scrubbed_at']) is int
+                     and type(record['has_upload']) is int and record['has_upload'] in (0, 1)
+                     and type(record['recorded_at']) is int and type(record['expires_at']) is int
+                     and record['recorded_at'] <= project['scrubbed_at']
+                     and record['expires_at'] > record['recorded_at']
+                     and ((record['has_upload'] == 0 and record['upload_id'] is None)
+                          or (record['has_upload'] == 1 and isinstance(record['upload_id'], str)
+                              and PROJECT_ID.fullmatch(record['upload_id']) is not None)))
+            if not valid:
+                association_problem = 'cleanup_association_invalid'
+                association['status'] = 'invalid'
+            elif record['expires_at'] <= record['now']:
+                association_problem = 'cleanup_association_expired'
+                association['status'] = 'expired'
+            else:
+                association = {'status': 'retained', 'hasUpload': bool(record['has_upload']),
+                               'expiresAt': record['expires_at']}
+                if supplied_upload_id is not None and supplied_upload_id != record['upload_id']:
+                    association_problem = 'upload_id_does_not_match_project'
+                upload_id = record['upload_id']
         counts = {
             'revisions': db.execute('SELECT count(*) FROM revisions WHERE project_id=?', (project_id,)).fetchone()[0],
             'projectRequests': db.execute('SELECT count(*) FROM project_requests WHERE project_id=?', (project_id,)).fetchone()[0],
@@ -91,14 +129,10 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
     unverified = []
     if project is None:
         unverified.append('project_not_found')
-    elif project['upload_id'] is None:
-        # Scrubbing clears this link, so an operator-provided upload ID cannot
-        # independently prove that it belonged to this project.
+    elif association_problem is not None:
+        unverified.append(association_problem)
+    elif association['status'] == 'unknown':
         unverified.append('original_upload_association_unknown')
-    elif upload_id is None:
-        unverified.append('upload_id_not_provided')
-    elif project['upload_id'] != upload_id:
-        unverified.append('upload_id_does_not_match_project')
     if active_upload_references:
         unverified.append('upload_has_active_project_references')
     if project is not None and (project_report['lifecycleState'] != 'DELETING' or not project_report['scrubbed'] or project_report['hasTopic']
@@ -200,16 +234,27 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
     if jobs_report['artifacts']:
         residuals.append('artifact_files')
 
-    upload_report = {'checked': False, 'uploadId': upload_id, 'rowExists': False, 'fileExists': False,
-                     'requestRows': 0, 'activeProjectReferences': active_upload_references}
-    if uploads_db is None:
+    no_upload = association['hasUpload'] is False and association_problem is None
+    upload_report = {'checked': no_upload, 'notApplicable': no_upload, 'uploadId': upload_id,
+                     'rowExists': False, 'fileExists': False, 'requestRows': 0,
+                     'activeProjectReferences': active_upload_references}
+    if uploads_db is None and not no_upload:
         unverified.append('uploads_db_not_provided')
-    if upload_id is None and 'upload_id_not_provided' not in unverified:
+    if upload_id is None and not no_upload and 'upload_id_not_provided' not in unverified:
         unverified.append('upload_id_not_provided')
     if uploads_db is not None and upload_id is not None:
         with closing(_open_readonly(uploads_db)) as db:
             upload_report['checked'] = True
-            upload_report['rowExists'] = db.execute('SELECT 1 FROM uploads WHERE id=?', (upload_id,)).fetchone() is not None
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}
+            if 'owner_id' in columns:
+                upload_row = db.execute('SELECT owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
+                if upload_row is not None and project is not None and upload_row['owner_id'] != project['owner_id']:
+                    unverified.append('upload_owner_mismatch')
+            else:
+                upload_row = db.execute('SELECT 1 FROM uploads WHERE id=?', (upload_id,)).fetchone()
+                if upload_row is not None:
+                    unverified.append('upload_owner_unverifiable')
+            upload_report['rowExists'] = upload_row is not None
             upload_report['requestRows'] = db.execute('SELECT count(*) FROM upload_requests WHERE upload_id=?',
                                                        (upload_id,)).fetchone()[0]
         upload_path = uploads_db.parent / (upload_id + '.bin')
@@ -232,6 +277,7 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
     return {
         'projectId': project_id,
         'project': project_report,
+        'association': association,
         'jobs': jobs_report,
         'upload': upload_report,
         'auxiliaryFiles': sidecars,

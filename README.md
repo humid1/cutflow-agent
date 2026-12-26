@@ -69,11 +69,13 @@ npm run dev
 清理后可核验已知本地残留，并在确认 API 与执行器均已停止写入后压缩 SQLite 数据库；核验只覆盖已知记录、可识别文件和 `-wal`/`-shm`/`-journal` 侧车文件，不代表备份或物理介质已清除：
 
 ```powershell
-.venv/Scripts/python workers/media/storage_admin.py verify-project (Join-Path $work 'projects.sqlite') '项目编号' --jobs-db (Join-Path $work 'jobs.sqlite') --uploads-db (Join-Path $work 'uploads/uploads.sqlite') --upload-id '素材编号' --artifacts (Join-Path $work 'artifacts')
+.venv/Scripts/python workers/media/storage_admin.py verify-project (Join-Path $work 'projects.sqlite') '项目编号' --jobs-db (Join-Path $work 'jobs.sqlite') --uploads-db (Join-Path $work 'uploads/uploads.sqlite') --artifacts (Join-Path $work 'artifacts') --require-clear
 .venv/Scripts/python workers/media/storage_admin.py compact (Join-Path $work 'projects.sqlite') (Join-Path $work 'jobs.sqlite') (Join-Path $work 'uploads/uploads.sqlite') --confirm
 ```
 
-`verify-project` 的 `knownDataCleared` 现在为三态：`false` 表示发现残留，`null` 表示检查不完整或归属无法确认，`true` 才表示支持的检查均完成且未发现已知残留。`checkedDataClear` 仅针对已检查范围；查看 `unverifiedChecks` 和共享素材的活动引用数量。清理后原项目与素材的关联会被移除，因此当前正常清理后若未观察到其他残留会得到 `null`。如用于脚本，可加 `--require-clear`，此时 `false` 和 `null` 均返回非零；当前正常清理后该选项也会返回非零。重定向输出使用 UTF-8，已有调用方须兼容 `null`；报告和退出码均不证明物理擦除。
+`verify-project` 的 `knownDataCleared` 为三态：`false` 表示发现残留，`null` 表示检查不完整或归属无法确认，`true` 表示提供的范围内支持的检查均完成且未发现已知残留。新清理项目在清理事务中保留项目与素材的最小关联 30 天，核验自动读取；旧记录、过期或损坏的关联仍无法确认。`checkedDataClear` 仅针对已检查范围；查看 `unverifiedChecks` 和共享素材活动引用。`--require-clear` 仅在结果为 `true` 时返回零。务必指定同一实例实际使用的数据库和产物目录并先停止写入；报告不能验证所给路径是否完整，亦不证明备份或物理介质已清除。
+
+关联记录包含项目和素材编号，属于敏感本机元数据，应限制项目数据库及备份的访问。执行器运行时清除过期记录，停止时不会自动清除；读取不会延长保留期，数据库日志和备份可能继续包含旧记录。账号接口不返回该关联，清理回执仍为 `RESIDUAL_REVIEW`。
 
 可用只读任务报表汇总任务类型、状态、阶段、耗时分布和脱敏失败原因，不输出素材、原话、字幕或内部路径：
 

@@ -500,8 +500,17 @@ os._exit(73)
         self.assertFalse(scratch.exists())
         self.assertIsNone(api.app.state.jobs.get(job_id))
         self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload_b}/media').content, source_b)
-        self.assertTrue(all(item['state'] == 'RESIDUAL_REVIEW'
-                            for item in self.client_a.get('/api/local/deletions').json()['deletions']))
+        receipts = self.client_a.get('/api/local/deletions').json()['deletions']
+        self.assertTrue(all(item['state'] == 'RESIDUAL_REVIEW' for item in receipts))
+        self.assertNotIn(upload_a, str(receipts))
+        self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
+        from workers.media.storage_admin import verify_project
+        for project_id in (first, second):
+            report = verify_project(root / 'projects.sqlite', project_id, root / 'jobs.sqlite',
+                                    root / 'uploads' / 'uploads.sqlite', artifacts=root / 'artifacts')
+            self.assertEqual(report['association']['status'], 'retained')
+            self.assertEqual(report['upload']['uploadId'], upload_a)
+            self.assertTrue(report['knownDataCleared'], report)
 
     def test_deletion_receipt_reports_unconfirmed_retired_upload_execution(self):
         from workers.media.local_worker import cleanup_once

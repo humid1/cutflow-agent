@@ -19,6 +19,7 @@ MAX_SIZE = 1024 ** 3
 MAX_CHUNK = 8 * 1024 * 1024
 UPLOAD_TTL_SECONDS = 24 * 60 * 60
 REQUEST_KEY_RETENTION_SECONDS = 30 * 24 * 60 * 60
+_OWNER_UNCHECKED = object()
 
 
 class UploadError(ValueError):
@@ -198,17 +199,26 @@ class LocalUploads:
             raise UploadError('DATA_MISSING')
         return path
 
-    def erase_retired(self, upload_id: str) -> bool:
+    def retired_owner(self, upload_id: str) -> tuple[bool, str | None]:
+        """Return whether the upload record exists and its owner for cleanup checks."""
+        self._path(upload_id)
+        with self.connect() as db:
+            row = db.execute('SELECT owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
+        return (row is not None, row['owner_id'] if row is not None else None)
+
+    def erase_retired(self, upload_id: str, expected_owner=_OWNER_UNCHECKED) -> bool:
         """Remove one already-retired completed upload, safely retrying a partial removal."""
         path = self._path(upload_id)
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT state FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            row = db.execute('SELECT state, owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
             if row is None:
                 if db.execute('SELECT 1 FROM upload_requests WHERE upload_id=?', (upload_id,)).fetchone():
                     return False
                 return not path.exists() and not path.is_symlink() and not getattr(os.path, 'isjunction', lambda _: False)(path)
             if row['state'] != 'COMPLETE':
+                return False
+            if expected_owner is not _OWNER_UNCHECKED and row['owner_id'] != expected_owner:
                 return False
             if path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path):
                 return False

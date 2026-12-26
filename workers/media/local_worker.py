@@ -161,6 +161,12 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
                 prune()
             except Exception:
                 logging.exception('Project request tombstone cleanup failed; will retry')
+        prune_associations = getattr(revisions, 'prune_cleanup_associations', None)
+        if prune_associations is not None:
+            try:
+                prune_associations()
+            except Exception:
+                logging.exception('Project cleanup association expiry failed; will retry')
     if uploads is not None:
         try:
             uploads.cleanup_expired()
