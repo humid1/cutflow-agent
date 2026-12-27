@@ -5,9 +5,13 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'apps/api'))
+from local_revisions import LocalRevisions
+from instance_identity import bind, components
 
 
 class ArtifactAdminTest(unittest.TestCase):
@@ -16,8 +20,16 @@ class ArtifactAdminTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / 'artifacts'
         self.root.mkdir()
+        self.projects = Path(self.tmp.name) / 'projects.sqlite'
+        LocalRevisions(self.projects)
+        identity = bind(components(projects=self.projects, artifacts=self.root))
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env.start()
+        self.addCleanup(env.stop)
 
     def cli(self, *args):
+        if args and args[0] == 'remove':
+            args = (*args, '--projects-db', str(self.projects))
         return subprocess.run([sys.executable, str(ROOT / 'workers/media/artifact_admin.py'),
                                str(self.root), *args],
                               cwd=ROOT, capture_output=True, text=True, timeout=15)

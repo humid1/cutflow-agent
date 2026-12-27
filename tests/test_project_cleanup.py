@@ -1,5 +1,6 @@
 import sys
 import hashlib
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -17,6 +18,7 @@ sys.path.insert(0, str(ROOT / 'workers/media'))
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions, REQUEST_KEY_RETENTION_SECONDS as PROJECT_KEY_RETENTION
 from local_uploads import LocalUploads, UploadError, REQUEST_KEY_RETENTION_SECONDS as UPLOAD_KEY_RETENTION
+from instance_identity import bind, components
 from project_cleanup import cleanup_project_jobs, scrub_pending_project
 from artifact_cleanup import cleanup_artifacts
 import local_worker
@@ -217,11 +219,13 @@ class ProjectCleanupTest(unittest.TestCase):
         self.assertIsNotNone(self.jobs.get(job))
 
     def test_worker_entrypoint_processes_pending_project_jobs(self):
+        identity = bind(components(projects=self.revisions.database, jobs=self.jobs.database, artifacts=self.artifacts))
         job, output = self.completed(self.project['id'])
         self.revisions.begin_deletion(self.project['id'])
         result = subprocess.run([sys.executable, str(ROOT / 'workers/media/local_worker.py'),
                                  str(self.jobs.database), '--projects', str(self.revisions.database),
-                                 '--artifacts', str(self.artifacts)], cwd=ROOT, capture_output=True, text=True, timeout=15)
+                                 '--artifacts', str(self.artifacts)], cwd=ROOT, capture_output=True, text=True, timeout=15,
+                                env={**os.environ, 'CUTFLOW_INSTANCE_ID': identity})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIsNone(self.jobs.get(job))
         self.assertFalse(output.exists())
@@ -238,6 +242,10 @@ class ProjectScrubTest(unittest.TestCase):
         self.jobs = LocalJobs(self.root / 'jobs.sqlite')
         self.revisions = LocalRevisions(self.root / 'projects.sqlite')
         self.uploads = LocalUploads(self.root / 'uploads')
+        identity = bind(components(self.revisions.database, self.jobs.database, self.uploads.root, self.artifacts))
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env.start()
+        self.addCleanup(env.stop)
         data = b'private original video'
         self.digest = hashlib.sha256(data).hexdigest()
         self.upload = self.uploads.create(len(data), self.digest, request_key='upload-key')

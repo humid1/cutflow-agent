@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import subprocess
 import signal
 import sqlite3
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
 from local_jobs import LocalJobs
 from local_uploads import LocalUploads
 from local_revisions import LocalRevisions
+from instance_identity import InstanceError, components as instance_components, verify_expected
 if __package__:
     from .analyze import analyze, AnalysisError
     from .transcribe import NoSpeechDetected
@@ -54,9 +56,11 @@ def acknowledge_with_retry(jobs: LocalJobs, job_id: str, token: str) -> bool:
 
 
 def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float = 2,
-            artifact_dir: Path | None = None) -> bool:
+            artifact_dir: Path | None = None, instance_guard=None) -> bool:
     if heartbeat_seconds <= 0 or heartbeat_seconds >= lease_seconds:
         raise ValueError('Heartbeat must be positive and shorter than the lease')
+    if instance_guard:
+        instance_guard()
     job = jobs.claim(lease_seconds, kind='analyze')
     if job is None and artifact_dir is not None:
         job = jobs.claim(lease_seconds, kind='preview')
@@ -69,6 +73,8 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
     def heartbeat():
         while not stop.wait(heartbeat_seconds):
             try:
+                if instance_guard:
+                    instance_guard()
                 if not jobs.renew(job['id'], job['token'], lease_seconds):
                     lost.set()
                     break
@@ -78,6 +84,8 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
     def check_cancel():
+        if instance_guard:
+            instance_guard()
         if lost.is_set():
             raise RuntimeError('Task cancelled or lease lost')
     def set_stage(stage):
@@ -114,6 +122,7 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
                              payload.get('targetSec', 45), payload.get('requiredKeyword', ''), payload.get('device', 'cpu'),
                              check_cancel=check_cancel, on_stage=set_stage,
                              work_root=artifact_dir, attempt_id=f"{job['id']}-{job['token']}" if artifact_dir else None, reorder=reorder)
+            check_cancel()
             jobs.finish(job['id'], job['token'], result)
     except Exception as exc:
         stage = exc.stage if isinstance(exc, AnalysisError) else ('render' if isinstance(exc, RenderVersionMismatch) else 'worker')
@@ -129,28 +138,42 @@ def run_one(jobs: LocalJobs, lease_seconds: int = 60, heartbeat_seconds: float =
             pending.extend((current.__cause__, current.__context__))
         code = ('NO_SPEECH' if stage == 'transcribe' and isinstance(cause, NoSpeechDetected)
                 else 'RENDER_VERSION_MISMATCH' if isinstance(cause, RenderVersionMismatch) else None)
-        jobs.fail(job['id'], job['token'], stage, retryable=isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)), code=code)
+        try:
+            if instance_guard:
+                instance_guard()
+            jobs.fail(job['id'], job['token'], stage, retryable=isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)), code=code)
+        except (InstanceError, OSError):
+            can_acknowledge = False
     finally:
         stop.set()
         thread.join()
         if can_acknowledge:
             try:
+                if instance_guard:
+                    instance_guard()
                 acknowledge_with_retry(jobs, job['id'], job['token'])
             except Exception:
                 logging.exception('Could not record task shutdown; cleanup will wait')
     return True
 
 
-def run_loop(jobs: LocalJobs, stop: threading.Event, poll_seconds: float = 2, artifact_dir: Path | None = None) -> None:
+def run_loop(jobs: LocalJobs, stop: threading.Event, poll_seconds: float = 2, artifact_dir: Path | None = None,
+             instance_guard=None) -> None:
     if poll_seconds <= 0:
         raise ValueError('Polling interval must be positive')
     while not stop.is_set():
-        if not run_one(jobs, artifact_dir=artifact_dir):
-            stop.wait(poll_seconds)
+        try:
+            if not run_one(jobs, artifact_dir=artifact_dir, instance_guard=instance_guard):
+                stop.wait(poll_seconds)
+        except (InstanceError, OSError):
+            logging.error('Instance storage check failed; worker stopped')
+            stop.set()
 
 
 def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_dir: Path | None,
-                 revisions: LocalRevisions | None = None) -> None:
+                 revisions: LocalRevisions | None = None, instance_guard=None) -> None:
+    if instance_guard:
+        instance_guard()
     if revisions is not None:
         try:
             revisions.expire_due()
@@ -169,6 +192,8 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
             except Exception:
                 logging.exception('Project cleanup association expiry failed; will retry')
     if uploads is not None:
+        if instance_guard:
+            instance_guard()
         try:
             uploads.cleanup_expired()
         except Exception:
@@ -180,6 +205,8 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
             except Exception:
                 logging.exception('Upload request tombstone cleanup failed; will retry')
     if jobs is not None and artifact_dir is not None:
+        if instance_guard:
+            instance_guard()
         try:
             cleanup_artifacts(jobs, artifact_dir)
         except Exception:
@@ -190,6 +217,8 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
             while True:
                 batch = revisions.pending_deletions_batch(limit=100, after_id=after_id)
                 for project in batch:
+                    if instance_guard:
+                        instance_guard()
                     observation = []
                     try:
                         if jobs is None or artifact_dir is None:
@@ -212,18 +241,27 @@ def cleanup_once(uploads: LocalUploads | None, jobs: LocalJobs | None, artifact_
                 if len(batch) < 100:
                     break
                 after_id = batch[-1]['id']
+        except (InstanceError, OSError):
+            raise
         except Exception:
             logging.exception('Could not list pending deletions; will retry')
 
 
 def cleanup_loop(uploads: LocalUploads | None, stop: threading.Event, interval: float = 900,
                  jobs: LocalJobs | None = None, artifact_dir: Path | None = None,
-                 revisions: LocalRevisions | None = None) -> None:
+                 revisions: LocalRevisions | None = None, instance_guard=None) -> None:
     """Clean expired uploads and stale artifacts independently of long-running jobs."""
     if interval <= 0:
         raise ValueError('Cleanup interval must be positive')
     while not stop.is_set():
-        cleanup_once(uploads, jobs, artifact_dir, revisions)
+        try:
+            if instance_guard:
+                instance_guard()
+            cleanup_once(uploads, jobs, artifact_dir, revisions, instance_guard)
+        except (InstanceError, OSError):
+            logging.error('Instance storage check failed; cleanup stopped')
+            stop.set()
+            break
         if stop.wait(interval):
             break
 
@@ -248,6 +286,7 @@ def main():
     parser.add_argument('--artifacts', type=Path, help='Private directory for completed previews')
     parser.add_argument('--uploads', type=Path, help='Upload directory; clean expired incomplete sessions')
     parser.add_argument('--projects', type=Path, help='Project database; clean quiescent pending-deletion jobs')
+    parser.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'), help='Expected local instance ID')
     parser.add_argument('--cleanup-seconds', type=float, default=900, help='Cleanup interval in watch mode')
     args = parser.parse_args()
     if args.projects and not args.artifacts:
@@ -264,6 +303,12 @@ def main():
         if args.uploads and (not args.uploads.is_dir() or not _existing_store(
                 args.uploads / 'uploads.sqlite', 'uploads', {'id', 'size', 'digest', 'state'})):
             parser.error('Upload directory and database must already exist and be valid')
+    items = instance_components(args.projects, args.database, args.uploads, args.artifacts)
+    try:
+        verify_expected(items, args.instance_id)
+    except (InstanceError, OSError) as exc:
+        parser.error(f'Instance storage check failed: {exc}')
+    instance_guard = lambda: verify_expected(items, args.instance_id)
     if args.artifacts:
         args.artifacts.mkdir(parents=True, exist_ok=True)
     jobs = LocalJobs(args.database)
@@ -272,8 +317,9 @@ def main():
     uploads = LocalUploads(args.uploads) if args.uploads else None
     revisions = LocalRevisions(args.projects) if args.projects else None
     if not args.watch:
-        cleanup_once(uploads, jobs, args.artifacts, revisions)
-        run_one(jobs, artifact_dir=args.artifacts)
+        instance_guard()
+        cleanup_once(uploads, jobs, args.artifacts, revisions, instance_guard)
+        run_one(jobs, artifact_dir=args.artifacts, instance_guard=instance_guard)
         return
     if args.poll_seconds <= 0:
         parser.error('Polling interval must be positive')
@@ -282,11 +328,11 @@ def main():
         stop.set()
     previous_int = signal.signal(signal.SIGINT, request_stop)
     previous_term = signal.signal(signal.SIGTERM, request_stop)
-    cleaner = threading.Thread(target=cleanup_loop, args=(uploads, stop, args.cleanup_seconds, jobs, args.artifacts, revisions), daemon=True) if uploads or args.artifacts else None
+    cleaner = threading.Thread(target=cleanup_loop, args=(uploads, stop, args.cleanup_seconds, jobs, args.artifacts, revisions, instance_guard), daemon=True) if uploads or args.artifacts else None
     try:
         if cleaner:
             cleaner.start()
-        run_loop(jobs, stop, args.poll_seconds, args.artifacts)
+        run_loop(jobs, stop, args.poll_seconds, args.artifacts, instance_guard)
     finally:
         stop.set()
         if cleaner:

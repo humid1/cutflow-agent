@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
+from instance_identity import InstanceError, components as instance_components, verify_expected
 
 if __package__:
     from .artifact_cleanup import ANALYSIS, FINAL, TEMP, is_link
@@ -95,6 +99,8 @@ def main() -> int:
     remove.add_argument('name')
     remove.add_argument('--min-age-hours', type=float, default=24.0)
     remove.add_argument('--confirm', action='store_true')
+    remove.add_argument('--projects-db', type=Path)
+    remove.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
     args = parser.parse_args()
     if args.command == 'list':
         print(json.dumps({'entries': list_entries(args.artifact_dir)}, ensure_ascii=False))
@@ -103,6 +109,9 @@ def main() -> int:
         print(json.dumps({'error': 'CONFIRMATION_REQUIRED'}, ensure_ascii=False))
         return 1
     try:
+        if args.projects_db is None:
+            raise InstanceError('INSTANCE_CONFIGURATION_MISSING')
+        verify_expected(instance_components(projects=args.projects_db, artifacts=args.artifact_dir), args.instance_id)
         kind = remove_entry(args.artifact_dir, args.name, args.min_age_hours)
     except (ValueError, OSError) as exc:
         error = str(exc) if isinstance(exc, ValueError) else 'REMOVE_FAILED'

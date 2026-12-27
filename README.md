@@ -39,13 +39,22 @@ $env:CUTFLOW_UPLOAD_DIR = Join-Path $work 'uploads'
 $env:CUTFLOW_ARTIFACT_DIR = Join-Path $work 'artifacts'
 # 可选：启用邀请会话与按账号过滤资源；不设置时为无认证本机模式
 $env:CUTFLOW_AUTH_DB = Join-Path $work 'auth.sqlite'
+# 仅首次创建全新实例时运行；已有数据请按下方迁移指引绑定
+$created = .venv/Scripts/python workers/media/instance_admin.py create --projects $env:CUTFLOW_LOCAL_DB --jobs $env:CUTFLOW_JOBS_DB --uploads $env:CUTFLOW_UPLOAD_DIR --artifacts $env:CUTFLOW_ARTIFACT_DIR --auth $env:CUTFLOW_AUTH_DB --confirm | ConvertFrom-Json
+if (-not $created.instanceId) { throw '实例创建失败，请检查输出' }
+$env:CUTFLOW_INSTANCE_ID = $created.instanceId
+# 将这个编号保存在独立于数据目录的可信配置中，后续启动时从该配置设置 CUTFLOW_INSTANCE_ID
 .venv/Scripts/python -m uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
 ```
+
+升级已有实例时，先停止 API 和所有执行器，备份数据库及目录，并独立核实这些路径确属同一实例；使用上述命令将 `create` 改成 `bind`，将返回编号保存在数据目录外，再用 `check --expected-id <已保存的编号>` 检查。不使用账号时省略 `--auth`。缺失、未绑定或不一致的组件会阻止启动；绑定不会自动覆盖已有标识。中断恢复、备份和限制见 [实例归属与恢复指引](docs/instance-identity-runbook.md)。
 
 在第二个终端、同一仓库根目录启动任务执行器：
 
 ```powershell
 $work = Join-Path $env:LOCALAPPDATA 'CutFlowDev'
+# 从独立保存的可信配置设置该编号；不要从待检查的数据目录重新推导
+$env:CUTFLOW_INSTANCE_ID = '<已保存的实例编号>'
 .venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts') --uploads (Join-Path $work 'uploads') --projects (Join-Path $work 'projects.sqlite')
 ```
 
@@ -65,7 +74,7 @@ npm run dev
 
 ```powershell
 .venv/Scripts/python workers/media/artifact_admin.py (Join-Path $work 'artifacts') list
-.venv/Scripts/python workers/media/artifact_admin.py (Join-Path $work 'artifacts') remove '.cutflow-render-旧目录名' --confirm
+.venv/Scripts/python workers/media/artifact_admin.py (Join-Path $work 'artifacts') remove '.cutflow-render-旧目录名' --projects-db (Join-Path $work 'projects.sqlite') --confirm
 ```
 
 清理后可核验已知本地残留，并在确认 API 与执行器均已停止写入后压缩 SQLite 数据库；核验只覆盖已知记录、可识别文件和 `-wal`/`-shm`/`-journal` 侧车文件，不代表备份或物理介质已清除：
@@ -75,7 +84,7 @@ npm run dev
 .venv/Scripts/python workers/media/storage_admin.py compact (Join-Path $work 'projects.sqlite') (Join-Path $work 'jobs.sqlite') (Join-Path $work 'uploads/uploads.sqlite') --confirm
 ```
 
-`verify-project` 的 `knownDataCleared` 为三态：`false` 表示发现残留，`null` 表示检查不完整或归属无法确认，`true` 表示提供的范围内支持的检查均完成且未发现已知残留。新清理项目在清理事务中保留项目与素材的最小关联 30 天，核验自动读取；旧记录、过期或损坏的关联仍无法确认。`checkedDataClear` 仅针对已检查范围；查看 `unverifiedChecks` 和共享素材活动引用。`--require-clear` 仅在结果为 `true` 时返回零。务必指定同一实例实际使用的数据库和产物目录并先停止写入；报告不能验证所给路径是否完整，亦不证明备份或物理介质已清除。
+`verify-project` 的 `knownDataCleared` 为三态：`false` 表示发现残留，`null` 表示检查不完整或归属无法确认，`true` 表示提供的范围内支持的检查均完成且未发现已知残留。新清理项目在清理事务中保留项目与素材的最小关联 30 天，核验自动读取；旧记录、过期或损坏的关联仍无法确认。`checkedDataClear` 仅针对已检查范围；查看 `unverifiedChecks` 和共享素材活动引用。`--require-clear` 仅在结果为 `true` 时返回零。实例标识不一致或缺失时不能返回 `true`；停止写入并核实提供范围仍是运维责任，标识不能检测同一实例的旧备份或恶意篡改，亦不证明物理擦除。
 
 关联记录包含项目和素材编号，属于敏感本机元数据，应限制项目数据库及备份的访问。执行器运行时清除过期记录，停止时不会自动清除；读取不会延长保留期，数据库日志和备份可能继续包含旧记录。账号接口不返回该关联，清理回执仍为 `RESIDUAL_REVIEW`。
 
@@ -106,7 +115,7 @@ npm run dev
 ```powershell
 .venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') list
 .venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') list-project (Join-Path $work 'projects.sqlite') '项目编号'
-.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') confirm-stopped '任务编号' '执行令牌'
+.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') confirm-stopped '任务编号' '执行令牌' --projects-db (Join-Path $work 'projects.sqlite')
 ```
 
 新项目的七天期限从创建时开始计算；到期后的新请求会拒绝访问，执行器启动及定期扫描时会推进清理。执行器停止期间不会处理文件；传输中的媒体会在后续数据块发送前重新检查访问状态，撤销后会中断响应，但无法撤回已发送或缓冲的数据。升级前创建的项目默认不自动到期，可在列表中查看提示并手动提交清理。

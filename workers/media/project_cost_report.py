@@ -3,9 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
+from instance_identity import components as instance_components, verify_expected
 
 MAX_LIMIT = 1000
 
@@ -36,11 +41,14 @@ def _safe_file_bytes(root: Path | None, name: str, pattern: str) -> int:
 
 def build_report(projects_db: Path, jobs_db: Path | None = None, uploads_dir: Path | None = None,
                  artifacts_dir: Path | None = None, since_hours: float | None = None,
-                 limit: int = 50) -> dict:
+                 limit: int = 50, instance_id: str | None = None) -> dict:
     if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
         raise ValueError('INVALID_LIMIT')
     if since_hours is not None and (not isinstance(since_hours, (int, float)) or isinstance(since_hours, bool) or since_hours <= 0):
         raise ValueError('INVALID_SINCE_HOURS')
+
+    verify_expected(instance_components(projects_db, jobs_db, uploads_dir, artifacts_dir),
+                    instance_id if instance_id is not None else os.getenv('CUTFLOW_INSTANCE_ID'))
 
     pdb = _open(projects_db)
     try:
@@ -179,10 +187,11 @@ def main() -> int:
     parser.add_argument('--artifacts-dir', type=Path)
     parser.add_argument('--since-hours', type=float, default=None)
     parser.add_argument('--limit', type=int, default=50)
+    parser.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
     args = parser.parse_args()
     try:
         report = build_report(args.projects_db, args.jobs_db, args.uploads_dir,
-                              args.artifacts_dir, args.since_hours, args.limit)
+                              args.artifacts_dir, args.since_hours, args.limit, args.instance_id)
     except (ValueError, sqlite3.Error, OSError) as exc:
         error = str(exc) if isinstance(exc, ValueError) and exc.args and str(exc).isupper() else 'OPERATION_FAILED'
         print(json.dumps({'error': error}, ensure_ascii=False))

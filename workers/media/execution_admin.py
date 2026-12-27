@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -11,14 +12,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
 from local_jobs import LocalJobs
+from instance_identity import components as instance_components, verify_expected
 
 
-def project_executions(database: Path, projects_database: Path, project_id: str) -> dict:
+def project_executions(database: Path, projects_database: Path, project_id: str, instance_id: str | None) -> dict:
     """Read only: identify candidate executions without claiming process termination."""
     if not re.fullmatch(r'[0-9a-f]{32}', project_id):
         raise ValueError('INVALID_PROJECT')
     if not projects_database.is_file():
         raise ValueError('PROJECT_DATABASE_NOT_FOUND')
+    verify_expected(instance_components(projects=projects_database, jobs=database), instance_id)
     with closing(sqlite3.connect(projects_database.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as projects:
         projects.row_factory = sqlite3.Row
         project = projects.execute('SELECT lifecycle_state, scrubbed_at, upload_id, owner_id FROM projects WHERE id=?',
@@ -93,6 +96,7 @@ def main() -> int:
             stream.reconfigure(encoding='utf-8', errors='strict')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('database', type=Path)
+    parser.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('list', help='List unconfirmed executions (contains internal tokens)')
     scoped = commands.add_parser('list-project', help='List candidate unconfirmed executions for a pending project')
@@ -101,6 +105,7 @@ def main() -> int:
     confirm = commands.add_parser('confirm-stopped', help='Record operator confirmation that an execution exited')
     confirm.add_argument('job_id')
     confirm.add_argument('token')
+    confirm.add_argument('--projects-db', type=Path, required=True)
     args = parser.parse_args()
     if not args.database.is_file():
         print(json.dumps({'error': 'DATABASE_NOT_FOUND'}, ensure_ascii=False))
@@ -115,9 +120,23 @@ def main() -> int:
         return 1
     if args.command == 'list-project':
         try:
-            print(json.dumps(project_executions(args.database, args.projects_database, args.project_id), ensure_ascii=False))
+            print(json.dumps(project_executions(args.database, args.projects_database, args.project_id, args.instance_id), ensure_ascii=False))
             return 0
         except (ValueError, sqlite3.Error, OSError) as exc:
+            error = str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else 'OPERATION_FAILED'
+            print(json.dumps({'error': error}, ensure_ascii=False))
+            return 1
+    if args.command == 'confirm-stopped':
+        try:
+            verify_expected(instance_components(projects=args.projects_db, jobs=args.database), args.instance_id)
+        except (ValueError, OSError) as exc:
+            error = str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else 'OPERATION_FAILED'
+            print(json.dumps({'error': error}, ensure_ascii=False))
+            return 1
+    else:
+        try:
+            verify_expected(instance_components(jobs=args.database), args.instance_id)
+        except (ValueError, OSError) as exc:
             error = str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else 'OPERATION_FAILED'
             print(json.dumps({'error': error}, ensure_ascii=False))
             return 1

@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import unittest
 from apps.api.guarded_media import MediaStreamInterrupted
 from apps.api.auth_store import LOGIN_SOURCE_FAILURE_LIMIT
+from apps.api.instance_identity import bind, components
 from pathlib import Path
 
 from unittest.mock import patch
@@ -38,6 +39,10 @@ class OwnedApiTest(unittest.TestCase):
         api.app.state.jobs = api.LocalJobs(root / 'jobs.sqlite')
         api.app.state.artifact_dir = root / 'artifacts'
         api.app.state.artifact_dir.mkdir()
+        identity = bind(components(root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads', root / 'artifacts', root / 'auth.sqlite'))
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env.start()
+        self.addCleanup(env.stop)
         api.app.state.model = None
         self.a, self.b = self.auth.create_account(), self.auth.create_account()
         self.client_a, self.client_b = self.login(self.a), self.login(self.b)
@@ -510,11 +515,11 @@ os._exit(73)
         self.assertEqual([(item['jobId'], item['token']) for item in scoped['executions']], [(job_id, token)])
         self.assertNotIn(upload_b, str(scoped))
         self.assertNotIn('私密主题', str(scoped))
-        confirmed = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id, token],
+        confirmed = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id, token, '--projects-db', str(root / 'projects.sqlite')],
                                    cwd=repo, capture_output=True, timeout=20)
         self.assertEqual(confirmed.returncode, 0, confirmed.stdout.decode('utf-8', errors='replace'))
         self.assertTrue(json.loads(confirmed.stdout.decode('utf-8'))['confirmed'])
-        repeated = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id, token],
+        repeated = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id, token, '--projects-db', str(root / 'projects.sqlite')],
                                   cwd=repo, capture_output=True, timeout=20)
         self.assertEqual(repeated.returncode, 0)
         self.assertFalse(json.loads(repeated.stdout.decode('utf-8'))['confirmed'])

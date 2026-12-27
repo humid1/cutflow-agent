@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
+from instance_identity import InstanceError, MARKER, components as instance_components, verify_expected, verify_databases, require_expected
 
 if __package__:
     from .artifact_cleanup import FINAL, TEMP, ANALYSIS
@@ -57,11 +61,38 @@ def _sidecars(databases: list[Path]) -> list[dict]:
 
 def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = None,
                    uploads_db: Path | None = None, upload_id: str | None = None,
-                   artifacts: Path | None = None) -> dict:
+                   artifacts: Path | None = None, instance_id: str | None = None) -> dict:
     if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
         raise ValueError('INVALID_PROJECT')
     if upload_id is not None and (not isinstance(upload_id, str) or not PROJECT_ID.fullmatch(upload_id)):
         raise ValueError('INVALID_UPLOAD')
+    if not projects_db.is_file():
+        raise ValueError('DATABASE_NOT_FOUND')
+    identity_error = None
+    try:
+        if uploads_db is not None and uploads_db.resolve() != (uploads_db.parent / 'uploads.sqlite').resolve():
+            raise InstanceError('INSTANCE_STORE_UNAVAILABLE')
+        verify_expected(instance_components(projects_db, jobs_db,
+                        uploads_db.parent if uploads_db is not None else None, artifacts),
+                        instance_id if instance_id is not None else os.getenv('CUTFLOW_INSTANCE_ID'))
+    except (InstanceError, OSError) as exc:
+        identity_error = str(exc) if isinstance(exc, InstanceError) else 'INSTANCE_STORE_UNAVAILABLE'
+    if identity_error:
+        unverified = ['instance_identity_unverified']
+        if jobs_db is None:
+            unverified.append('jobs_db_not_provided')
+        if artifacts is None:
+            unverified.append('artifacts_directory_not_provided')
+        elif not artifacts.is_dir():
+            unverified.append('artifacts_directory_unavailable')
+        if uploads_db is None:
+            unverified.append('uploads_db_not_provided')
+        return {'projectId': project_id, 'instanceIdentity': 'unverified', 'project': None,
+                'association': {'status': 'unknown', 'hasUpload': None, 'expiresAt': None},
+                'jobs': {'checked': False}, 'upload': {'checked': False, 'notApplicable': False},
+                'auxiliaryFiles': [], 'knownResiduals': [], 'verificationComplete': False,
+                'unverifiedChecks': unverified, 'checkedDataClear': None, 'knownDataCleared': None,
+                'note': '实例归属无法确认，未扫描业务数据；null 表示无法确认，不代表已清除。'}
     supplied_upload_id = upload_id
     association = {'status': 'unknown', 'hasUpload': None, 'expiresAt': None}
     association_problem = None
@@ -135,6 +166,8 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
     }
     residuals = []
     unverified = []
+    if identity_error:
+        unverified.append('instance_identity_unverified')
     if observation_unavailable:
         unverified.append('cleanup_observations_unavailable')
     if project is None:
@@ -226,6 +259,8 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
         unverified.append('artifact_attribution_requires_jobs_db')
     else:
         for path in sorted(artifacts.iterdir(), key=lambda item: item.name):
+            if path.name == MARKER and identity_error is None:
+                continue
             if any(path.name.startswith(prefix) for job_id in job_ids
                    for prefix in (job_id + '-', '.cutflow-render-' + job_id + '-', '.cf-a-' + job_id + '-')):
                 jobs_report['artifacts'].append(path.name)
@@ -286,6 +321,7 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
         residuals.append('sqlite_sidecar_files')
     return {
         'projectId': project_id,
+        'instanceIdentity': 'verified' if identity_error is None else 'unverified',
         'project': project_report,
         'association': association,
         'jobs': jobs_report,
@@ -333,18 +369,21 @@ def main() -> int:
     verify.add_argument('--artifacts', type=Path)
     verify.add_argument('--require-clear', action='store_true',
                         help='Exit nonzero unless all supported checks are complete and clear')
+    verify.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
     compact = commands.add_parser('compact', help='Checkpoint WAL and VACUUM local SQLite databases')
     compact.add_argument('databases', type=Path, nargs='+')
     compact.add_argument('--confirm', action='store_true')
+    compact.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
     args = parser.parse_args()
     try:
         if args.command == 'verify-project':
             result = verify_project(args.projects_db, args.project_id, args.jobs_db,
-                                    args.uploads_db, args.upload_id, args.artifacts)
+                                    args.uploads_db, args.upload_id, args.artifacts, args.instance_id)
         else:
             if not args.confirm:
                 print(json.dumps({'error': 'CONFIRMATION_REQUIRED'}, ensure_ascii=False))
                 return 1
+            require_expected(verify_databases(args.databases), args.instance_id)
             result = {'databases': [compact_database(path) for path in args.databases]}
     except (ValueError, sqlite3.Error, OSError) as exc:
         error = str(exc) if isinstance(exc, ValueError) and exc.args and str(exc).isupper() else 'OPERATION_FAILED'

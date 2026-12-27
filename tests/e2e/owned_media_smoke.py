@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / 'workers' / 'media'))
 
 from fastapi.testclient import TestClient
 from apps.api import main as api
+from apps.api.instance_identity import MARKER, bind, components, verify_expected
 from local_worker import cleanup_once, run_one
 
 
@@ -31,6 +32,10 @@ def run() -> dict:
         api.app.state.model = None
         api.app.state.artifact_dir = root / 'artifacts'
         api.app.state.artifact_dir.mkdir()
+        api._instance_items = components(root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads',
+                                         root / 'artifacts', root / 'auth.sqlite')
+        api._instance_id = bind(api._instance_items)
+        guard = lambda: verify_expected(api._instance_items, api._instance_id)
         accounts = [api.app.state.auth.create_account() for _ in range(2)]
         with TestClient(api.app) as first, TestClient(api.app) as second:
             def login(client, account):
@@ -70,7 +75,7 @@ def run() -> dict:
                                   'captionOverrides': []})
             version = {'intentId': project['intentId'], 'revision': revision['revision']}
             def execute(job_id):
-                if not run_one(api.app.state.jobs, artifact_dir=api.app.state.artifact_dir):
+                if not run_one(api.app.state.jobs, artifact_dir=api.app.state.artifact_dir, instance_guard=guard):
                     raise RuntimeError('Worker did not claim the task')
                 job = call(first, 'GET', f'/api/local/jobs/{job_id}')
                 if job['state'] != 'SUCCEEDED':
@@ -100,14 +105,15 @@ def run() -> dict:
             deletion = first.delete(base, headers={'X-Cutflow-Confirm': 'delete'})
             if deletion.status_code != 202 or first.get(media_url).status_code != 404:
                 raise RuntimeError('Deletion did not fence media access')
-            cleanup_once(api.app.state.uploads, api.app.state.jobs, api.app.state.artifact_dir, api.app.state.revisions)
+            cleanup_once(api.app.state.uploads, api.app.state.jobs, api.app.state.artifact_dir, api.app.state.revisions, guard)
             receipts = call(first, 'GET', '/api/local/deletions')['deletions']
             if len(receipts) != 1 or receipts[0]['state'] != 'RESIDUAL_REVIEW':
                 raise RuntimeError('Cleanup did not reach residual review')
             if second.get('/api/local/deletions').json()['deletions']:
                 raise RuntimeError('Another account can access the deletion receipt')
             if (managed_source.exists() or api.app.state.jobs.get(preview['jobId']) is not None or
-                    api.app.state.jobs.get(export['jobId']) is not None or any(api.app.state.artifact_dir.iterdir())):
+                    api.app.state.jobs.get(export['jobId']) is not None or
+                    {path.name for path in api.app.state.artifact_dir.iterdir()} != {MARKER}):
                 raise RuntimeError('Known managed files or task records remain after cleanup')
             return {'sourceDurationMs': 60000, 'candidateCount': len(plan['candidates']),
                     'previewRetry': 'SUCCEEDED', 'exportRetry': 'SUCCEEDED', 'rangeStatus': media.status_code,

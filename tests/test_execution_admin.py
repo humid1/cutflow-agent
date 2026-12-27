@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -6,11 +7,13 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'apps/api'))
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
+from instance_identity import bind, components
 
 
 class ExecutionAdminTest(unittest.TestCase):
@@ -18,6 +21,11 @@ class ExecutionAdminTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.jobs = LocalJobs(Path(self.tmp.name) / 'jobs.sqlite')
+        self.projects = LocalRevisions(Path(self.tmp.name) / 'projects.sqlite')
+        identity = bind(components(projects=self.projects.database, jobs=self.jobs.database))
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env.start()
+        self.addCleanup(env.stop)
 
     def cli(self, *args):
         return subprocess.run([sys.executable, str(ROOT / 'workers/media/execution_admin.py'),
@@ -25,7 +33,7 @@ class ExecutionAdminTest(unittest.TestCase):
                               cwd=ROOT, capture_output=True, text=True, encoding='utf-8', timeout=15)
 
     def test_project_scope_tracks_shared_source_and_fails_closed_on_inconsistent_metadata(self):
-        revisions = LocalRevisions(Path(self.tmp.name) / 'projects.sqlite')
+        revisions = self.projects
         owner, other = 'a' * 32, 'b' * 32
         upload = 'c' * 32
         sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '私密原话'}]
@@ -63,7 +71,7 @@ class ExecutionAdminTest(unittest.TestCase):
         self.assertEqual(refused.returncode, 1)
 
     def test_project_scope_refuses_untracked_or_orphan_execution_without_mutation(self):
-        revisions = LocalRevisions(Path(self.tmp.name) / 'projects.sqlite')
+        revisions = self.projects
         project = revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '')
         revisions.begin_deletion(project['id'])
         job = self.jobs.create('preview', {'projectId': project['id']})
@@ -88,19 +96,19 @@ class ExecutionAdminTest(unittest.TestCase):
         items = json.loads(listed.stdout)['executions']
         self.assertEqual([(item['jobId'], item['token'], item['activeLease']) for item in items],
                          [(job, claim['token'], True)])
-        refused = self.cli('confirm-stopped', job, claim['token'])
+        refused = self.cli('confirm-stopped', job, claim['token'], '--projects-db', str(self.projects.database))
         self.assertEqual(refused.returncode, 1)
         self.assertEqual(json.loads(refused.stdout)['error'], 'EXECUTION_ACTIVE')
         with self.jobs.connect() as db:
             db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job,))
-        confirmed = self.cli('confirm-stopped', job, claim['token'])
+        confirmed = self.cli('confirm-stopped', job, claim['token'], '--projects-db', str(self.projects.database))
         self.assertEqual(confirmed.returncode, 0, confirmed.stdout)
         self.assertTrue(json.loads(confirmed.stdout)['confirmed'])
-        again = self.cli('confirm-stopped', job, claim['token'])
+        again = self.cli('confirm-stopped', job, claim['token'], '--projects-db', str(self.projects.database))
         self.assertEqual(again.returncode, 0)
         self.assertFalse(json.loads(again.stdout)['confirmed'])
         self.assertEqual(json.loads(self.cli('list').stdout), {'executions': []})
-        missing = self.cli('confirm-stopped', job, 'missing')
+        missing = self.cli('confirm-stopped', job, 'missing', '--projects-db', str(self.projects.database))
         self.assertEqual(missing.returncode, 1)
         self.assertEqual(json.loads(missing.stdout)['error'], 'EXECUTION_NOT_FOUND')
 
@@ -112,7 +120,7 @@ class ExecutionAdminTest(unittest.TestCase):
             db.execute('CREATE TABLE unrelated (id INTEGER)')
             db.commit()
         for path, expected in ((missing, 'DATABASE_NOT_FOUND'), (wrong, 'INVALID_JOBS_DATABASE')):
-            for command in (['list'], ['confirm-stopped', 'a' * 32, 'token']):
+            for command in (['list'], ['confirm-stopped', 'a' * 32, 'token', '--projects-db', str(self.projects.database)]):
                 result = subprocess.run([sys.executable, str(ROOT / 'workers/media/execution_admin.py'),
                                          str(path), *command], cwd=ROOT, capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 1)

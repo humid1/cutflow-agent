@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +14,7 @@ sys.path.insert(0, str(ROOT / 'workers/media'))
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
 from local_uploads import LocalUploads
+from instance_identity import bind, components
 import local_worker
 
 
@@ -28,6 +30,10 @@ class CleanupReportTest(unittest.TestCase):
         self.revisions = LocalRevisions(self.projects_db)
         self.jobs = LocalJobs(self.jobs_db)
         self.uploads = LocalUploads(self.root / 'uploads')
+        identity = bind(components(self.projects_db, self.jobs_db, self.uploads.root, self.artifacts))
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env.start()
+        self.addCleanup(env.stop)
 
     def cli(self, *args):
         return subprocess.run([sys.executable, str(ROOT / 'workers/media/cleanup_report.py'), *args],

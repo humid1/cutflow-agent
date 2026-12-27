@@ -25,6 +25,7 @@ from apps.api.guarded_media import GuardedMediaResponse
 from apps.api.local_revisions import LocalRevisions, Conflict
 from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 from apps.api.local_jobs import LocalJobs
+from apps.api.instance_identity import InstanceError, components as instance_components, verify_expected
 from workers.media.probe import probe as probe_media, MediaError, media_error_detail
 from workers.media.render_profile import RENDER_VERSION
 from workers.media.revision_render import revision_srt
@@ -33,6 +34,15 @@ SESSION_COOKIE = 'cutflow_session'
 CSRF_COOKIE = 'cutflow_csrf'
 
 app = FastAPI(title='CutFlow local planning prototype')
+_instance_items = instance_components(
+    *(Path(os.environ[name]) if os.getenv(name) else None for name in
+      ('CUTFLOW_LOCAL_DB', 'CUTFLOW_JOBS_DB', 'CUTFLOW_UPLOAD_DIR', 'CUTFLOW_ARTIFACT_DIR', 'CUTFLOW_AUTH_DB')))
+_instance_id = os.getenv('CUTFLOW_INSTANCE_ID')
+if _instance_items:
+    try:
+        verify_expected(_instance_items, _instance_id)
+    except InstanceError as exc:
+        raise RuntimeError(f'Local instance storage check failed: {exc}') from None
 app.state.revisions = LocalRevisions(Path(os.environ['CUTFLOW_LOCAL_DB'])) if os.getenv('CUTFLOW_LOCAL_DB') else None
 app.state.uploads = LocalUploads(Path(os.environ['CUTFLOW_UPLOAD_DIR'])) if os.getenv('CUTFLOW_UPLOAD_DIR') else None
 app.state.jobs = LocalJobs(Path(os.environ['CUTFLOW_JOBS_DB'])) if os.getenv('CUTFLOW_JOBS_DB') else None
@@ -119,6 +129,16 @@ async def attach_trace_id(request: Request, call_next):
     response = await call_next(request)
     response.headers['X-Trace-Id'] = trace_id
     return response
+
+
+@app.middleware('http')
+async def verify_local_instance(request: Request, call_next):
+    if request.url.path.startswith('/api/local/') and _instance_items:
+        try:
+            await run_in_threadpool(verify_expected, _instance_items, _instance_id)
+        except (InstanceError, OSError):
+            return error_response(request, 503, 'Local instance storage unavailable', 'INSTANCE_STORAGE_UNAVAILABLE')
+    return await call_next(request)
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -344,6 +364,11 @@ def require_available_upload(upload_id: str) -> None:
 
 
 def media_session_active(request: Request, owner_id: str | None) -> bool:
+    if _instance_items:
+        try:
+            verify_expected(_instance_items, _instance_id)
+        except (InstanceError, OSError):
+            return False
     store = app.state.auth
     if store is None:
         return owner_id is None

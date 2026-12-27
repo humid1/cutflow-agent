@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
 from local_revisions import CLEANUP_OBSERVATIONS
+from instance_identity import InstanceError, components as instance_components, verify_expected
 
 
 def _open(database: Path) -> sqlite3.Connection:
@@ -46,9 +48,16 @@ def _has_unconfirmed(db: sqlite3.Connection, job_ids: list[str]) -> bool:
                       job_ids).fetchone() is not None
 
 
-def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 100) -> dict:
+def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 100,
+                 instance_id: str | None = None) -> dict:
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError('INVALID_LIMIT')
+    try:
+        verify_expected(instance_components(projects=projects_db, jobs=jobs_db),
+                        instance_id if instance_id is not None else os.getenv('CUTFLOW_INSTANCE_ID'))
+        identity_verified = True
+    except (InstanceError, OSError):
+        identity_verified = False
     db = _open(projects_db)
     try:
         now = db.execute('SELECT unixepoch()').fetchone()[0]
@@ -68,8 +77,8 @@ def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 10
     finally:
         db.close()
     jobs = None
-    diagnostics_unavailable = False
-    if jobs_db is not None:
+    diagnostics_unavailable = not identity_verified
+    if jobs_db is not None and identity_verified:
         try:
             jobs = _open(jobs_db)
             malformed = jobs.execute("SELECT 1 FROM jobs WHERE "
@@ -77,7 +86,7 @@ def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 10
                 "(result IS NOT NULL AND CASE WHEN json_valid(result) THEN json_type(result) ELSE NULL END IS NOT 'object') LIMIT 1").fetchone()
             orphan = jobs.execute('SELECT 1 FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
                                   'WHERE e.stopped_at IS NULL AND j.id IS NULL LIMIT 1').fetchone()
-            diagnostics_unavailable = malformed is not None or orphan is not None
+            diagnostics_unavailable = diagnostics_unavailable or malformed is not None or orphan is not None
         except (ValueError, sqlite3.Error):
             diagnostics_unavailable = True
     items = []
@@ -123,6 +132,7 @@ def build_report(projects_db: Path, jobs_db: Path | None = None, limit: int = 10
             by_last_attempt[reason] = by_last_attempt.get(reason, 0) + 1
     return {
         'generatedAt': now,
+        'instanceIdentity': 'verified' if identity_verified else 'unverified',
         'totalDeleting': len(items),
         'byState': by_state,
         'byBlocker': by_blocker,
@@ -142,9 +152,10 @@ def main() -> int:
     parser.add_argument('projects_db', type=Path)
     parser.add_argument('--jobs-db', type=Path)
     parser.add_argument('--limit', type=int, default=100)
+    parser.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
     args = parser.parse_args()
     try:
-        report = build_report(args.projects_db, args.jobs_db, args.limit)
+        report = build_report(args.projects_db, args.jobs_db, args.limit, args.instance_id)
     except (ValueError, sqlite3.Error, OSError) as exc:
         error = str(exc) if isinstance(exc, ValueError) and exc.args and str(exc).isupper() else 'OPERATION_FAILED'
         print(json.dumps({'error': error}, ensure_ascii=False))

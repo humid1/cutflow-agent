@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / 'workers/media'))
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions, CLEANUP_ASSOCIATION_RETENTION_SECONDS
 from local_uploads import LocalUploads
+from instance_identity import bind, components
 import local_worker
 import storage_admin
 
@@ -31,6 +32,10 @@ class StorageAdminTest(unittest.TestCase):
         self.revisions = LocalRevisions(self.projects_db)
         self.jobs = LocalJobs(self.jobs_db)
         self.uploads = LocalUploads(self.uploads_db.parent)
+        identity = bind(components(self.projects_db, self.jobs_db, self.uploads_db.parent, self.artifacts))
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env.start()
+        self.addCleanup(env.stop)
 
     def cli(self, *args):
         result = subprocess.run([sys.executable, str(ROOT / 'workers/media/storage_admin.py'), *args],

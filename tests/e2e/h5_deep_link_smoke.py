@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
 from local_uploads import LocalUploads
+from instance_identity import bind, components
 from workers.media.render_profile import RENDER_VERSION
 
 
@@ -180,6 +181,7 @@ def main() -> int:
         artifacts = root / 'artifacts'
         artifacts.mkdir()
         ids = seed(root)
+        instance_id = bind(components(root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads', artifacts))
         env = {key: value for key, value in os.environ.items()
                if not key.startswith('CUTFLOW_') and key != 'PYTHONPATH'}
         env.update({
@@ -187,6 +189,7 @@ def main() -> int:
             'CUTFLOW_JOBS_DB': str(root / 'jobs.sqlite'),
             'CUTFLOW_UPLOAD_DIR': str(root / 'uploads'),
             'CUTFLOW_ARTIFACT_DIR': str(artifacts),
+            'CUTFLOW_INSTANCE_ID': instance_id,
         })
         api_log = (root / 'api.log').open('w', encoding='utf-8')
         vite_log = (root / 'vite.log').open('w', encoding='utf-8')

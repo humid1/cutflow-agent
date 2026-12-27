@@ -39,13 +39,21 @@ $env:CUTFLOW_UPLOAD_DIR = Join-Path $work 'uploads'
 $env:CUTFLOW_ARTIFACT_DIR = Join-Path $work 'artifacts'
 # Optional: enable invitation sessions and owner-filtered resources; omit for unauthenticated local mode
 $env:CUTFLOW_AUTH_DB = Join-Path $work 'auth.sqlite'
+# Run only for a brand-new instance; bind existing data using the migration guidance below.
+$created = .venv/Scripts/python workers/media/instance_admin.py create --projects $env:CUTFLOW_LOCAL_DB --jobs $env:CUTFLOW_JOBS_DB --uploads $env:CUTFLOW_UPLOAD_DIR --artifacts $env:CUTFLOW_ARTIFACT_DIR --auth $env:CUTFLOW_AUTH_DB --confirm | ConvertFrom-Json
+if (-not $created.instanceId) { throw 'Instance creation failed; inspect the output' }
+$env:CUTFLOW_INSTANCE_ID = $created.instanceId
+# Record this ID in trusted configuration outside the data directories for subsequent starts.
 .venv/Scripts/python -m uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
 ```
+
+For an existing instance, stop the API and all workers, back up the databases and directories, and independently establish that the selected paths belong together. Replace `create` with `bind`, record the returned ID outside the data directories, then use `check --expected-id <recorded-id>`. Omit `--auth` when authentication is disabled. Missing, unbound or inconsistent components block startup; binding never silently replaces an existing marker. See the [instance identity and recovery runbook](docs/instance-identity-runbook.md) for interruptions, backups and limitations.
 
 In a second terminal at the repository root, start the worker:
 
 ```powershell
 $work = Join-Path $env:LOCALAPPDATA 'CutFlowDev'
+$env:CUTFLOW_INSTANCE_ID = '<independently-recorded-instance-id>'
 .venv/Scripts/python workers/media/local_worker.py (Join-Path $work 'jobs.sqlite') --watch --artifacts (Join-Path $work 'artifacts') --uploads (Join-Path $work 'uploads') --projects (Join-Path $work 'projects.sqlite')
 ```
 
@@ -65,7 +73,7 @@ After confirming an unmarked legacy temporary directory is no longer in use, ins
 
 ```powershell
 .venv/Scripts/python workers/media/artifact_admin.py (Join-Path $work 'artifacts') list
-.venv/Scripts/python workers/media/artifact_admin.py (Join-Path $work 'artifacts') remove '.cutflow-render-old-name' --confirm
+.venv/Scripts/python workers/media/artifact_admin.py (Join-Path $work 'artifacts') remove '.cutflow-render-old-name' --projects-db (Join-Path $work 'projects.sqlite') --confirm
 ```
 
 After cleanup, verify known local residuals and compact SQLite databases once the API and workers have stopped writing. Verification covers only known records, identifiable files and `-wal`/`-shm`/`-journal` sidecar files; it does not prove backups or physical media were erased:
@@ -75,7 +83,7 @@ After cleanup, verify known local residuals and compact SQLite databases once th
 .venv/Scripts/python workers/media/storage_admin.py compact (Join-Path $work 'projects.sqlite') (Join-Path $work 'jobs.sqlite') (Join-Path $work 'uploads/uploads.sqlite') --confirm
 ```
 
-`verify-project` reports `knownDataCleared` as `false` when residuals are found, `null` when evidence is incomplete or ownership cannot be established, and `true` when all supported checks in the supplied scope are complete and clear. New cleanups retain the minimal project-to-upload association transactionally for 30 days, allowing automatic lookup; legacy, expired or invalid associations remain unknown. `checkedDataClear` covers only checks actually performed; inspect `unverifiedChecks` and active shared-upload references. `--require-clear` exits zero only for `true`. Supply the actual databases and artifact directory of the same instance and stop writes first; the report cannot establish that the supplied paths are complete or prove erasure of backups or physical media.
+`verify-project` reports `knownDataCleared` as `false` when residuals are found, `null` when evidence is incomplete or ownership cannot be established, and `true` when all supported checks in the supplied scope are complete and clear. New cleanups retain the minimal project-to-upload association transactionally for 30 days; legacy, expired or invalid associations remain unknown. Inspect `unverifiedChecks` and shared-upload references; `--require-clear` exits zero only for `true`. Missing or mismatched instance markers prevent `true`. Stop writes and verify the supplied scope: markers cannot identify stale backups of the same instance, prevent tampering, or prove physical erasure.
 
 Association records contain project and upload identifiers, which are sensitive local metadata; restrict access to the project database and backups. Running workers prune expired records; stopped workers cannot do so. Reads do not extend retention, and database journals and backups may retain old records. Account APIs do not return the association, and cleanup receipts remain `RESIDUAL_REVIEW`.
 
@@ -106,7 +114,7 @@ If a pending deletion stays blocked by an unconfirmed execution after an abnorma
 ```powershell
 .venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') list
 .venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') list-project (Join-Path $work 'projects.sqlite') 'project-id'
-.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') confirm-stopped 'job-id' 'execution-token'
+.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') confirm-stopped 'job-id' 'execution-token' --projects-db (Join-Path $work 'projects.sqlite')
 ```
 
 The seven-day period for new projects starts at creation. New requests are denied after expiry, and the worker advances cleanup at startup and on its periodic scan. No files are processed while the worker is stopped. Media transfers recheck access before subsequent blocks and abort when access is revoked, but already sent or buffered data cannot be recalled. Projects created before this upgrade are not automatically expired; the project list shows this and they can be submitted for cleanup manually.
