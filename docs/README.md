@@ -44,6 +44,8 @@
 
 上传备份完整性：[实施计划与验收边界](upload-backup-integrity-plan.md) · [三轮审计](audits/19-upload-backup-integrity.md)。
 
+上传放弃恢复：[实施计划](upload-discard-recovery-plan.md) · [三轮审计](audits/20-upload-discard-recovery.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

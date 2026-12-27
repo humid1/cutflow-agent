@@ -71,6 +71,34 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
+    def test_discard_failure_returns_retryable_error_and_hides_closed_session(self):
+        data = b'partially-uploaded-video'
+        body = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+        headers = {'Idempotency-Key': 'discard-test'}
+        upload = self.client_a.post('/api/local/uploads', headers=headers, json=body).json()['id']
+        path = api.app.state.uploads._path(upload)
+        self.assertEqual(self.client_a.patch(f'/api/local/uploads/{upload}',
+            headers={'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}, content=data[:5]).status_code, 200)
+        original = type(path).unlink
+        def locked(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError('locked')
+            return original(candidate, *args, **kwargs)
+        with patch.object(type(path), 'unlink', locked):
+            response = self.client_a.delete(f'/api/local/uploads/{upload}')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['detail']['code'], 'DISCARD_PENDING')
+        self.assertEqual(self.client_a.get(f'/api/local/uploads/{upload}').status_code, 410)
+        self.assertEqual(self.client_a.post('/api/local/uploads', headers=headers, json=body).status_code, 410)
+        self.assertEqual(self.client_b.get(f'/api/local/uploads/{upload}').status_code, 404)
+        self.assertEqual(self.client_b.delete(f'/api/local/uploads/{upload}').status_code, 404)
+        self.assertEqual(self.client_a.post(f'/api/local/uploads/{upload}/finish').status_code, 409)
+        self.assertEqual(self.client_a.delete(f'/api/local/uploads/{upload}').status_code, 204)
+        self.assertFalse(path.exists())
+        created = self.client_a.post('/api/local/uploads', headers=headers, json=body)
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertNotEqual(created.json()['id'], upload)
+
     def test_keyword_precheck_is_not_authority_for_saving_project(self):
         sentences = [{'id': 's1', 'startMs': 0, 'endMs': 20000, 'text': '阴天的窗边。'},
                      {'id': 's2', 'startMs': 20000, 'endMs': 40000, 'text': '窗边布光。'}]

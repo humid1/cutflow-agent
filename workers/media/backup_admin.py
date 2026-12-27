@@ -163,8 +163,10 @@ def _validate_relationships(data: Path, has_auth: bool) -> int:
             upload_id = upload['id']
             if not isinstance(upload_id, str) or not HEX32.fullmatch(upload_id):
                 raise BackupError('BACKUP_UPLOAD_INVALID')
-            if upload['state'] not in ('OPEN', 'COMPLETE'):
+            if upload['state'] not in ('OPEN', 'COMPLETE', 'DISCARDING'):
                 raise BackupError('BACKUP_UPLOAD_INVALID')
+            if upload['state'] == 'DISCARDING':
+                continue
             if projects.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
                 continue
             if upload['state'] == 'OPEN' and type(upload['expires_at']) is int and upload['expires_at'] <= upload['now']:

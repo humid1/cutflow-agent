@@ -285,7 +285,8 @@ def conflict_http_error(exc: Conflict) -> HTTPException:
 
 def upload_http_error(exc: UploadError) -> HTTPException:
     code = str(exc)
-    status = {'NOT_FOUND': 404, 'EXPIRED': 410, 'OFFSET_CONFLICT': 409, 'UPLOAD_CLOSED': 409, 'IDEMPOTENCY_CONFLICT': 409,
+    status = {'NOT_FOUND': 404, 'EXPIRED': 410, 'UPLOAD_DISCARDED': 410, 'DISCARD_PENDING': 503,
+              'OFFSET_CONFLICT': 409, 'UPLOAD_CLOSED': 409, 'IDEMPOTENCY_CONFLICT': 409,
               'INCOMPLETE': 409, 'DIGEST_MISMATCH': 422, 'SIZE_EXCEEDED': 413}.get(code, 422)
     return HTTPException(status_code=status, detail={'code': code})
 

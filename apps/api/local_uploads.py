@@ -46,6 +46,12 @@ class LocalUploads:
             if 'owner_id' not in {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}:
                 db.execute('ALTER TABLE uploads ADD COLUMN owner_id TEXT')
             db.execute('CREATE INDEX IF NOT EXISTS uploads_owner_idx ON uploads(owner_id, id)')
+            # Older API processes do not recognize DISCARDING and could try to
+            # finish it. Keep the committed discard state irreversible even if
+            # such a process is accidentally left running during an upgrade.
+            db.execute("""CREATE TRIGGER IF NOT EXISTS upload_discard_barrier
+                BEFORE UPDATE ON uploads WHEN OLD.state='DISCARDING'
+                BEGIN SELECT RAISE(ABORT, 'UPLOAD_DISCARDED'); END""")
 
     @contextmanager
     def connect(self):
@@ -82,9 +88,11 @@ class LocalUploads:
                 if old:
                     if old['size'] != size or old['digest'] != digest:
                         raise UploadError('IDEMPOTENCY_CONFLICT')
-                    existing = db.execute('SELECT owner_id FROM uploads WHERE id=?', (old['upload_id'],)).fetchone()
+                    existing = db.execute('SELECT owner_id, state FROM uploads WHERE id=?', (old['upload_id'],)).fetchone()
                     if existing is None or existing['owner_id'] != owner_id:
                         raise UploadError('IDEMPOTENCY_CONFLICT')
+                    if existing['state'] == 'DISCARDING':
+                        raise UploadError('UPLOAD_DISCARDED')
                     return old['upload_id']
             db.execute('INSERT INTO uploads (id,size,digest,expires_at,owner_id) VALUES (?,?,?,unixepoch()+?,?)',
                        (upload_id, size, digest, UPLOAD_TTL_SECONDS, owner_id))
@@ -105,6 +113,8 @@ class LocalUploads:
             row = db.execute('SELECT owner_id, size, offset, state, expires_at, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
         if not row or (owner_id is not None and row['owner_id'] != owner_id):
             raise UploadError('NOT_FOUND')
+        if row['state'] == 'DISCARDING':
+            raise UploadError('UPLOAD_DISCARDED')
         if row['state'] == 'OPEN' and row['expires_at'] <= row['now']:
             raise UploadError('EXPIRED')
         return {key: row[key] for key in ('size', 'offset', 'state', 'expires_at')}
@@ -153,6 +163,8 @@ class LocalUploads:
                 if validate is not None:
                     validate(path)
                 return path
+            if row['state'] != 'OPEN':
+                raise UploadError('UPLOAD_CLOSED')
             if row['expires_at'] <= row['now']:
                 raise UploadError('EXPIRED')
             if row['offset'] != row['size'] or not path.is_file():
@@ -171,7 +183,7 @@ class LocalUploads:
             return path
 
     def discard(self, upload_id: str, owner_id: str | None = None) -> bool:
-        """Discard an unfinished session; keep completed assets intact."""
+        """Persist discard intent before removing an unfinished upload's file."""
         require_owner_or_legacy(owner_id)
         path = self._path(upload_id)
         with self.connect() as db:
@@ -179,12 +191,19 @@ class LocalUploads:
             row = db.execute('SELECT state, owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
             if not row or (owner_id is not None and row['owner_id'] != owner_id):
                 return False
-            if row['state'] != 'OPEN':
+            if row['state'] not in ('OPEN', 'DISCARDING'):
                 raise UploadError('UPLOAD_CLOSED')
-            path.unlink(missing_ok=True)
-            db.execute('DELETE FROM upload_requests WHERE upload_id=?', (upload_id,))
-            db.execute('DELETE FROM uploads WHERE id=?', (upload_id,))
-            return True
+            db.execute("UPDATE uploads SET state='DISCARDING' WHERE id=? AND state='OPEN'", (upload_id,))
+        try:
+            with self.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute("SELECT 1 FROM uploads WHERE id=? AND state='DISCARDING'", (upload_id,)).fetchone():
+                    path.unlink(missing_ok=True)
+                    db.execute('DELETE FROM upload_requests WHERE upload_id=?', (upload_id,))
+                    db.execute("DELETE FROM uploads WHERE id=? AND state='DISCARDING'", (upload_id,))
+        except OSError:
+            raise UploadError('DISCARD_PENDING') from None
+        return True
 
     def completed_path(self, upload_id: str, owner_id: str | None = None) -> Path:
         require_owner_or_legacy(owner_id)
@@ -244,20 +263,20 @@ class LocalUploads:
                               (retention_seconds,)).rowcount
 
     def cleanup_expired(self) -> int:
-        """Clean expired sessions independently; leave locked files for the next pass."""
+        """Clean expired or discarded sessions; leave locked files for the next pass."""
         with self.connect() as db:
             ids = [row['id'] for row in db.execute(
-                "SELECT id FROM uploads WHERE state='OPEN' AND expires_at<=unixepoch()").fetchall()]
+                "SELECT id FROM uploads WHERE state='DISCARDING' OR (state='OPEN' AND expires_at<=unixepoch())").fetchall()]
         removed = 0
         for upload_id in ids:
             if not valid_owner(upload_id):
-                logging.warning('An expired upload has an invalid identifier; manual review required')
+                logging.warning('A pending upload cleanup has an invalid identifier; manual review required')
                 continue
             try:
                 with self.connect() as db:
                     db.execute('BEGIN IMMEDIATE')
-                    eligible = db.execute("SELECT 1 FROM uploads WHERE id=? AND state='OPEN' "
-                                          'AND expires_at<=unixepoch()', (upload_id,)).fetchone()
+                    eligible = db.execute("SELECT 1 FROM uploads WHERE id=? AND (state='DISCARDING' OR "
+                                          "(state='OPEN' AND expires_at<=unixepoch()))", (upload_id,)).fetchone()
                     if not eligible:
                         continue
                     self._path(upload_id).unlink(missing_ok=True)
@@ -266,5 +285,5 @@ class LocalUploads:
                     removed += 1
             except OSError:
                 # Do not reveal local paths or identifiers in logs.
-                logging.warning('Could not clean an expired upload; will retry')
+                logging.warning('Could not clean a pending upload; will retry')
         return removed

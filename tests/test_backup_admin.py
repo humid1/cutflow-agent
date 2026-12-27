@@ -523,6 +523,85 @@ LocalUploads(Path(sys.argv[1])).append(sys.argv[2], 4, b'partial-', owner_id=sys
         self.restore('partial-cleanup', 'partial-cleanup-restored', backup)
         self.assertFalse((self.root / 'partial-cleanup-restored' / 'uploads' / (self.upload + '.bin')).exists())
 
+    def test_interrupted_discard_survives_backup_and_worker_resumes_cleanup(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        data = b'private-partial-upload'
+        digest = hashlib.sha256(data).hexdigest()
+        other = self.uploads.create(len(data), digest, owner_id=owner_b)
+        self.uploads.append(other, 0, data, owner_id=owner_b)
+        self.uploads.finish(other, owner_id=owner_b)
+        script = '''
+import os, sys
+from pathlib import Path
+from local_uploads import LocalUploads
+original = Path.unlink
+def crash(path, *args, **kwargs):
+    if path.name == sys.argv[2] + '.bin':
+        if sys.argv[4] == 'after': original(path, *args, **kwargs)
+        os._exit(73)
+    return original(path, *args, **kwargs)
+Path.unlink = crash
+LocalUploads(Path(sys.argv[1])).discard(sys.argv[2], sys.argv[3])
+'''
+        for when in ('before', 'after'):
+            with self.subTest(interruption=when):
+                upload = self.uploads.create(len(data), digest, 'discard-' + when, owner_a)
+                self.uploads.append(upload, 0, data[:5], owner_id=owner_a)
+                path = self.uploads.root / (upload + '.bin')
+                env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api')}
+                proc = subprocess.run([sys.executable, '-c', script, str(self.uploads.root), upload, owner_a, when],
+                                      cwd=ROOT, env=env, capture_output=True, timeout=20)
+                self.assertEqual(proc.returncode, 73)
+                self.assertEqual(path.exists(), when == 'before')
+                with self.assertRaisesRegex(UploadError, 'UPLOAD_DISCARDED'):
+                    self.uploads.status(upload, owner_a)
+                with self.assertRaisesRegex(UploadError, 'NOT_FOUND'):
+                    self.uploads.status(upload, owner_b)
+                with self.assertRaisesRegex(UploadError, 'UPLOAD_CLOSED'):
+                    self.uploads.finish(upload, owner_id=owner_a)
+                backup = self.create('discard-backup-' + when)
+                self.inspect('discard-backup-' + when, backup)
+                result = self.restore('discard-backup-' + when, 'discard-restore-' + when, backup)
+                root = self.root / ('discard-restore-' + when)
+                worker = subprocess.run([sys.executable, str(ROOT / 'workers/media/local_worker.py'), str(root / 'jobs.sqlite'),
+                    '--projects', str(root / 'projects.sqlite'), '--uploads', str(root / 'uploads'),
+                    '--artifacts', str(root / 'artifacts'), '--instance-id', self.instance_id,
+                    '--recovery-id', result['recoveryId']], cwd=ROOT, capture_output=True, timeout=30)
+                self.assertEqual(worker.returncode, 0, worker.stderr.decode(errors='replace'))
+                restored = LocalUploads(root / 'uploads')
+                with self.assertRaisesRegex(UploadError, 'NOT_FOUND'):
+                    restored.status(upload, owner_a)
+                self.assertFalse((root / 'uploads' / (upload + '.bin')).exists())
+                self.assertEqual(restored.completed_path(other, owner_b).read_bytes(), data)
+                self.assertTrue(self.uploads.discard(upload, owner_a))
+
+    def test_discard_interrupted_before_intent_commit_preserves_resumable_upload(self):
+        data = b'keep-before-commit'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        self.uploads.append(upload, 0, data[:5])
+        script = '''
+import os, sys
+from pathlib import Path
+from contextlib import contextmanager
+from local_uploads import LocalUploads
+store = LocalUploads(Path(sys.argv[1]))
+original = store.connect
+@contextmanager
+def crash():
+    with original() as db:
+        yield db
+        os._exit(73)
+store.connect = crash
+store.discard(sys.argv[2])
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api')}
+        proc = subprocess.run([sys.executable, '-c', script, str(self.uploads.root), upload],
+                              cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 73)
+        self.assertEqual(self.uploads.status(upload)['offset'], 5)
+        self.uploads.append(upload, 5, data[5:])
+        self.assertEqual(self.uploads.finish(upload).read_bytes(), data)
+
     def test_restore_cancels_old_path_jobs_and_revokes_old_credentials(self):
         account = self.auth.create_account()
         session = self.auth.redeem_invitation(self.auth.issue_invitation(account))

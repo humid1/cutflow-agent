@@ -1247,7 +1247,7 @@ async function uploadVideo() {
           if (discarded.ok || discarded.status === 404) localStorage.removeItem(key)
           else throw new Error('cleanup failed')
         } catch {
-          throw new Error(`${result.detail?.message || '素材检查失败，请确认文件格式。'} 临时上传清理未完成，可重试上传以再次清理。`)
+          throw new Error(`${result.detail?.message || '素材检查失败，请确认文件格式。'} 原临时文件等待后台清理，可重试上传。`)
         }
       }
       throw new Error(result.detail?.message || '素材检查失败，请确认文件格式。')

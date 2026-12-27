@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -125,6 +126,59 @@ class LocalUploadsTest(unittest.TestCase):
         self.assertEqual(self.store.finish(new_upload).read_bytes(), self.data)
         with self.assertRaisesRegex(module.UploadError, 'UPLOAD_CLOSED'):
             self.store.discard(new_upload)
+
+    def test_failed_discard_stays_closed_and_retries_without_affecting_other_accounts(self):
+        owner_a, owner_b = 'a' * 32, 'b' * 32
+        digest = hashlib.sha256(self.data).hexdigest()
+        upload = self.store.create(len(self.data), digest, 'discard-request', owner_a)
+        self.store.append(upload, 0, self.data[:5], owner_a)
+        path = self.store._path(upload)
+        with patch.object(type(path), 'unlink', side_effect=PermissionError('locked')):
+            with self.assertRaisesRegex(module.UploadError, 'DISCARD_PENDING'):
+                self.store.discard(upload, owner_a)
+        for action in (lambda: self.store.status(upload, owner_a),
+                       lambda: self.store.create(len(self.data), digest, 'discard-request', owner_a)):
+            with self.assertRaisesRegex(module.UploadError, 'UPLOAD_DISCARDED'):
+                action()
+        for action in (lambda: self.store.append(upload, 5, self.data[5:], owner_a),
+                       lambda: self.store.finish(upload, owner_id=owner_a)):
+            with self.assertRaisesRegex(module.UploadError, 'UPLOAD_CLOSED'):
+                action()
+        with self.assertRaisesRegex(module.UploadError, 'NOT_FOUND'):
+            self.store.status(upload, owner_b)
+        self.assertFalse(self.store.discard(upload, owner_b))
+        self.assertTrue(path.exists())
+        # Legacy finish code could update any non-COMPLETE state to COMPLETE.
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'UPLOAD_DISCARDED'):
+            with self.store.connect() as db:
+                db.execute("UPDATE uploads SET state='COMPLETE' WHERE id=?", (upload,))
+        self.assertTrue(self.store.discard(upload, owner_a))
+        self.assertFalse(path.exists())
+        self.assertNotEqual(self.store.create(len(self.data), digest, 'discard-request', owner_a), upload)
+
+    def test_finish_and_discard_concurrently_never_remove_a_completed_upload(self):
+        self.store.append(self.upload, 0, self.data)
+        def finish():
+            try:
+                self.store.finish(self.upload)
+                return 'finished'
+            except module.UploadError as exc:
+                return str(exc)
+        def discard():
+            try:
+                return 'discarded' if self.store.discard(self.upload) else 'missing'
+            except module.UploadError as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(finish), pool.submit(discard)
+            result = (first.result(), second.result())
+        if result[0] == 'finished':
+            self.assertEqual(result[1], 'UPLOAD_CLOSED')
+            self.assertEqual(self.store.completed_path(self.upload).read_bytes(), self.data)
+        else:
+            self.assertIn(result[0], ('UPLOAD_CLOSED', 'NOT_FOUND'))
+            self.assertEqual(result[1], 'discarded')
+            self.assertFalse(self.store._path(self.upload).exists())
 
     def test_create_retry_is_idempotent_and_rejects_changed_metadata(self):
         digest = hashlib.sha256(self.data).hexdigest()
