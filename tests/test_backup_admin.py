@@ -20,7 +20,7 @@ from instance_identity import (InstanceError, MARKER, RECOVERY_MARKER, RESTORE_S
                                bind, components, verify_expected)
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
-from local_uploads import LocalUploads
+from local_uploads import LocalUploads, UploadError
 from backup_admin import (BACKUP_SENTINEL, BackupError, create_backup, inspect_backup, restore_backup, verify_restored)
 import backup_admin
 import storage_admin
@@ -400,6 +400,128 @@ class BackupAdminTest(unittest.TestCase):
         with self.assertRaisesRegex(BackupError, 'BACKUP_RELATION_INVALID'):
             self.create('corrupt-source')
         self.assertTrue((self.root / 'corrupt-source' / BACKUP_SENTINEL).exists())
+
+    def test_unattached_completed_upload_must_match_its_record(self):
+        owner = self.auth.create_account()
+        data = b'unattached-completed-source'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner)
+        self.uploads.append(upload, 0, data, owner_id=owner)
+        path = self.uploads.finish(upload, owner_id=owner)
+        for index, altered in enumerate((None, data[:-1], b'x' * len(data))):
+            with self.subTest(altered=index):
+                if altered is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(altered)
+                target = 'invalid-unattached-' + str(index)
+                with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+                    self.create(target)
+                self.assertTrue((self.root / target / BACKUP_SENTINEL).exists())
+                path.write_bytes(data)
+        backup = self.create('valid-unattached')
+        self.assertEqual(self.inspect('valid-unattached', backup)['backupId'], backup['backupId'])
+
+    def test_unexpired_upload_requires_its_committed_prefix(self):
+        data = b'0123456789'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        self.uploads.append(upload, 0, data[:4])
+        path = self.uploads.root / (upload + '.bin')
+        for index, altered in enumerate((None, data[:3], data + b'extra')):
+            with self.subTest(altered=index):
+                if altered is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(altered)
+                target = 'invalid-open-' + str(index)
+                with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+                    self.create(target)
+                self.assertTrue((self.root / target / BACKUP_SENTINEL).exists())
+                path.write_bytes(data[:4])
+
+    def test_preexisting_backup_with_broken_unattached_upload_cannot_be_restored(self):
+        data = b'unattached-old-backup'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        self.uploads.append(upload, 0, data)
+        path = self.uploads.finish(upload)
+        path.unlink()
+        # Simulate an archive created by an older tool that lacked this check.
+        with patch.object(backup_admin, '_validate_relationships', return_value=0):
+            backup = self.create('old-invalid-backup')
+        with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+            self.inspect('old-invalid-backup', backup)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+            restore_backup(self.root / 'old-invalid-backup', self.root / 'old-invalid-restore',
+                           backup['backupId'], backup['manifestSha256'], self.instance_id, True)
+        self.assertFalse((self.root / 'old-invalid-restore').exists())
+
+    def test_fully_uploaded_but_unfinished_file_has_its_digest_verified(self):
+        data = b'complete-but-not-finished'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        self.uploads.append(upload, 0, data)
+        path = self.uploads.root / (upload + '.bin')
+        path.write_bytes(b'x' * len(data))
+        with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+            self.create('bad-unfinished')
+        path.write_bytes(data)
+        backup = self.create('good-unfinished')
+        self.restore('good-unfinished', 'unfinished-restored', backup)
+        restored = LocalUploads(self.root / 'unfinished-restored' / 'uploads')
+        self.assertEqual(restored.finish(upload).read_bytes(), data)
+
+    def test_uncommitted_upload_suffix_survives_backup_and_can_be_safely_retried(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        data = b'partial-source-data'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner_a)
+        self.uploads.append(upload, 0, data[:4], owner_id=owner_a)
+        empty = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner_b)
+        other_data = b'other-completed-upload'
+        other = self.uploads.create(len(other_data), hashlib.sha256(other_data).hexdigest(), owner_id=owner_b)
+        self.uploads.append(other, 0, other_data, owner_id=owner_b)
+        self.uploads.finish(other, owner_id=owner_b)
+        script = '''
+import os, sys
+from pathlib import Path
+from local_uploads import LocalUploads
+real_fsync = os.fsync
+def crash(fd):
+    real_fsync(fd)
+    os._exit(73)
+os.fsync = crash
+LocalUploads(Path(sys.argv[1])).append(sys.argv[2], 4, b'partial-', owner_id=sys.argv[3])
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api')}
+        proc = subprocess.run([sys.executable, '-c', script, str(self.uploads.root), upload, owner_a],
+                              cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 73)
+        self.assertEqual(self.uploads.status(upload, owner_a)['offset'], 4)
+        self.assertGreater((self.uploads.root / (upload + '.bin')).stat().st_size, 4)
+        backup = self.create('partial-upload')
+        self.inspect('partial-upload', backup)
+        self.restore('partial-upload', 'partial-restored', backup)
+        restored = LocalUploads(self.root / 'partial-restored' / 'uploads')
+        self.assertEqual(restored.status(empty, owner_b)['offset'], 0)
+        self.assertEqual(restored.status(upload, owner_a)['offset'], 4)
+        with self.assertRaisesRegex(UploadError, 'NOT_FOUND'):
+            restored.status(upload, owner_b)
+        self.assertEqual(restored.completed_path(other, owner_b).read_bytes(), other_data)
+        with self.assertRaisesRegex(UploadError, 'NOT_FOUND'):
+            restored.completed_path(other, owner_a)
+        restored.append(upload, 4, data[4:], owner_id=owner_a)
+        self.assertEqual(restored.finish(upload, owner_id=owner_a).read_bytes(), data)
+
+    def test_expired_and_retiring_uploads_can_have_partial_cleanup(self):
+        data = b'expired-upload'
+        expired = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        self.uploads.append(expired, 0, data[:4])
+        with self.uploads.connect() as db:
+            db.execute('UPDATE uploads SET expires_at=0 WHERE id=?', (expired,))
+        (self.uploads.root / (expired + '.bin')).unlink()
+        self.projects.begin_deletion(self.project['id'])
+        self.source.unlink()
+        backup = self.create('partial-cleanup')
+        self.inspect('partial-cleanup', backup)
+        self.restore('partial-cleanup', 'partial-cleanup-restored', backup)
+        self.assertFalse((self.root / 'partial-cleanup-restored' / 'uploads' / (self.upload + '.bin')).exists())
 
     def test_restore_cancels_old_path_jobs_and_revokes_old_credentials(self):
         account = self.auth.create_account()

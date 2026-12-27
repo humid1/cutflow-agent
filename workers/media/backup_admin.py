@@ -119,7 +119,7 @@ def _check_database(path: Path) -> None:
 
 
 def _validate_relationships(data: Path, has_auth: bool) -> int:
-    """Check active project sources and account owners; pending cleanup may be partial."""
+    """Check usable uploads and account owners; pending cleanup may be partial."""
     with ExitStack() as stack:
         def open_db(path):
             db = stack.enter_context(closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro&immutable=1', uri=True, timeout=10)))
@@ -156,6 +156,46 @@ def _validate_relationships(data: Path, has_auth: bool) -> int:
                         or size != upload['size'] or digest != upload['digest']):
                     raise BackupError('BACKUP_RELATION_INVALID')
                 checked_uploads.add(upload_id)
+        # Uploads can be used before a project exists. Retiring uploads and
+        # expired sessions may already have lost their files during cleanup.
+        for upload in uploads.execute('SELECT id, state, size, offset, digest, expires_at, '
+                                      'unixepoch() AS now FROM uploads'):
+            upload_id = upload['id']
+            if not isinstance(upload_id, str) or not HEX32.fullmatch(upload_id):
+                raise BackupError('BACKUP_UPLOAD_INVALID')
+            if upload['state'] not in ('OPEN', 'COMPLETE'):
+                raise BackupError('BACKUP_UPLOAD_INVALID')
+            if projects.execute('SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+                continue
+            if upload['state'] == 'OPEN' and type(upload['expires_at']) is int and upload['expires_at'] <= upload['now']:
+                continue
+            size, offset, digest = upload['size'], upload['offset'], upload['digest']
+            if (type(size) is not int or size <= 0 or type(offset) is not int or not 0 <= offset <= size
+                    or not isinstance(digest, str) or not HEX64.fullmatch(digest)
+                    or type(upload['expires_at']) is not int):
+                raise BackupError('BACKUP_UPLOAD_INVALID')
+            path = data / 'uploads' / (upload_id + '.bin')
+            if _linked(path):
+                raise BackupError('BACKUP_UPLOAD_INVALID')
+            if upload['state'] == 'COMPLETE':
+                if offset != size or not path.is_file():
+                    raise BackupError('BACKUP_UPLOAD_INVALID')
+                if upload_id not in checked_uploads and _digest(path) != (size, digest):
+                    raise BackupError('BACKUP_UPLOAD_INVALID')
+            else:
+                if not path.exists():
+                    if offset != 0:
+                        raise BackupError('BACKUP_UPLOAD_INVALID')
+                    continue
+                if not path.is_file():
+                    raise BackupError('BACKUP_UPLOAD_INVALID')
+                length = path.stat().st_size
+                # A process can die after fsync and before committing the new
+                # offset. The next append truncates this uncommitted suffix.
+                if length < offset or length > size or (offset == size and length != size):
+                    raise BackupError('BACKUP_UPLOAD_INVALID')
+                if offset == size and _digest(path) != (size, digest):
+                    raise BackupError('BACKUP_UPLOAD_INVALID')
         for db, table in ((projects, 'projects'), (jobs, 'jobs'), (uploads, 'uploads')):
             for row in db.execute(f'SELECT DISTINCT owner_id FROM {table} WHERE owner_id IS NOT NULL'):
                 if auth is None or auth.execute('SELECT 1 FROM accounts WHERE id=?', (row['owner_id'],)).fetchone() is None:
