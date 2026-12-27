@@ -27,6 +27,7 @@ HEX32 = re.compile(r'^[0-9a-f]{32}$')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 MAX_ENTRIES = 100000
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+SNAPSHOT_BUSY_TIMEOUT_SECONDS = 5
 WINDOWS_RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$', re.I)
 
 
@@ -168,9 +169,21 @@ def _snapshot_db(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open('xb'):
         pass
-    with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as src, \
-         closing(sqlite3.connect(target, timeout=10)) as dst:
-        src.backup(dst)
+    stalled_since = None
+    def progress(status, remaining, total):
+        nonlocal stalled_since
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            stalled_since = stalled_since or time.monotonic()
+            if time.monotonic() - stalled_since >= SNAPSHOT_BUSY_TIMEOUT_SECONDS:
+                raise BackupError('BACKUP_DATABASE_BUSY')
+        else:
+            stalled_since = None
+
+    with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.25)) as src, \
+         closing(sqlite3.connect(target, timeout=0.25)) as dst:
+        # sqlite3_backup retries busy databases indefinitely unless the progress
+        # callback stops it. Reset the deadline whenever copying makes progress.
+        src.backup(dst, pages=256, progress=progress, sleep=0.05)
         dst.execute('PRAGMA journal_mode=DELETE')
     _check_database(target)
 

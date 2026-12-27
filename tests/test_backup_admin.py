@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -173,6 +174,7 @@ class BackupAdminTest(unittest.TestCase):
             verify_expected(self.restored_items(root), self.instance_id, result['recoveryId'])
 
     def test_legacy_authenticated_recovery_requires_auth_configuration(self):
+        owner = self.auth.create_account()
         backup = self.create('first')
         result = self.restore('first', 'legacy-auth', backup)
         root = self.root / 'legacy-auth'
@@ -188,6 +190,21 @@ class BackupAdminTest(unittest.TestCase):
         api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
         self.assertNotEqual(api.returncode, 0)
         self.assertIn(b'INSTANCE_RECOVERY_AUTH_UNKNOWN', api.stderr)
+        cli = [sys.executable, str(ROOT / 'workers/media/backup_admin.py')]
+        target = self.root / 'legacy-auth-backup'
+        created = subprocess.run([*cli, 'create', str(target), '--projects', str(root / 'projects.sqlite'),
+            '--jobs', str(root / 'jobs.sqlite'), '--uploads', str(root / 'uploads'), '--artifacts', str(root / 'artifacts'),
+            '--auth', str(root / 'auth.sqlite'), '--instance-id', self.instance_id, '--recovery-id', result['recoveryId'],
+            '--confirm-offline'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(created.returncode, 0, created.stdout.decode(errors='replace'))
+        anchor = json.loads(created.stdout)
+        upgraded = self.restore('legacy-auth-backup', 'legacy-auth-upgraded', anchor)
+        upgraded_root = self.root / 'legacy-auth-upgraded'
+        with closing(sqlite3.connect(upgraded_root / 'auth.sqlite')) as db:
+            self.assertIsNotNone(db.execute('SELECT id FROM accounts WHERE id=?', (owner,)).fetchone())
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_AUTH_REQUIRED'):
+            verify_expected(components(upgraded_root / 'projects.sqlite', upgraded_root / 'jobs.sqlite',
+                upgraded_root / 'uploads', upgraded_root / 'artifacts'), self.instance_id, upgraded['recoveryId'], False)
 
     def test_pending_legacy_restore_can_be_verified_without_rewriting_its_manifest(self):
         backup = self.create('first')
@@ -325,14 +342,33 @@ class BackupAdminTest(unittest.TestCase):
                                  '--expected-id', identity, '--expected-recovery-id', result['recoveryId']],
                                 cwd=ROOT, env=env, capture_output=True, timeout=20)
         self.assertEqual(json.loads(check.stdout)['error'], 'INSTANCE_RECOVERY_AUTH_UNKNOWN')
-        upgraded_backup = create_backup(self.root / 'legacy-no-auth-backup', target / 'projects.sqlite', target / 'jobs.sqlite',
-                                        target / 'uploads', target / 'artifacts', None, identity,
-                                        result['recoveryId'], True, True)
-        upgraded = restore_backup(self.root / 'legacy-no-auth-backup', self.root / 'legacy-no-auth-upgraded',
-                                  upgraded_backup['backupId'], upgraded_backup['manifestSha256'], identity, True, True)
+        cli = [sys.executable, str(ROOT / 'workers/media/backup_admin.py')]
+        create = [*cli, 'create', str(self.root / 'legacy-no-auth-backup'), '--projects', str(target / 'projects.sqlite'),
+                  '--jobs', str(target / 'jobs.sqlite'), '--uploads', str(target / 'uploads'), '--artifacts',
+                  str(target / 'artifacts'), '--instance-id', identity, '--recovery-id', result['recoveryId'], '--confirm-offline']
+        denied = subprocess.run(create, cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertEqual(json.loads(denied.stdout)['error'], 'BACKUP_AUTH_CONFIGURATION_UNCONFIRMED')
+        self.assertFalse((self.root / 'legacy-no-auth-backup').exists())
+        created = subprocess.run([*create, '--confirm-no-auth'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(created.returncode, 0, created.stdout.decode(errors='replace'))
+        upgraded_backup = json.loads(created.stdout)
+        common = ['--backup-id', upgraded_backup['backupId'], '--manifest-sha256', upgraded_backup['manifestSha256'],
+                  '--instance-id', identity]
+        checked = subprocess.run([*cli, 'verify', str(self.root / 'legacy-no-auth-backup'), *common],
+                                 cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(checked.returncode, 0, checked.stdout.decode(errors='replace'))
+        restored = subprocess.run([*cli, 'restore', str(self.root / 'legacy-no-auth-backup'),
+                                   str(self.root / 'legacy-no-auth-upgraded'), *common, '--confirm', '--confirm-no-auth'],
+                                  cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(restored.returncode, 0, restored.stdout.decode(errors='replace'))
+        upgraded = json.loads(restored.stdout)
         upgraded_root = self.root / 'legacy-no-auth-upgraded'
-        verify_restored(upgraded_root, upgraded_backup['backupId'], identity, upgraded['recoveryId'],
-                        upgraded['restoredManifestSha256'], True)
+        verified = subprocess.run([*cli, 'verify-restored', str(upgraded_root), '--backup-id', upgraded_backup['backupId'],
+            '--instance-id', identity, '--recovery-id', upgraded['recoveryId'], '--restored-manifest-sha256',
+            upgraded['restoredManifestSha256'], '--confirm-offline'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(verified.returncode, 0, verified.stdout.decode(errors='replace'))
+        self.assertNotEqual(result['recoveryId'], upgraded['recoveryId'])
         env.update({'CUTFLOW_RECOVERY_ID': upgraded['recoveryId'],
                     'CUTFLOW_LOCAL_DB': str(upgraded_root / 'projects.sqlite'), 'CUTFLOW_JOBS_DB': str(upgraded_root / 'jobs.sqlite'),
                     'CUTFLOW_UPLOAD_DIR': str(upgraded_root / 'uploads'), 'CUTFLOW_ARTIFACT_DIR': str(upgraded_root / 'artifacts')})
@@ -641,6 +677,36 @@ backup_admin.restore_backup(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], s
         self.assertIn(b'INSTANCE_RESTORE_INCOMPLETE', api.stderr)
         self.assertTrue(self.source.exists())
 
+    def test_interruption_after_credential_revocation_keeps_original_and_allows_fresh_restore(self):
+        account = self.auth.create_account()
+        self.auth.redeem_invitation(self.auth.issue_invitation(account))
+        self.auth.issue_invitation(account)
+        backup = self.create('before-credential-interruption')
+        target = self.root / 'credential-interruption'
+        script = '''
+import os, sys
+from pathlib import Path
+import backup_admin
+backup_admin._validate_restore_barriers = lambda *args: os._exit(73)
+backup_admin.restore_backup(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], True)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        proc = subprocess.run([sys.executable, '-c', script, str(self.root / 'before-credential-interruption'),
+                               str(target), backup['backupId'], backup['manifestSha256'], self.instance_id],
+                              cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 73)
+        self.assertTrue((target / RESTORE_SENTINEL).exists())
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RESTORE_INCOMPLETE'):
+            verify_expected(self.restored_items(target), self.instance_id, backup['backupId'])
+        for database, active in ((self.auth.database, 1), (target / 'auth.sqlite', 0)):
+            with closing(sqlite3.connect(database)) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM sessions WHERE revoked_at IS NULL').fetchone()[0], active)
+                self.assertEqual(db.execute('SELECT count(*) FROM invitations WHERE used_at IS NULL').fetchone()[0], active)
+        recovered = self.restore('before-credential-interruption', 'credential-retry', backup)
+        self.assertEqual(recovered['revokedSessions'], 1)
+        self.assertEqual(recovered['invalidatedInvitations'], 1)
+        verify_expected(self.restored_items(self.root / 'credential-retry'), self.instance_id, recovered['recoveryId'])
+
     def test_restored_data_stays_locked_until_verified_with_independent_digest(self):
         first = self.create('first')
         target = self.root / 'awaiting'
@@ -768,6 +834,129 @@ verify_restored(Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.ar
         self.assertTrue((self.root / 'changed' / BACKUP_SENTINEL).exists())
         with self.assertRaisesRegex(BackupError, 'BACKUP_INCOMPLETE'):
             inspect_backup(self.root / 'changed', 'a' * 32, 'b' * 64, self.instance_id)
+
+    def test_real_concurrent_writers_are_blocked_until_backup_finishes(self):
+        ready, proceed = self.root / 'ready', self.root / 'proceed'
+        target = self.root / 'concurrent'
+        script = '''
+import json, sys, time
+from pathlib import Path
+import backup_admin
+original = backup_admin._snapshot_db
+def pause(source, target):
+    Path(sys.argv[4]).touch()
+    while not Path(sys.argv[5]).exists(): time.sleep(.02)
+    return original(source, target)
+backup_admin._snapshot_db = pause
+root = Path(sys.argv[1])
+print(json.dumps(backup_admin.create_backup(Path(sys.argv[2]), root/'projects.sqlite', root/'jobs.sqlite',
+    root/'uploads', root/'artifacts', root/'auth.sqlite', sys.argv[3], None, True)), flush=True)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        proc = subprocess.Popen([sys.executable, '-c', script, str(self.live), str(target), self.instance_id,
+                                 str(ready), str(proceed)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        deadline = time.monotonic() + 15
+        while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(ready.exists(), 'backup did not reach the locked snapshot stage')
+        for path in (self.projects.database, self.jobs.database, self.uploads.root / 'uploads.sqlite', self.auth.database):
+            with self.subTest(database=path), closing(sqlite3.connect(path, timeout=.1)) as writer:
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    writer.execute('BEGIN IMMEDIATE')
+        proceed.touch()
+        stdout, stderr = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 0, stderr.decode(errors='replace'))
+        anchor = json.loads(stdout)
+        self.assertEqual(self.inspect('concurrent', anchor)['backupId'], anchor['backupId'])
+        for path in (self.projects.database, self.jobs.database, self.uploads.root / 'uploads.sqlite', self.auth.database):
+            with closing(sqlite3.connect(path, timeout=1)) as writer:
+                writer.execute('BEGIN IMMEDIATE')
+                writer.rollback()
+
+    def test_snapshot_destination_lock_has_a_bounded_failure_and_retry(self):
+        ready, proceed = self.root / 'ready', self.root / 'proceed'
+        target = self.root / 'blocked-destination'
+        script = '''
+import sys, time
+from pathlib import Path
+import backup_admin
+backup_admin.SNAPSHOT_BUSY_TIMEOUT_SECONDS = .4
+original = backup_admin.sqlite3.connect
+def connect(path, *args, **kwargs):
+    if str(path) == str(Path(sys.argv[2])/'data'/'projects.sqlite'):
+        Path(sys.argv[4]).touch()
+        while not Path(sys.argv[5]).exists(): time.sleep(.02)
+    return original(path, *args, **kwargs)
+backup_admin.sqlite3.connect = connect
+root = Path(sys.argv[1])
+try:
+    backup_admin.create_backup(Path(sys.argv[2]), root/'projects.sqlite', root/'jobs.sqlite',
+        root/'uploads', root/'artifacts', root/'auth.sqlite', sys.argv[3], None, True)
+except backup_admin.BackupError as exc:
+    print(str(exc), flush=True)
+    sys.exit(42)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        proc = subprocess.Popen([sys.executable, '-c', script, str(self.live), str(target), self.instance_id,
+                                 str(ready), str(proceed)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        deadline = time.monotonic() + 15
+        while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(ready.exists(), 'backup did not create the snapshot destination')
+        with closing(sqlite3.connect(target / 'data' / 'projects.sqlite')) as locker:
+            locker.execute('BEGIN EXCLUSIVE')
+            proceed.touch()
+            stdout, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 42, stderr.decode(errors='replace'))
+            self.assertIn(b'BACKUP_DATABASE_BUSY', stdout)
+            locker.rollback()
+        self.assertTrue((target / BACKUP_SENTINEL).exists())
+        with self.assertRaisesRegex(BackupError, 'BACKUP_INCOMPLETE'):
+            inspect_backup(target, 'a' * 32, 'b' * 64, self.instance_id)
+        recovered = self.create('after-destination-lock')
+        self.assertEqual(self.inspect('after-destination-lock', recovered)['backupId'], recovered['backupId'])
+
+    def test_file_changed_by_another_process_during_backup_is_rejected(self):
+        ready, proceed = self.root / 'ready', self.root / 'proceed'
+        target = self.root / 'changed-by-process'
+        script = '''
+import sys, time
+from pathlib import Path
+import backup_admin
+original = backup_admin._snapshot_db
+def pause(source, target):
+    Path(sys.argv[4]).touch()
+    while not Path(sys.argv[5]).exists(): time.sleep(.02)
+    return original(source, target)
+backup_admin._snapshot_db = pause
+root = Path(sys.argv[1])
+try:
+    backup_admin.create_backup(Path(sys.argv[2]), root/'projects.sqlite', root/'jobs.sqlite',
+        root/'uploads', root/'artifacts', root/'auth.sqlite', sys.argv[3], None, True)
+except backup_admin.BackupError as exc:
+    print(str(exc), flush=True)
+    sys.exit(42)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        proc = subprocess.Popen([sys.executable, '-c', script, str(self.live), str(target), self.instance_id,
+                                 str(ready), str(proceed)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        deadline = time.monotonic() + 15
+        while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(ready.exists(), 'backup did not reach the snapshot stage')
+        original = self.source.read_bytes()
+        self.source.write_bytes(b'x' * len(original))
+        proceed.touch()
+        stdout, stderr = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 42, stderr.decode(errors='replace'))
+        self.assertIn(b'BACKUP_SOURCE_CHANGED', stdout)
+        self.assertTrue((target / BACKUP_SENTINEL).exists())
+        self.source.write_bytes(original)
+        recovered = self.create('after-file-change')
+        self.assertEqual(self.inspect('after-file-change', recovered)['backupId'], recovered['backupId'])
 
     def test_crashed_backup_keeps_incomplete_marker_and_releases_database_locks(self):
         target = self.root / 'crashed-backup'
