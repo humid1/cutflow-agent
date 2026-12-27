@@ -25,6 +25,20 @@ def validate_trace_id(trace_id: str | None) -> None:
         raise ValueError('INVALID_TRACE')
 
 
+def _retry_context_hashes(context: dict | None, legacy_versions: tuple[str, ...]) -> tuple[str, set[str]]:
+    if context is not None and not isinstance(context, dict):
+        raise ValueError('INVALID_JOB')
+    context = context or {}
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                         separators=(',', ':')).encode('utf-8')).hexdigest()
+    current = digest(context)
+    accepted = {current}
+    if 'renderVersion' not in context:
+        accepted.update(digest({**context, 'renderVersion': version}) for version in legacy_versions)
+    return current, accepted
+
+
 class LocalJobs:
     def __init__(self, database: Path):
         self.database = database
@@ -152,7 +166,8 @@ class LocalJobs:
 
     def retry(self, job_id: str, request_key: str, expected: dict, owner_id: str | None = None,
               dedupe_key: str | None = None, reusable=None, request_context: dict | None = None,
-              next_payload: dict | None = None, trace_id: str | None = None, preserve_unusable=None) -> str:
+              next_payload: dict | None = None, trace_id: str | None = None, preserve_unusable=None,
+              legacy_context_versions: tuple[str, ...] = ()) -> str:
         """Create one successor for a terminal, fully stopped job under the job write lock."""
         require_owner_or_legacy(owner_id)
         validate_trace_id(trace_id)
@@ -161,10 +176,7 @@ class LocalJobs:
         key = scoped_key(request_key, owner_id, 'job-retry')
         if key is None:
             raise ValueError('Invalid key')
-        if request_context is not None and not isinstance(request_context, dict):
-            raise ValueError('INVALID_JOB')
-        context_hash = hashlib.sha256(json.dumps(request_context or {}, ensure_ascii=False, sort_keys=True,
-                                                 separators=(',', ':')).encode('utf-8')).hexdigest()
+        context_hash, accepted_hashes = _retry_context_hashes(request_context, legacy_context_versions)
         payload = expected['payload']
         kind = expected.get('kind')
         if kind not in ('analyze', 'preview', 'export'):
@@ -187,7 +199,7 @@ class LocalJobs:
                 raise ValueError('INVALID_JOB')
             request = db.execute('SELECT original_job_id, retry_job_id, request_hash FROM job_retry_requests WHERE request_key=?',
                                  (key,)).fetchone()
-            if request and (request['original_job_id'] != job_id or request['request_hash'] != context_hash):
+            if request and (request['original_job_id'] != job_id or request['request_hash'] not in accepted_hashes):
                 raise ValueError('IDEMPOTENCY_CONFLICT')
             if original['state'] not in ('FAILED', 'CANCELLED'):
                 raise ValueError('JOB_NOT_RETRYABLE')
@@ -232,6 +244,44 @@ class LocalJobs:
             db.execute('INSERT INTO job_retries VALUES (?, ?)', (job_id, retry_id))
             db.execute('INSERT INTO job_retry_requests VALUES (?, ?, ?, ?)', (key, job_id, retry_id, context_hash))
             return retry_id
+
+    def replay_retry(self, job_id: str, request_key: str, expected: dict, owner_id: str | None = None,
+                     request_context: dict | None = None, legacy_context_versions: tuple[str, ...] = ()) -> str | None:
+        """Return a previously committed retry without creating or reauthorizing work."""
+        require_owner_or_legacy(owner_id)
+        key = scoped_key(request_key, owner_id, 'job-retry')
+        if key is None or not isinstance(expected, dict) or not isinstance(expected.get('payload'), dict):
+            raise ValueError('INVALID_JOB')
+        _, accepted_hashes = _retry_context_hashes(request_context, legacy_context_versions)
+        with self.connect() as db:
+            db.execute('BEGIN')
+            request = db.execute('SELECT original_job_id, retry_job_id, request_hash FROM job_retry_requests '
+                                 'WHERE request_key=?', (key,)).fetchone()
+            if request is None:
+                return None
+            if request['original_job_id'] != job_id or request['request_hash'] not in accepted_hashes:
+                raise ValueError('IDEMPOTENCY_CONFLICT')
+            original = db.execute('SELECT kind, payload, state, owner_id FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if original is None or original['owner_id'] != owner_id:
+                raise ValueError('JOB_NOT_FOUND')
+            if (original['kind'] != expected.get('kind') or json.loads(original['payload']) != expected['payload']
+                    or original['state'] not in ('FAILED', 'CANCELLED')):
+                raise ValueError('INVALID_JOB')
+            previous = db.execute('SELECT retry_job_id FROM job_retries WHERE original_job_id=?', (job_id,)).fetchone()
+            successor = db.execute('SELECT kind, owner_id, payload FROM jobs WHERE id=?', (request['retry_job_id'],)).fetchone()
+            if (previous is None or previous['retry_job_id'] != request['retry_job_id'] or successor is None
+                    or successor['owner_id'] != owner_id or successor['kind'] != original['kind']):
+                raise ValueError('INVALID_JOB')
+            successor_payload = json.loads(successor['payload'])
+            if not isinstance(successor_payload, dict):
+                raise ValueError('INVALID_JOB')
+            original_payload = expected['payload']
+            if original['kind'] in ('preview', 'export'):
+                original_payload = {key: value for key, value in original_payload.items() if key != 'renderVersion'}
+                successor_payload = {key: value for key, value in successor_payload.items() if key != 'renderVersion'}
+            if successor_payload != original_payload:
+                raise ValueError('INVALID_JOB')
+            return request['retry_job_id']
 
     def owned_by(self, job_id: str, owner_id: str) -> bool:
         if not valid_owner(job_id) or not valid_owner(owner_id):

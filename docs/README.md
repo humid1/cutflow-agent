@@ -46,6 +46,8 @@
 
 上传放弃恢复：[实施计划](upload-discard-recovery-plan.md) · [三轮审计](audits/20-upload-discard-recovery.md)。
 
+渲染升级后的任务重试：[实施计划](retry-version-upgrade-plan.md) · [三轮审计](audits/21-retry-version-upgrade.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

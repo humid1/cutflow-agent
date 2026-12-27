@@ -63,6 +63,43 @@ class LocalJobsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'JOB_NOT_RETRYABLE'):
             self.jobs.retry(first, 'active', self.jobs.retry_source(first, owner), owner)
 
+    def test_replay_retry_accepts_only_known_legacy_context_and_intact_mapping(self):
+        owner, other = 'a' * 32, 'b' * 32
+        job = self.jobs.create('export', {'projectId': 'c' * 32}, owner_id=owner)
+        self.assertTrue(self.jobs.cancel(job, owner))
+        expected = self.jobs.retry_source(job, owner)
+        body = {'confirmed': True, 'previewJobId': 'd' * 32}
+        legacy = {**body, 'renderVersion': 'portrait-v2'}
+        successor = self.jobs.retry(job, 'old-key', expected, owner, request_context=legacy)
+        versions = ('portrait-v2', 'portrait-v3')
+        self.assertEqual(self.jobs.replay_retry(job, 'old-key', expected, owner, body, versions), successor)
+        self.assertIsNone(self.jobs.replay_retry(job, 'new-key', expected, owner, body, versions))
+        self.assertIsNone(self.jobs.replay_retry(job, 'old-key', expected, other, body, versions))
+        with self.assertRaisesRegex(ValueError, 'IDEMPOTENCY_CONFLICT'):
+            self.jobs.replay_retry(job, 'old-key', expected, owner, {**body, 'previewJobId': 'e' * 32}, versions)
+        with self.assertRaisesRegex(ValueError, 'IDEMPOTENCY_CONFLICT'):
+            self.jobs.replay_retry(job, 'old-key', expected, owner, body, ('portrait-unknown',))
+        with self.jobs.connect() as db:
+            db.execute("UPDATE jobs SET payload=? WHERE id=?", ('{\"projectId\":\"' + 'f' * 32 + '\"}', successor))
+        with self.assertRaisesRegex(ValueError, 'INVALID_JOB'):
+            self.jobs.replay_retry(job, 'old-key', expected, owner, body, versions)
+        with self.jobs.connect() as db:
+            db.execute('DELETE FROM job_retries WHERE original_job_id=?', (job,))
+        with self.assertRaisesRegex(ValueError, 'INVALID_JOB'):
+            self.jobs.replay_retry(job, 'old-key', expected, owner, body, versions)
+
+    def test_unversioned_and_v3_historical_retry_requests_can_be_replayed(self):
+        body = {'confirmed': False, 'previewJobId': None}
+        for version in (None, 'portrait-v3'):
+            with self.subTest(version=version):
+                job = self.jobs.create('preview', {'projectId': 'c' * 32})
+                self.assertTrue(self.jobs.cancel(job))
+                expected = self.jobs.retry_source(job)
+                context = body if version is None else {**body, 'renderVersion': version}
+                successor = self.jobs.retry(job, 'old-' + str(version), expected, request_context=context)
+                self.assertEqual(self.jobs.replay_retry(job, 'old-' + str(version), expected,
+                    request_context=body, legacy_context_versions=('portrait-v2', 'portrait-v3')), successor)
+
     def test_retry_is_deduplicated_across_processes(self):
         owner = 'a' * 32
         job = self.jobs.create('analyze', {'uploadId': 'c' * 32}, owner_id=owner)

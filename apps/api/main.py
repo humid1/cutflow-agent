@@ -27,7 +27,7 @@ from apps.api.local_uploads import LocalUploads, UploadError, MAX_CHUNK
 from apps.api.local_jobs import LocalJobs
 from apps.api.instance_identity import InstanceError, components as instance_components, verify_expected
 from workers.media.probe import probe as probe_media, MediaError, media_error_detail
-from workers.media.render_profile import RENDER_VERSION
+from workers.media.render_profile import RENDER_VERSION, LEGACY_RETRY_RENDER_VERSIONS
 from workers.media.revision_render import revision_srt
 
 SESSION_COOKIE = 'cutflow_session'
@@ -849,12 +849,15 @@ def retry_local_job(job_id: str, request: LocalRetryRequest, http_request: Reque
                 raise HTTPException(status_code=422, detail={'code': 'CONFIRMATION_REQUIRED'})
             if kind == 'preview' and (request.confirmed or request.previewJobId is not None):
                 raise HTTPException(status_code=422, detail={'code': 'INVALID_RETRY_REQUEST'})
-            context = {**context, 'renderVersion': RENDER_VERSION}
             next_payload = {**payload, 'renderVersion': RENDER_VERSION}
             def retry_render(upload_id, document):
                 source = upload_store().completed_path(upload_id, owner)
                 if payload.get('source') != str(source) or payload.get('document') != document:
                     raise ValueError('JOB_CONTEXT_CHANGED')
+                replayed = store.replay_retry(job_id, idempotency_key, original, owner, context,
+                                              LEGACY_RETRY_RENDER_VERSIONS)
+                if replayed is not None:
+                    return replayed
                 dedupe = f'{kind}:{project_id}:{revision}:{RENDER_VERSION}'
                 if kind == 'export':
                     preview = store.get(request.previewJobId, owner)
@@ -864,7 +867,8 @@ def retry_local_job(job_id: str, request: LocalRetryRequest, http_request: Reque
                 return store.retry(job_id, idempotency_key, original, owner, dedupe_key=dedupe,
                                    reusable=lambda job: current_render_artifact(job) is not None,
                                    request_context=context, next_payload=next_payload,
-                                   trace_id=trace_id_of(http_request), preserve_unusable=preserve_incompatible_render)
+                                   trace_id=trace_id_of(http_request), preserve_unusable=preserve_incompatible_render,
+                                   legacy_context_versions=LEGACY_RETRY_RENDER_VERSIONS)
             retry_id = revision_store().with_current_revision(project_id, intent, revision, retry_render, owner)
         else:
             raise ValueError('INVALID_JOB')

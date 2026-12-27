@@ -158,10 +158,17 @@ def seed(root: Path):
     assert jobs.finish(style_preview, claim['token'], {
         'artifact': style_name, 'projectId': p_style['id'], 'revision': 1, 'renderVersion': RENDER_VERSION})
 
+    # Reproduce a lost retry response across an upgrade using a real legacy-format request record.
+    p_retry, _, retry_payload = make_project_with_revision('retry-upgrade')
+    retry_payload['renderVersion'] = 'portrait-v2'
+    retry_original = jobs.create('preview', retry_payload)
+    assert jobs.cancel(retry_original)
+
     return {'project': project['id'], 'preview': preview, 'export': export, 'analysis': analysis,
             'hevcPath': str(hevc_path), 'styleProject': p_style['id'],
             'staleProject': p_stale['id'], 'stalePreview': stale_preview,
-            'upgradeProject': p_upgrade['id'], 'upgradePreview': up_preview}
+            'upgradeProject': p_upgrade['id'], 'upgradePreview': up_preview,
+            'retryProject': p_retry['id'], 'retryOriginal': retry_original}
 
 
 def main() -> int:
@@ -249,6 +256,46 @@ def main() -> int:
                 assert page.get_by_role('button', name='确认并导出', exact=True).is_disabled()
                 assert not errors, errors
                 checks.append('stale_preview_blocked_historical_export_available')
+                context.close()
+
+                # The old API committed a retry but the browser lost the response.
+                # Record the legacy hash with the actual browser request key, then
+                # let the current API replay it and retry the failed successor.
+                context, page, errors = open_page()
+                intercepted = []
+                def lose_old_retry(route):
+                    if intercepted:
+                        route.continue_()
+                        return
+                    request = route.request
+                    key = request.headers['idempotency-key']
+                    store = LocalJobs(root / 'jobs.sqlite')
+                    original = ids['retryOriginal']
+                    successor = store.retry(original, key, store.retry_source(original),
+                        request_context={'confirmed': False, 'previewJobId': None, 'renderVersion': 'portrait-v2'})
+                    claim = store.claim(kind='preview')
+                    assert claim and claim['id'] == successor
+                    assert store.fail(successor, claim['token'], 'render', code='RENDER_VERSION_MISMATCH')
+                    assert store.acknowledge_stopped(successor, claim['token'])
+                    intercepted.append((key, successor))
+                    route.fulfill(status=503, content_type='application/json', body='{"detail":"lost response"}')
+                page.route(f"**/api/local/jobs/{ids['retryOriginal']}/retry", lose_old_retry)
+                page.goto(f"{base}/?project={ids['retryProject']}", wait_until='domcontentloaded')
+                page.get_by_text('样片任务已取消。', exact=False).wait_for(timeout=15000)
+                page.get_by_role('button', name='重试样片').click()
+                page.get_by_text('重试结果未知，请再次点击重试。', exact=False).wait_for(timeout=15000)
+                page.get_by_role('button', name='重试样片').click()
+                page.get_by_text('渲染器版本不匹配，请重试或重新生成样片。', exact=False).wait_for(timeout=15000)
+                page.get_by_role('button', name='重试样片').click()
+                page.get_by_text('样片任务排队中', exact=False).wait_for(timeout=15000)
+                store = LocalJobs(root / 'jobs.sqlite')
+                with store.connect() as db:
+                    row = db.execute('SELECT retry_job_id FROM job_retries WHERE original_job_id=?',
+                                     (intercepted[0][1],)).fetchone()
+                assert row is not None
+                assert store.retry_source(row['retry_job_id'])['payload']['renderVersion'] == RENDER_VERSION
+                assert not errors, errors
+                checks.append('legacy_retry_lost_response_then_upgrade')
                 context.close()
 
                 # PREVIEW_VERSION_MISMATCH when confirming export after renderer upgrade.

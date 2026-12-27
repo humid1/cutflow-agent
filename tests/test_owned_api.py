@@ -14,6 +14,7 @@ import unittest
 from apps.api.guarded_media import MediaStreamInterrupted
 from apps.api.auth_store import LOGIN_SOURCE_FAILURE_LIMIT
 from apps.api.instance_identity import bind, components
+from workers.media import local_worker as worker
 from pathlib import Path
 
 from unittest.mock import patch
@@ -928,6 +929,106 @@ os._exit(73)
         self.assertEqual(conflict.status_code, 409)
         self.assertEqual(conflict.json()['detail']['code'], 'IDEMPOTENCY_CONFLICT')
         self.assertEqual(self.client_b.post(url, headers={'Idempotency-Key': 'retry'}, json=retry_body).status_code, 404)
+
+    def test_legacy_export_retry_replays_then_upgrades_its_failed_successor(self):
+        _, project, base = self._retry_fixture()
+        version = {'intentId': project['intentId'], 'revision': 1}
+        jobs = api.app.state.jobs
+        def finish_preview(job_id, render_version):
+            claim = jobs.claim(kind='preview')
+            self.assertEqual(claim['id'], job_id)
+            name = f"{job_id}-{claim['token']}.mp4"
+            (api.app.state.artifact_dir / name).write_bytes(b'preview')
+            self.assertTrue(jobs.finish(job_id, claim['token'], {'projectId': project['id'], 'revision': 1,
+                            'artifact': name, 'renderVersion': render_version}))
+            self.assertTrue(jobs.acknowledge_stopped(job_id, claim['token']))
+        with patch.object(api, 'RENDER_VERSION', 'portrait-v2'):
+            old_preview = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'old-preview'},
+                                             json=version).json()['jobId']
+            finish_preview(old_preview, 'portrait-v2')
+            original = self.client_a.post(base + '/exports', headers={'Idempotency-Key': 'old-export'},
+                json={**version, 'previewJobId': old_preview, 'confirmed': True}).json()['jobId']
+            self.assertEqual(self.client_a.post(f'/api/local/jobs/{original}/cancel').status_code, 200)
+        expected = jobs.retry_source(original, self.a)
+        body = {'confirmed': True, 'previewJobId': old_preview}
+        old_successor = jobs.retry(original, 'legacy-key', expected, self.a,
+                                   request_context={**body, 'renderVersion': 'portrait-v2'})
+        url = f'/api/local/jobs/{original}/retry'
+        replay = self.client_a.post(url, headers={'Idempotency-Key': 'legacy-key'}, json=body)
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.json()['jobId'], old_successor)
+        self.assertEqual(self.client_b.post(url, headers={'Idempotency-Key': 'legacy-key'}, json=body).status_code, 404)
+        conflict = self.client_a.post(url, headers={'Idempotency-Key': 'legacy-key'},
+                                      json={'confirmed': True, 'previewJobId': 'f' * 32})
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()['detail']['code'], 'IDEMPOTENCY_CONFLICT')
+        rejected = self.client_a.post(url, headers={'Idempotency-Key': 'new-key'}, json=body)
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(rejected.json()['detail']['code'], 'PREVIEW_VERSION_MISMATCH')
+        self.assertTrue(worker.run_one(jobs, artifact_dir=api.app.state.artifact_dir))
+        self.assertEqual(jobs.get(old_successor, self.a)['result']['code'], 'RENDER_VERSION_MISMATCH')
+        current_preview = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'current-preview'},
+                                             json=version).json()['jobId']
+        finish_preview(current_preview, api.RENDER_VERSION)
+        retry_url = f'/api/local/jobs/{old_successor}/retry'
+        current_body = {'confirmed': True, 'previewJobId': current_preview}
+        other_client = self.login(self.a)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            repeated = list(pool.map(lambda pair: pair[0].post(url, headers={'Idempotency-Key': pair[1]},
+                json=current_body), [(self.client_a, 'ancestor-a'), (other_client, 'ancestor-b')]))
+        self.assertEqual([response.status_code for response in repeated], [202, 202])
+        self.assertEqual([response.json()['jobId'] for response in repeated], [old_successor, old_successor])
+        created = self.client_a.post(retry_url, headers={'Idempotency-Key': 'upgrade'}, json=current_body)
+        self.assertEqual(created.status_code, 202, created.text)
+        new_id = created.json()['jobId']
+        self.assertEqual(jobs.retry_source(new_id, self.a)['payload']['renderVersion'], api.RENDER_VERSION)
+        self.assertEqual(self.client_a.post(retry_url, headers={'Idempotency-Key': 'upgrade'},
+                                            json=current_body).json()['jobId'], new_id)
+        with patch.object(api, 'RENDER_VERSION', 'portrait-v4'):
+            replay = self.client_a.post(retry_url, headers={'Idempotency-Key': 'upgrade'}, json=current_body)
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.json()['jobId'], new_id)
+        saved = self.client_a.post(base + '/revisions', headers={'Idempotency-Key': 'new-revision'}, json={
+            'intentId': project['intentId'], 'baseRevision': 1, 'firstSentenceId': 's1', 'lastSentenceId': 's1',
+            'layout': 'cover', 'captionOverrides': []})
+        self.assertEqual(saved.status_code, 200)
+        stale = self.client_a.post(url, headers={'Idempotency-Key': 'legacy-key'}, json=body)
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json()['detail']['code'], 'REVISION_CONFLICT')
+
+    def test_legacy_successful_preview_successor_stays_historical_and_can_be_regenerated(self):
+        _, project, base = self._retry_fixture()
+        version = {'intentId': project['intentId'], 'revision': 1}
+        jobs = api.app.state.jobs
+        with patch.object(api, 'RENDER_VERSION', 'portrait-v2'):
+            original = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'preview-v2'},
+                                          json=version).json()['jobId']
+            self.assertEqual(self.client_a.post(f'/api/local/jobs/{original}/cancel').status_code, 200)
+        expected = jobs.retry_source(original, self.a)
+        old_body = {'confirmed': False, 'previewJobId': None, 'renderVersion': 'portrait-v2'}
+        successor = jobs.retry(original, 'old-preview-retry', expected, self.a, request_context=old_body)
+        claim = jobs.claim(kind='preview')
+        self.assertEqual(claim['id'], successor)
+        name = f"{successor}-{claim['token']}.mp4"
+        (api.app.state.artifact_dir / name).write_bytes(b'old-preview')
+        self.assertTrue(jobs.finish(successor, claim['token'], {'projectId': project['id'], 'revision': 1,
+                        'artifact': name, 'renderVersion': 'portrait-v2'}))
+        self.assertTrue(jobs.acknowledge_stopped(successor, claim['token']))
+        replay = self.client_a.post(f'/api/local/jobs/{original}/retry',
+                                    headers={'Idempotency-Key': 'old-preview-retry'}, json={})
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.json()['jobId'], successor)
+        historical = self.client_a.get(f'/api/local/jobs/{successor}')
+        self.assertFalse(historical.json()['renderVersionCompatible'])
+        self.assertEqual(self.client_a.get(f'/api/local/jobs/{successor}/media').content, b'old-preview')
+        invalid = self.client_a.post(base + '/exports', headers={'Idempotency-Key': 'old-confirmation'},
+            json={**version, 'previewJobId': successor, 'confirmed': True})
+        self.assertEqual(invalid.json()['detail']['code'], 'PREVIEW_VERSION_MISMATCH')
+        current = self.client_a.post(base + '/previews', headers={'Idempotency-Key': 'new-preview'}, json=version)
+        self.assertEqual(current.status_code, 202, current.text)
+        self.assertNotEqual(current.json()['jobId'], successor)
+        self.assertEqual(jobs.retry_source(current.json()['jobId'], self.a)['payload']['renderVersion'], api.RENDER_VERSION)
+        self.assertEqual(self.client_a.get(f'/api/local/jobs/{successor}/media').content, b'old-preview')
 
     def test_revoked_session_and_deactivated_account_lose_access(self):
         invite = self.auth.issue_invitation(self.b)

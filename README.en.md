@@ -53,6 +53,8 @@ Use `workers/media/backup_admin.py` (`create`, `verify`, `restore`, `verify-rest
 
 Restored authenticated instances require the matching restored authentication database; the API refuses to start if it is omitted. Older recovery batches lack this policy, so consult the guide for safe compatibility and migration.
 
+After a renderer upgrade, retrying an already submitted task request with the same key and confirmation returns its original successor without creating another export. Retry a failed old successor to use the current renderer; a new export still requires confirmation of a current preview. See the [job retry notes](docs/job-retry-implementation.md) (Chinese) for compatibility limits.
+
 In a second terminal at the repository root, start the worker:
 
 ```powershell
