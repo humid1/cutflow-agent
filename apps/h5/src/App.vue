@@ -185,12 +185,17 @@ function csrfToken() {
 async function apiFetch(input: RequestInfo | URL, init?: RequestInit) {
   const method = (init?.method || 'GET').toUpperCase()
   const headers = new Headers(init?.headers)
+  if (typeof sessionIdentity === 'string') headers.set('X-Cutflow-Expected-Account', sessionIdentity)
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     const token = csrfToken()
     if (token) headers.set('X-Cutflow-CSRF', token)
   }
   const response = await fetch(input, { ...init, headers, credentials: 'same-origin' })
   if (sessionReloading) throw new Error('Session is changing')
+  if (response.headers.get('X-Cutflow-Session-Changed') === '1') {
+    reloadAfterExternalSessionChange()
+    throw new Error('Session changed')
+  }
   if (response.status === 401) {
     authRequired.value = true
     authenticated.value = false

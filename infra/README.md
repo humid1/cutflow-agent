@@ -17,6 +17,8 @@ $env:CUTFLOW_TRUSTED_PROXIES = '127.0.0.1/32'
 
 反向代理必须覆盖或追加受信转发链，不能把客户端自带的 `X-Forwarded-For` 原样透传给 API。API 仅在直连对端位于 `CUTFLOW_TRUSTED_PROXIES` 时解析该头，并自右向左跳过受信代理取首个非受信地址。
 
+代理还须保留 H5 发出的 `X-Cutflow-Expected-Account` 请求头和 API 返回的 `X-Cutflow-Session-Changed` 响应头；若请求头被剥离，兼容旧客户端的 API 会按未绑定请求处理，无法提供会话切换竞态保护。示例未替代对实际部署中请求和响应头的端到端验证。
+
 ## Caddy 示例
 
 见 [Caddyfile.example](Caddyfile.example)。请替换域名、证书和静态文件路径后使用。

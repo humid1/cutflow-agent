@@ -55,6 +55,8 @@ Restored authenticated instances require the matching restored authentication da
 
 After a renderer upgrade, retrying an already submitted task request with the same key and confirmation returns its original successor without creating another export. Retry a failed old successor to use the current renderer; a new export still requires confirmation of a current preview. See the [job retry notes](docs/job-retry-implementation.md) (Chinese) for compatibility limits.
 
+H5 API fetches bind the workspace's expected account. If the session changes elsewhere, the API rejects a mismatched request before executing it and the page reloads. Browser-initiated media and download requests still rely on authentication and ownership checks. Upgrade the API and H5 together, and ensure proxies preserve `X-Cutflow-Expected-Account` and `X-Cutflow-Session-Changed`; older clients and APIs do not provide this protection.
+
 In a second terminal at the repository root, start the worker:
 
 ```powershell

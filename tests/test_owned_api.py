@@ -151,6 +151,51 @@ class OwnedApiTest(unittest.TestCase):
         self.assertIn('SameSite=strict', csrf_cookie)
         self.assertIn('csrfToken', response.json())
 
+    def test_expected_account_fences_stale_workspace_before_mutations(self):
+        data = b'cross-account-source'
+        upload_body = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+        project_body = {'durationMs': 45000, 'topic': '旧账号的未保存内容', 'requiredKeyword': '',
+                        'sentences': [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '不应跨账号保存'}], 'cues': []}
+        stale = {'X-Cutflow-Expected-Account': self.a}
+        for response in (
+            self.client_b.post('/api/local/uploads', headers=stale, json=upload_body),
+            self.client_b.post('/api/local/projects', headers={**stale, 'Idempotency-Key': 'stale-project'}, json=project_body),
+            self.client_b.get('/api/local/projects', headers=stale),
+            self.client_b.delete('/api/local/session', headers=stale),
+        ):
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(response.json()['detail']['code'], 'SESSION_CHANGED')
+            self.assertEqual(response.headers['X-Cutflow-Session-Changed'], '1')
+            self.assertNotIn('X-Cutflow-Account', response.headers)
+        self.assertEqual(self.client_b.get('/api/local/session', headers=stale).json()['accountId'], self.b)
+        changed_mode = self.client_b.get('/api/local/projects', headers={'X-Cutflow-Expected-Account': 'local'})
+        self.assertEqual(changed_mode.status_code, 409)
+        self.assertEqual(self.client_b.get('/api/local/projects').json()['projects'], [])
+        with api.app.state.uploads.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM uploads WHERE owner_id=?', (self.b,)).fetchone()[0], 0)
+        bad_csrf = self.client_b.post('/api/local/uploads',
+            headers={'X-Cutflow-Expected-Account': self.b, 'X-Cutflow-CSRF': 'wrong'}, json=upload_body)
+        self.assertEqual(bad_csrf.status_code, 403)
+        self.assertEqual(bad_csrf.json()['detail']['code'], 'CSRF_FAILED')
+        valid = self.client_b.post('/api/local/uploads', headers={'X-Cutflow-Expected-Account': self.b}, json=upload_body)
+        self.assertEqual(valid.status_code, 201, valid.text)
+        legacy = self.client_b.post('/api/local/uploads', json=upload_body)
+        self.assertEqual(legacy.status_code, 201, legacy.text)
+
+    def test_expected_account_handles_local_mode_without_exposing_other_session(self):
+        with patch.object(api.app.state, 'auth', None):
+            client = TestClient(api.app)
+            mismatch = client.get('/api/local/projects', headers={'X-Cutflow-Expected-Account': self.a})
+            self.assertEqual(mismatch.status_code, 409)
+            self.assertEqual(mismatch.headers['X-Cutflow-Session-Changed'], '1')
+            rejected = client.post('/api/local/uploads', headers={'X-Cutflow-Expected-Account': self.a},
+                                   json={'size': 1, 'sha256': hashlib.sha256(b'x').hexdigest()})
+            self.assertEqual(rejected.status_code, 409)
+            with api.app.state.uploads.connect() as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM uploads').fetchone()[0], 0)
+            self.assertEqual(client.get('/api/local/projects', headers={'X-Cutflow-Expected-Account': 'local'}).status_code, 200)
+            self.assertEqual(client.get('/api/local/projects').status_code, 200)
+            self.assertEqual(client.get('/api/local/session', headers={'X-Cutflow-Expected-Account': self.a}).status_code, 200)
     def test_unauthenticated_and_invalid_invitation_are_rejected(self):
         anonymous = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         self.assertEqual(anonymous.get('/api/local/projects').status_code, 401)

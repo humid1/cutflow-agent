@@ -48,6 +48,8 @@
 
 渲染升级后的任务重试：[实施计划](retry-version-upgrade-plan.md) · [三轮审计](audits/21-retry-version-upgrade.md)。
 
+H5 会话切换与写入隔离：[实施计划](session-write-fence-plan.md) · [三轮审计](audits/22-session-write-fence.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

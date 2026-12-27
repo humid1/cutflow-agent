@@ -89,7 +89,13 @@ async def fence_expired_projects(request: Request, call_next):
 async def authenticate_local_requests(request: Request, call_next):
     """Require an active session cookie and CSRF header when auth storage is configured."""
     path = request.url.path
-    if app.state.auth is None or not path.startswith('/api/local/'):
+    if not path.startswith('/api/local/'):
+        return await call_next(request)
+    expected_account = request.headers.get('x-cutflow-expected-account')
+    if app.state.auth is None:
+        if not (path == '/api/local/session' and request.method in ('GET', 'POST')) and expected_account not in (None, 'local'):
+            return error_response(request, 409, {'code': 'SESSION_CHANGED'},
+                                  headers={'X-Cutflow-Session-Changed': '1', 'Cache-Control': 'no-store'})
         return await call_next(request)
     if request.method not in ('GET', 'HEAD', 'OPTIONS'):
         origin = request.headers.get('origin')
@@ -112,6 +118,9 @@ async def authenticate_local_requests(request: Request, call_next):
     account = await run_in_threadpool(app.state.auth.authenticate, token) if token else None
     if account is None:
         return error_response(request, 401, {'code': 'UNAUTHENTICATED'})
+    if expected_account is not None and expected_account != account:
+        return error_response(request, 409, {'code': 'SESSION_CHANGED'},
+                              headers={'X-Cutflow-Session-Changed': '1', 'Cache-Control': 'no-store'})
     if request.method not in ('GET', 'HEAD', 'OPTIONS'):
         csrf = request.headers.get('x-cutflow-csrf', '')
         verified = await run_in_threadpool(app.state.auth.authenticate, token, csrf, True)

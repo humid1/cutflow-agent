@@ -55,6 +55,8 @@ $env:CUTFLOW_INSTANCE_ID = $created.instanceId
 
 渲染升级前已提交但响应丢失的任务重试，可以用原请求键和确认内容找回原后继；该重放不会新建导出。要使用新渲染版本，失败的旧后继可再次重试，新的导出仍需确认当前版本样片。版本与历史请求的限制见 [任务重试说明](docs/job-retry-implementation.md)。
 
+H5 通过 API 发出的业务请求绑定页面当前账号；若会话在其他位置切换，服务端会在执行前拒绝不匹配的请求，页面随后重载。浏览器直接发出的媒体和下载请求仍依靠认证与归属检查。请同时更新 API 和 H5，并确保反向代理保留 `X-Cutflow-Expected-Account` 和 `X-Cutflow-Session-Changed`；旧客户端和旧 API 不具备该保护。
+
 在第二个终端、同一仓库根目录启动任务执行器：
 
 ```powershell
