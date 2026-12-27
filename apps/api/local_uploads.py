@@ -110,14 +110,14 @@ class LocalUploads:
         require_owner_or_legacy(owner_id)
         self._path(upload_id)
         with self.connect() as db:
-            row = db.execute('SELECT owner_id, size, offset, state, expires_at, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            row = db.execute('SELECT owner_id, size, digest, offset, state, expires_at, unixepoch() AS now FROM uploads WHERE id=?', (upload_id,)).fetchone()
         if not row or (owner_id is not None and row['owner_id'] != owner_id):
             raise UploadError('NOT_FOUND')
         if row['state'] == 'DISCARDING':
             raise UploadError('UPLOAD_DISCARDED')
         if row['state'] == 'OPEN' and row['expires_at'] <= row['now']:
             raise UploadError('EXPIRED')
-        return {key: row[key] for key in ('size', 'offset', 'state', 'expires_at')}
+        return {**{key: row[key] for key in ('size', 'offset', 'state', 'expires_at')}, 'sha256': row['digest']}
 
     def append(self, upload_id: str, offset: int, chunk: bytes, owner_id: str | None = None) -> int:
         require_owner_or_legacy(owner_id)

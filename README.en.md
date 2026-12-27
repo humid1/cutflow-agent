@@ -77,6 +77,8 @@ Open the local address printed by Vite. The API reference is available at `http:
 
 Discarding an incomplete upload first closes the session, then removes its temporary file. If the file is locked, the worker retries cleanup, or the user can retry the delete. Stop older API and worker processes before upgrading; mixed versions are unsupported. Older open records with missing files still require manual investigation; see the [recovery plan](docs/upload-discard-recovery-plan.md) (Chinese).
 
+Upload recovery records are separated by account and matched against the server's expected file digest and size. If browser storage is unavailable, retry works within the current page, but may not survive a refresh. Upgrade API and H5 together: the page refuses to resume against older status responses without a digest. Legacy unscoped browser records are retained and may contain file digests and upload IDs; clearing site data also removes other unfinished-upload recovery records.
+
 With `--artifacts`, new jobs keep analysis intermediates, render subtitles and outputs in that private directory. At startup and periodically while running, the worker removes identifiable stale task files while preserving files protected by an active lease and registered outputs. Unknown files, unmarked temporary directories from older versions, and ambiguous contents are left in place. Files in use are retried on a later sweep. This does not replace project deletion or full data-retention cleanup.
 
 After confirming an unmarked legacy temporary directory is no longer in use, inspect it and remove it explicitly by name with the local operator tool; by default only non-link directories older than 24 hours with a known legacy layout are eligible:

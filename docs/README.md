@@ -50,6 +50,8 @@
 
 H5 会话切换与写入隔离：[实施计划](session-write-fence-plan.md) · [三轮审计](audits/22-session-write-fence.md)。
 
+H5 上传续传与存储故障：[实施计划](upload-resume-browser-plan.md) · [三轮审计](audits/23-upload-resume-browser.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

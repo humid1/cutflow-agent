@@ -42,6 +42,7 @@ const selectedSize = computed(() => selectedFile.value ? `${selectedFile.value.s
 const uploadBusy = ref(false)
 const uploadAuthorized = ref(false)
 const uploadMessage = ref('')
+const uploadStorageWarning = ref('')
 const uploadTranscode = ref<{ hint: string; command: string; powershell: string } | null>(null)
 const transcodeShell = ref<'bash' | 'powershell'>('bash')
 const transcodeCopyState = ref('')
@@ -403,11 +404,16 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
 
 async function startWorkspace() {
   await Promise.all([loadProjects(), loadDeletions(), loadCapabilities()])
+  const deepLink = readDeepLink()
+  let projectId: string | null = null
+  let analysisId: string | null = null
+  let stored: string | null = null
   try {
-    const deepLink = readDeepLink()
-    const projectId = localStorage.getItem(recentProjectKey)
-    const analysisId = localStorage.getItem(recentAnalysisKey)
-    const stored = localStorage.getItem(recentActivityKey)
+    projectId = localStorage.getItem(recentProjectKey)
+    analysisId = localStorage.getItem(recentAnalysisKey)
+    stored = localStorage.getItem(recentActivityKey)
+  } catch { /* Explicit links still work when browser storage is unavailable. */ }
+  try {
     let activity: { type?: string; id?: string } | null = null
     try { activity = stored ? JSON.parse(stored) : null } catch { /* Fall back to older stored keys. */ }
     if (deepLink.projectId) {
@@ -1165,6 +1171,50 @@ function hashFile(file: File): Promise<string> {
     worker.postMessage(file)
   })
 }
+
+type UploadSession = { key?: string; id?: string; legacySnapshot?: string }
+const volatileUploadRecords = new Map<string, string | null>()
+const unpersistedUploadRecords = new Set<string>()
+function readUploadRecord(key: string): string | null {
+  if (unpersistedUploadRecords.has(key)) return volatileUploadRecords.get(key) ?? null
+  try {
+    const value = localStorage.getItem(key)
+    volatileUploadRecords.set(key, value)
+    return value
+  } catch {
+    uploadStorageWarning.value = '浏览器无法保存上传进度；本页面可继续，刷新后未完成的上传可能无法恢复。'
+    return volatileUploadRecords.get(key) ?? null
+  }
+}
+function writeUploadRecord(key: string, value: UploadSession | null) {
+  const encoded = value === null ? null : JSON.stringify(value)
+  volatileUploadRecords.set(key, encoded)
+  try {
+    if (encoded === null) localStorage.removeItem(key)
+    else localStorage.setItem(key, encoded)
+    unpersistedUploadRecords.delete(key)
+  } catch {
+    unpersistedUploadRecords.add(key)
+    uploadStorageWarning.value = '浏览器无法保存上传进度；本页面可继续，刷新后未完成的上传可能无法恢复。'
+  }
+}
+function parseUploadRecord(raw: string | null): UploadSession | null {
+  if (!raw) return null
+  try {
+    const data: unknown = raw.startsWith('{') ? JSON.parse(raw) : { key: crypto.randomUUID(), id: raw }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+    const record = data as UploadSession
+    if (record.key !== undefined && (typeof record.key !== 'string' || !/^[a-zA-Z0-9-]{1,128}$/.test(record.key))) return null
+    if (record.id !== undefined && (typeof record.id !== 'string' || !/^[a-f0-9]{32}$/.test(record.id))) return null
+    if (record.id && !record.key) return null
+    if (record.legacySnapshot !== undefined && (typeof record.legacySnapshot !== 'string' || record.legacySnapshot.length > 1024)) return null
+    if (!record.key && !record.legacySnapshot) return null
+    return { key: record.key, id: record.id, legacySnapshot: record.legacySnapshot }
+  } catch { return null }
+}
+function validUploadOffset(value: unknown, size: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= size
+}
 function selectTranscodeText(event: Event) {
   const target = event.target
   if (target instanceof HTMLTextAreaElement) target.select()
@@ -1189,48 +1239,84 @@ async function uploadVideo() {
   if (!uploadAuthorized.value) { uploadMessage.value = '请先确认有权处理该视频。'; return }
   if (file.size < 1 || file.size > 1024 ** 3) { uploadMessage.value = '文件大小需大于 0 且不超过 1 GiB。'; return }
   uploadBusy.value = true
+  uploadMessage.value = '正在准备上传…'
   uploadTranscode.value = null
   transcodeCopyState.value = ''
   try {
     const digest = await hashFile(file)
-    const key = `cutflow-upload:${digest}:${file.size}`
-    const saved = localStorage.getItem(key)
-    let session: { key: string; id?: string }
-    try {
-      session = saved ? (saved.startsWith('{') ? JSON.parse(saved) : { key: crypto.randomUUID(), id: saved }) : { key: crypto.randomUUID() }
-    } catch { session = { key: crypto.randomUUID() } }
+    if (typeof sessionIdentity !== 'string') throw new Error('无法确认当前账号，请重新登录后重试。')
+    const legacyKey = `cutflow-upload:${digest}:${file.size}`
+    const key = `cutflow-upload:v2:${sessionIdentity}:${digest}:${file.size}`
+    let session = parseUploadRecord(readUploadRecord(key)) ?? {}
+    let fromLegacy = false
+    if (!session.key) {
+      const legacyRaw = readUploadRecord(legacyKey)
+      if (legacyRaw && legacyRaw.length <= 1024 && legacyRaw !== session.legacySnapshot) {
+        const legacy = parseUploadRecord(legacyRaw)
+        session = { ...legacy, legacySnapshot: legacyRaw }
+        fromLegacy = !!legacy?.id
+      }
+    }
+    if (!session.key) session.key = crypto.randomUUID()
+    const finishRecord = () => writeUploadRecord(key, session.legacySnapshot ? { legacySnapshot: session.legacySnapshot } : null)
     let id = session.id ?? null
     let offset = 0
     if (id) {
       const status = await apiFetch(`/api/local/uploads/${id}`)
-      if (status.status === 404 || status.status === 410) { localStorage.removeItem(key); id = null; session = { key: crypto.randomUUID() } }
+      if (status.status === 404 || status.status === 410) {
+        id = null; session = { key: crypto.randomUUID(), legacySnapshot: session.legacySnapshot }
+      }
       else if (!status.ok) throw new Error('无法读取上传进度。')
       else {
-        const info = await status.json()
-        if (info.size !== file.size) throw new Error('上传文件大小不匹配。')
-        offset = info.offset
-        if (info.state === 'COMPLETE') { uploadedId.value = id; localStorage.removeItem(key); uploadMessage.value = '素材已上传并通过格式检查。'; return }
+        const info = await status.json().catch(() => { throw new Error('上传进度响应异常，请重试。') })
+        if (typeof info.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(info.sha256))
+          throw new Error('上传服务版本过旧或状态异常，请更新本地服务后重试。')
+        if (info.sha256 !== digest || info.size !== file.size) {
+          id = null; session = { key: crypto.randomUUID(), legacySnapshot: session.legacySnapshot }
+        } else if (!validUploadOffset(info.offset, file.size) || !['OPEN', 'COMPLETE'].includes(info.state) ||
+            (info.state === 'COMPLETE' && info.offset !== file.size)) throw new Error('上传进度响应异常，请重试。')
+        else {
+          offset = info.offset
+          if (fromLegacy) writeUploadRecord(key, session)
+          if (info.state === 'COMPLETE') { uploadedId.value = id; finishRecord(); uploadMessage.value = '素材已上传并通过格式检查。'; return }
+        }
       }
     }
     if (!id) {
-      localStorage.setItem(key, JSON.stringify(session))
-      const response = await apiFetch('/api/local/uploads', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': session.key },
+      writeUploadRecord(key, session)
+      const requestKey = session.key
+      if (!requestKey) throw new Error('无法保存上传会话，请重试。')
+      const response = await apiFetch('/api/local/uploads', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': requestKey },
         body: JSON.stringify({ size: file.size, sha256: digest }) })
-      if (response.status === 404 || response.status === 410) { localStorage.removeItem(key); throw new Error('上传会话已失效，请重试重新开始。') }
+      if (response.status === 404 || response.status === 410) { finishRecord(); throw new Error('上传会话已失效，请重试重新开始。') }
+      if (response.status === 409) {
+        const detail = await response.json().catch(() => null)
+        if (detail?.detail?.code === 'IDEMPOTENCY_CONFLICT' || detail?.detail?.code === 'UPLOAD_CLOSED') {
+          finishRecord()
+          throw new Error('续传记录已失效或与所选文件不匹配，请重试新建上传。')
+        }
+      }
       if (!response.ok) throw new Error(response.status === 503 ? '本地上传存储尚未配置。' : '创建上传会话失败。')
-      const created = await response.json()
-      id = created.id as string
+      const created = await response.json().catch(() => { throw new Error('上传会话响应异常，请重试恢复进度。') })
+      if (typeof created.id !== 'string' || !/^[a-f0-9]{32}$/.test(created.id) || !validUploadOffset(created.offset, file.size))
+        throw new Error('上传会话响应异常，请重试恢复进度。')
+      id = created.id
       offset = created.offset
-      session.id = id
-      localStorage.setItem(key, JSON.stringify(session))
+      session.id = created.id
+      writeUploadRecord(key, session)
     }
+    if (!id) throw new Error('上传会话响应异常，请重试恢复进度。')
     while (offset < file.size) {
       uploadMessage.value = `正在上传 ${Math.round(offset / file.size * 100)}%`
       uploadProgress.value = Math.round(offset / file.size * 100)
+      const chunk = file.slice(offset, offset + 4 * 1024 * 1024)
       const response = await apiFetch(`/api/local/uploads/${id}`, { method: 'PATCH',
-        headers: { 'Content-Type': 'application/octet-stream', 'Upload-Offset': String(offset) }, body: file.slice(offset, offset + 4 * 1024 * 1024) })
+        headers: { 'Content-Type': 'application/octet-stream', 'Upload-Offset': String(offset) }, body: chunk })
       if (!response.ok) throw new Error(response.status === 409 ? '上传偏移已变化，请重试以恢复进度。' : '上传中断，请重试以恢复进度。')
-      offset = (await response.json()).offset
+      const result = await response.json().catch(() => { throw new Error('上传进度响应异常，请重试。') })
+      if (!validUploadOffset(result.offset, file.size) || result.offset !== offset + chunk.size)
+        throw new Error('上传进度响应异常，请重试。')
+      offset = result.offset
     }
     uploadProgress.value = 100
     uploadMessage.value = '正在检查媒体格式…'
@@ -1249,7 +1335,7 @@ async function uploadVideo() {
       if (finish.status === 422) {
         try {
           const discarded = await apiFetch(`/api/local/uploads/${id}`, { method: 'DELETE' })
-          if (discarded.ok || discarded.status === 404) localStorage.removeItem(key)
+          if (discarded.ok || discarded.status === 404) finishRecord()
           else throw new Error('cleanup failed')
         } catch {
           throw new Error(`${result.detail?.message || '素材检查失败，请确认文件格式。'} 原临时文件等待后台清理，可重试上传。`)
@@ -1257,7 +1343,7 @@ async function uploadVideo() {
       }
       throw new Error(result.detail?.message || '素材检查失败，请确认文件格式。')
     }
-    localStorage.removeItem(key)
+    finishRecord()
     uploadedId.value = id
     uploadMessage.value = '素材已上传并通过格式检查。当前尚未关联剪辑项目。'
   } catch (e) {
@@ -1913,7 +1999,7 @@ async function submit() {
       <p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p><p v-if="contextPlaybackMessage" class="hint" role="status">{{ contextPlaybackMessage }}</p>
       <label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label>
       <button v-if="selectedFile" type="button" class="secondary upload-button" :disabled="uploadBusy || !!selectedSizeError" @click="uploadVideo">{{ uploadBusy ? '处理中…' : '上传素材到本地服务' }}</button>
-      <progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p>
+      <progress v-if="uploadBusy" :value="uploadProgress" max="100" aria-label="上传进度"></progress><p v-if="uploadMessage" class="hint" role="status">{{ uploadMessage }}</p><p v-if="uploadStorageWarning" class="warning" role="status">{{ uploadStorageWarning }}</p>
       <div v-if="uploadTranscode" class="transcode-guide"><p class="hint">{{ uploadTranscode.hint }}</p><div class="row"><label class="consent"><input v-model="transcodeShell" type="radio" value="bash">macOS / Linux 终端</label><label class="consent"><input v-model="transcodeShell" type="radio" value="powershell">Windows PowerShell</label></div><textarea ref="transcodeBox" :value="transcodeCommandText" readonly rows="5" aria-label="FFmpeg 一键转码命令" @focus="selectTranscodeText"></textarea><p><button type="button" class="secondary" @click="copyTranscodeCommand">复制转码命令</button> <span v-if="transcodeCopyState" class="hint" role="status">{{ transcodeCopyState }}</span></p></div>
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" :readonly="!!localProject" maxlength="200" placeholder="例如：窗边布光" required>
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration" :disabled="!!localProject"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" :readonly="!!localProject" maxlength="200" placeholder="例如：阴天"></div></div>

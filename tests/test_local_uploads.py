@@ -24,6 +24,7 @@ class LocalUploadsTest(unittest.TestCase):
         self.assertEqual(self.store.append(self.upload, 0, self.data[:5]), 5)
         reopened = module.LocalUploads(Path(self.tmp.name))
         self.assertEqual(reopened.status(self.upload)['offset'], 5)
+        self.assertEqual(reopened.status(self.upload)['sha256'], hashlib.sha256(self.data).hexdigest())
         with self.assertRaisesRegex(module.UploadError, 'OFFSET_CONFLICT'):
             reopened.append(self.upload, 0, b'wrong')
         reopened.append(self.upload, 5, self.data[5:])
