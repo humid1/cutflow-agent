@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
-from instance_identity import InstanceError, MARKER, components as instance_components, verify_expected, verify_databases, require_expected
+from instance_identity import InstanceError, MARKER, RECOVERY_MARKER, components as instance_components, verify_expected, verify_databases, require_expected
 
 if __package__:
     from .artifact_cleanup import FINAL, TEMP, ANALYSIS
@@ -259,7 +259,7 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
         unverified.append('artifact_attribution_requires_jobs_db')
     else:
         for path in sorted(artifacts.iterdir(), key=lambda item: item.name):
-            if path.name == MARKER and identity_error is None:
+            if path.name in (MARKER, RECOVERY_MARKER) and identity_error is None:
                 continue
             if any(path.name.startswith(prefix) for job_id in job_ids
                    for prefix in (job_id + '-', '.cutflow-render-' + job_id + '-', '.cf-a-' + job_id + '-')):

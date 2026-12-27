@@ -225,7 +225,7 @@ class ProjectCleanupTest(unittest.TestCase):
         result = subprocess.run([sys.executable, str(ROOT / 'workers/media/local_worker.py'),
                                  str(self.jobs.database), '--projects', str(self.revisions.database),
                                  '--artifacts', str(self.artifacts)], cwd=ROOT, capture_output=True, text=True, timeout=15,
-                                env={**os.environ, 'CUTFLOW_INSTANCE_ID': identity})
+                                env={**os.environ, 'CUTFLOW_INSTANCE_ID': identity, 'CUTFLOW_RECOVERY_ID': ''})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIsNone(self.jobs.get(job))
         self.assertFalse(output.exists())
@@ -243,7 +243,7 @@ class ProjectScrubTest(unittest.TestCase):
         self.revisions = LocalRevisions(self.root / 'projects.sqlite')
         self.uploads = LocalUploads(self.root / 'uploads')
         identity = bind(components(self.revisions.database, self.jobs.database, self.uploads.root, self.artifacts))
-        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity, 'CUTFLOW_RECOVERY_ID': ''})
         env.start()
         self.addCleanup(env.stop)
         data = b'private original video'

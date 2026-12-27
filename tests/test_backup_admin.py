@@ -1,0 +1,602 @@
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'apps/api'))
+sys.path.insert(0, str(ROOT / 'workers/media'))
+from auth_store import AuthStore
+from instance_identity import (InstanceError, MARKER, RECOVERY_MARKER, RESTORE_SENTINEL,
+                               bind, components, verify_expected)
+from local_jobs import LocalJobs
+from local_revisions import LocalRevisions
+from local_uploads import LocalUploads
+from backup_admin import (BACKUP_SENTINEL, BackupError, create_backup, inspect_backup, restore_backup, verify_restored)
+import backup_admin
+import storage_admin
+
+
+class BackupAdminTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.live = self.root / 'live'
+        self.live.mkdir()
+        self.artifacts = self.live / 'artifacts'
+        self.artifacts.mkdir()
+        self.projects = LocalRevisions(self.live / 'projects.sqlite')
+        self.jobs = LocalJobs(self.live / 'jobs.sqlite')
+        self.uploads = LocalUploads(self.live / 'uploads')
+        self.auth = AuthStore(self.live / 'auth.sqlite')
+        self.items = components(self.projects.database, self.jobs.database, self.uploads.root, self.artifacts, self.auth.database)
+        self.instance_id = bind(self.items)
+        data = b'first-private-source'
+        self.upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        self.uploads.append(self.upload, 0, data)
+        self.source = self.uploads.finish(self.upload)
+        self.project = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '私密原话'}],
+                                            [], 45000, '', upload_id=self.upload)
+
+    def create(self, name):
+        return create_backup(self.root / name, self.projects.database, self.jobs.database, self.uploads.root,
+                             self.artifacts, self.auth.database, self.instance_id, None, True)
+
+    def inspect(self, name, anchor):
+        return inspect_backup(self.root / name, anchor['backupId'], anchor['manifestSha256'], self.instance_id)
+
+    def restore(self, name, destination, anchor):
+        result = restore_backup(self.root / name, self.root / destination, anchor['backupId'],
+                                anchor['manifestSha256'], self.instance_id, True)
+        verify_restored(self.root / destination, anchor['backupId'], self.instance_id,
+                        result['recoveryId'], result['restoredManifestSha256'], True)
+        return result
+
+    @staticmethod
+    def restored_items(root):
+        return components(root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads',
+                          root / 'artifacts', root / 'auth.sqlite')
+
+    def test_two_backups_detect_mixed_files_and_restored_generations(self):
+        (self.artifacts / 'context.txt').write_text('version one', encoding='utf-8')
+        first = self.create('first')
+        self.projects.create([{'id': 's2', 'startMs': 0, 'endMs': 45000, 'text': '新数据'}], [], 45000, '')
+        self.jobs.create('preview', {'projectId': self.project['id'], 'source': str(self.source)})
+        new_data = b'second-private-source'
+        new_upload = self.uploads.create(len(new_data), hashlib.sha256(new_data).hexdigest())
+        self.uploads.append(new_upload, 0, new_data)
+        self.uploads.finish(new_upload)
+        self.auth.create_account()
+        (self.artifacts / 'later.txt').write_text('later', encoding='utf-8')
+        (self.artifacts / 'context.txt').write_text('version two', encoding='utf-8')
+        second = self.create('second')
+        self.assertNotEqual(first['backupId'], second['backupId'])
+        self.assertEqual(self.inspect('first', first)['instanceId'], self.instance_id)
+        self.assertEqual(self.inspect('second', second)['backupId'], second['backupId'])
+        for relative in ('projects.sqlite', 'jobs.sqlite', 'uploads/uploads.sqlite', 'auth.sqlite'):
+            mixed = self.root / ('mixed-' + relative.replace('/', '-'))
+            shutil.copytree(self.root / 'second', mixed)
+            shutil.copy2(self.root / 'first' / 'data' / relative, mixed / 'data' / relative)
+            self.assertNotEqual((mixed / 'data' / relative).read_bytes(), (self.root / 'second' / 'data' / relative).read_bytes())
+            with self.assertRaisesRegex(BackupError, 'BACKUP_CONTENT_MISMATCH'):
+                inspect_backup(mixed, second['backupId'], second['manifestSha256'], self.instance_id)
+        for role in ('uploads', 'artifacts'):
+            mixed = self.root / ('mixed-directory-' + role)
+            shutil.copytree(self.root / 'second', mixed)
+            (mixed / 'data' / role).rename(self.root / ('saved-' + role))
+            shutil.copytree(self.root / 'first' / 'data' / role, mixed / 'data' / role)
+            with self.assertRaisesRegex(BackupError, 'BACKUP_CONTENT_MISMATCH'):
+                inspect_backup(mixed, second['backupId'], second['manifestSha256'], self.instance_id)
+        restored_first = self.restore('first', 'restored-first', first)
+        restored_second = self.restore('second', 'restored-second', second)
+        a, b = self.root / 'restored-first', self.root / 'restored-second'
+        verify_restored(a, first['backupId'], self.instance_id, restored_first['recoveryId'], restored_first['restoredManifestSha256'], True)
+        verify_restored(b, second['backupId'], self.instance_id, restored_second['recoveryId'], restored_second['restoredManifestSha256'], True)
+        shutil.copy2(self.root / 'first' / 'data' / 'artifacts' / 'context.txt', b / 'artifacts' / 'context.txt')
+        with self.assertRaisesRegex(BackupError, 'RESTORE_CONTENT_MISMATCH'):
+            verify_restored(b, second['backupId'], self.instance_id, restored_second['recoveryId'], restored_second['restoredManifestSha256'], True)
+        (b / 'artifacts' / 'context.txt').write_text('version two', encoding='utf-8')
+        verify_restored(b, second['backupId'], self.instance_id, restored_second['recoveryId'], restored_second['restoredManifestSha256'], True)
+        verify_expected(self.restored_items(a), self.instance_id, restored_first['recoveryId'])
+        verify_expected(self.restored_items(b), self.instance_id, restored_second['recoveryId'])
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_CHANGED'):
+            verify_expected(self.restored_items(b), self.instance_id, restored_first['recoveryId'])
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_ID_REQUIRED'):
+            verify_expected(self.restored_items(a), self.instance_id, None)
+        for role in ('uploads', 'artifacts'):
+            (a / role).rename(a / (role + '-saved'))
+            shutil.copytree(b / role, a / role)
+            with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_MISMATCH'):
+                verify_expected(self.restored_items(a), self.instance_id, restored_first['recoveryId'])
+            (a / role).rename(a / (role + '-other-backup'))
+            (a / (role + '-saved')).rename(a / role)
+        shutil.copy2(b / 'jobs.sqlite', a / 'jobs.sqlite')
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_MISMATCH'):
+            verify_expected(self.restored_items(a), self.instance_id, restored_first['recoveryId'])
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_MISMATCH'):
+            create_backup(self.root / 'mixed-source-backup', a / 'projects.sqlite', a / 'jobs.sqlite',
+                          a / 'uploads', a / 'artifacts', a / 'auth.sqlite', self.instance_id, restored_first['recoveryId'], True)
+        self.assertFalse((self.root / 'mixed-source-backup').exists())
+
+    def test_backup_of_a_restored_instance_creates_a_new_generation(self):
+        first = self.create('first')
+        first_restore = self.restore('first', 'restored', first)
+        restored = self.root / 'restored'
+        second = create_backup(self.root / 'second', restored / 'projects.sqlite', restored / 'jobs.sqlite',
+                               restored / 'uploads', restored / 'artifacts', restored / 'auth.sqlite',
+                               self.instance_id, first_restore['recoveryId'], True)
+        manifest = self.inspect('second', second)
+        self.assertEqual(manifest['sourceRecoveryId'], first_restore['recoveryId'])
+        second_restore = self.restore('second', 'second-restore', second)
+        verify_expected(self.restored_items(self.root / 'second-restore'), self.instance_id, second_restore['recoveryId'])
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_CHANGED'):
+            verify_expected(self.restored_items(self.root / 'second-restore'), self.instance_id, first_restore['recoveryId'])
+
+    def test_two_restores_of_same_backup_have_distinct_recovery_generations(self):
+        backup = self.create('first')
+        first = self.restore('first', 'copy-one', backup)
+        second = self.restore('first', 'copy-two', backup)
+        self.assertNotEqual(first['recoveryId'], second['recoveryId'])
+        shutil.copy2(self.root / 'copy-two' / 'jobs.sqlite', self.root / 'copy-one' / 'jobs.sqlite')
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_MISMATCH'):
+            verify_expected(self.restored_items(self.root / 'copy-one'), self.instance_id, first['recoveryId'])
+
+    def test_residual_verification_requires_the_correct_recovery_generation(self):
+        project = self.projects.create([{'id': 's2', 'startMs': 0, 'endMs': 45000, 'text': '已清理'}], [], 45000, '')
+        self.projects.begin_deletion(project['id'])
+        self.projects.scrub_project_data(project['id'])
+        backup = self.create('first')
+        restored = self.restore('first', 'restored', backup)
+        root = self.root / 'restored'
+        with patch.dict(os.environ, {'CUTFLOW_RECOVERY_ID': restored['recoveryId']}):
+            report = storage_admin.verify_project(root / 'projects.sqlite', project['id'], root / 'jobs.sqlite',
+                                                   root / 'uploads' / 'uploads.sqlite', artifacts=root / 'artifacts',
+                                                   instance_id=self.instance_id)
+        self.assertTrue(report['knownDataCleared'], report)
+        with patch.dict(os.environ, {'CUTFLOW_RECOVERY_ID': 'f' * 32}):
+            report = storage_admin.verify_project(root / 'projects.sqlite', project['id'], root / 'jobs.sqlite',
+                                                   root / 'uploads' / 'uploads.sqlite', artifacts=root / 'artifacts',
+                                                   instance_id=self.instance_id)
+        self.assertIsNone(report['knownDataCleared'])
+        self.assertIn('instance_identity_unverified', report['unverifiedChecks'])
+
+    def test_auth_omission_requires_explicit_confirmation(self):
+        with self.assertRaisesRegex(BackupError, 'BACKUP_AUTH_CONFIGURATION_UNCONFIRMED'):
+            create_backup(self.root / 'no-auth', self.projects.database, self.jobs.database, self.uploads.root,
+                          self.artifacts, None, self.instance_id, None, True)
+        self.assertFalse((self.root / 'no-auth').exists())
+
+    def test_offline_confirmation_is_required_for_backup_and_restore_verification(self):
+        with self.assertRaisesRegex(BackupError, 'OFFLINE_CONFIRMATION_REQUIRED'):
+            create_backup(self.root / 'not-confirmed', self.projects.database, self.jobs.database, self.uploads.root,
+                          self.artifacts, self.auth.database, self.instance_id, None, False)
+        self.assertFalse((self.root / 'not-confirmed').exists())
+        backup = self.create('first')
+        target = self.root / 'awaiting'
+        result = restore_backup(self.root / 'first', target, backup['backupId'], backup['manifestSha256'], self.instance_id, True)
+        with self.assertRaisesRegex(BackupError, 'OFFLINE_CONFIRMATION_REQUIRED'):
+            verify_restored(target, backup['backupId'], self.instance_id, result['recoveryId'],
+                            result['restoredManifestSha256'], False)
+        self.assertTrue((target / RESTORE_SENTINEL).exists())
+
+    def test_owned_data_cannot_be_backed_up_without_auth_database(self):
+        owner = self.auth.create_account()
+        self.jobs.create('preview', {'projectId': self.project['id']}, owner_id=owner)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_ACCOUNT_RELATION_INVALID'):
+            create_backup(self.root / 'missing-auth', self.projects.database, self.jobs.database, self.uploads.root,
+                          self.artifacts, None, self.instance_id, None, True, True)
+        self.assertTrue((self.root / 'missing-auth' / BACKUP_SENTINEL).exists())
+
+    def test_untracked_or_orphan_execution_prevents_a_verified_backup(self):
+        job = self.jobs.create('preview', {'projectId': self.project['id']})
+        with self.jobs.connect() as db:
+            db.execute("UPDATE jobs SET state='RUNNING', token='untracked' WHERE id=?", (job,))
+        with self.assertRaisesRegex(BackupError, 'BACKUP_EXECUTION_UNVERIFIABLE'):
+            self.create('untracked')
+        with self.jobs.connect() as db:
+            db.execute("UPDATE jobs SET state='QUEUED', token=NULL WHERE id=?", (job,))
+            db.execute("INSERT INTO job_executions (job_id, token) VALUES (?, 'orphan')", ('f' * 32,))
+        with self.assertRaisesRegex(BackupError, 'BACKUP_EXECUTION_UNVERIFIABLE'):
+            self.create('orphan')
+
+    def test_no_auth_restore_requires_a_second_explicit_confirmation(self):
+        root = self.root / 'without-auth'
+        root.mkdir()
+        projects = LocalRevisions(root / 'projects.sqlite')
+        jobs = LocalJobs(root / 'jobs.sqlite')
+        uploads = LocalUploads(root / 'uploads')
+        artifacts = root / 'artifacts'
+        artifacts.mkdir()
+        identity = bind(components(projects.database, jobs.database, uploads.root, artifacts))
+        backup = create_backup(self.root / 'without-auth-backup', projects.database, jobs.database, uploads.root,
+                               artifacts, None, identity, None, True, True)
+        target = self.root / 'without-auth-restore'
+        with self.assertRaisesRegex(BackupError, 'RESTORE_AUTH_CONFIGURATION_UNCONFIRMED'):
+            restore_backup(self.root / 'without-auth-backup', target, backup['backupId'], backup['manifestSha256'], identity, True)
+        self.assertFalse(target.exists())
+        result = restore_backup(self.root / 'without-auth-backup', target, backup['backupId'],
+                                backup['manifestSha256'], identity, True, True)
+        self.assertFalse(result['hasAuth'])
+        self.assertFalse((target / 'auth.sqlite').exists())
+        self.assertEqual(verify_restored(target, backup['backupId'], identity,
+                                         result['recoveryId'], result['restoredManifestSha256'], True)['status'], 'verified')
+
+    def test_missing_active_source_or_cross_account_reference_blocks_backup(self):
+        missing = self.source.with_suffix('.held')
+        self.source.rename(missing)
+        try:
+            with self.assertRaisesRegex(BackupError, 'BACKUP_RELATION_INVALID'):
+                self.create('missing-source')
+            self.assertTrue((self.root / 'missing-source' / BACKUP_SENTINEL).exists())
+        finally:
+            missing.rename(self.source)
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        data = b'owned-media'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner_a)
+        self.uploads.append(upload, 0, data, owner_id=owner_a)
+        owned_source = self.uploads.finish(upload, owner_id=owner_a)
+        self.projects.create([{'id': 's3', 'startMs': 0, 'endMs': 45000, 'text': '私密'}], [], 45000, '',
+                             upload_id=upload, owner_id=owner_b)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_RELATION_INVALID'):
+            self.create('wrong-owner')
+        self.assertTrue(owned_source.exists())
+
+    def test_corrupt_active_source_digest_blocks_backup(self):
+        self.source.write_bytes(b'x' * self.source.stat().st_size)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_RELATION_INVALID'):
+            self.create('corrupt-source')
+        self.assertTrue((self.root / 'corrupt-source' / BACKUP_SENTINEL).exists())
+
+    def test_restore_cancels_old_path_jobs_and_revokes_old_credentials(self):
+        account = self.auth.create_account()
+        session = self.auth.redeem_invitation(self.auth.issue_invitation(account))
+        outstanding = self.auth.issue_invitation(account)
+        running = self.jobs.create('preview', {'projectId': self.project['id'], 'source': str(self.source)})
+        claim = self.jobs.claim(kind='preview')
+        queued = self.jobs.create('analyze', {'uploadId': self.upload, 'source': str(self.source), 'model': 'model'})
+        first = self.create('first')
+        self.assertEqual(first['unconfirmedExecutions'], 1)
+        result = self.restore('first', 'restored', first)
+        self.assertEqual(result['cancelledPendingJobs'], 2)
+        self.assertEqual(result['revokedSessions'], 1)
+        self.assertEqual(result['invalidatedInvitations'], 1)
+        self.assertEqual(result['unconfirmedExecutions'], 1)
+        restored = self.root / 'restored'
+        jobs = LocalJobs(restored / 'jobs.sqlite')
+        self.assertEqual(jobs.get(running)['state'], 'CANCELLED')
+        self.assertEqual(jobs.get(queued)['state'], 'CANCELLED')
+        with jobs.connect() as db:
+            execution = db.execute('SELECT stopped_at FROM job_executions WHERE job_id=? AND token=?',
+                                   (running, claim['token'])).fetchone()
+        self.assertIsNone(execution['stopped_at'])
+        restored_auth = AuthStore(restored / 'auth.sqlite')
+        self.assertIsNone(restored_auth.authenticate(session['sessionToken']))
+        self.assertEqual([row['event'] for row in restored_auth.audit_events(2)],
+                         ['restore_invitations_invalidated', 'restore_sessions_revoked'])
+        with restored_auth.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM invitations WHERE used_at IS NULL').fetchone()[0], 0)
+        self.assertIsNotNone(outstanding)
+        self.assertEqual(self.auth.authenticate(session['sessionToken']), account)
+        self.assertTrue(self.source.exists())
+        env = {**os.environ, 'CUTFLOW_INSTANCE_ID': self.instance_id, 'CUTFLOW_RECOVERY_ID': 'f' * 32}
+        denied = subprocess.run([sys.executable, '-m', 'apps.api.auth_admin', '--db', str(restored / 'auth.sqlite'),
+                                 'issue-invitation', account], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn(b'INSTANCE_RECOVERY_CHANGED', denied.stderr)
+        env['CUTFLOW_RECOVERY_ID'] = result['recoveryId']
+        allowed = subprocess.run([sys.executable, '-m', 'apps.api.auth_admin', '--db', str(restored / 'auth.sqlite'),
+                                  'issue-invitation', account], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr.decode(errors='replace'))
+        env.update({'CUTFLOW_LOCAL_DB': str(restored / 'projects.sqlite'), 'CUTFLOW_JOBS_DB': str(restored / 'jobs.sqlite'),
+                    'CUTFLOW_UPLOAD_DIR': str(restored / 'uploads'), 'CUTFLOW_ARTIFACT_DIR': str(restored / 'artifacts'),
+                    'CUTFLOW_AUTH_DB': str(restored / 'auth.sqlite')})
+        api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(api.returncode, 0, api.stderr.decode(errors='replace'))
+        worker = subprocess.run([sys.executable, str(ROOT / 'workers/media/local_worker.py'), str(restored / 'jobs.sqlite'),
+                                 '--projects', str(restored / 'projects.sqlite'), '--uploads', str(restored / 'uploads'),
+                                 '--artifacts', str(restored / 'artifacts')], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(worker.returncode, 0, worker.stderr.decode(errors='replace'))
+        self.assertEqual(jobs.get(running)['state'], 'CANCELLED')
+        with jobs.connect() as db:
+            self.assertIsNone(db.execute('SELECT stopped_at FROM job_executions WHERE job_id=?', (running,)).fetchone()[0])
+
+    def test_restored_api_preserves_two_account_isolation_and_shared_material(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        def upload_for(owner, data):
+            upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner)
+            self.uploads.append(upload, 0, data, owner_id=owner)
+            self.uploads.finish(upload, owner_id=owner)
+            return upload
+        source_a, source_b = upload_for(owner_a, b'account-a-source'), upload_for(owner_b, b'account-b-source')
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}]
+        first = self.projects.create(sentences, [], 45000, '', upload_id=source_a, owner_id=owner_a)
+        second = self.projects.create(sentences, [], 45000, '', upload_id=source_a, owner_id=owner_a)
+        other = self.projects.create(sentences, [], 45000, '', upload_id=source_b, owner_id=owner_b)
+        backup = self.create('accounts')
+        result = self.restore('accounts', 'restored-accounts', backup)
+        restored = self.root / 'restored-accounts'
+        auth = AuthStore(restored / 'auth.sqlite')
+        invite_a, invite_b = auth.issue_invitation(owner_a), auth.issue_invitation(owner_b)
+        env = {key: value for key, value in os.environ.items() if not key.startswith('CUTFLOW_')}
+        env.update({'CUTFLOW_INSTANCE_ID': self.instance_id, 'CUTFLOW_RECOVERY_ID': result['recoveryId'],
+                    'CUTFLOW_LOCAL_DB': str(restored / 'projects.sqlite'), 'CUTFLOW_JOBS_DB': str(restored / 'jobs.sqlite'),
+                    'CUTFLOW_UPLOAD_DIR': str(restored / 'uploads'), 'CUTFLOW_ARTIFACT_DIR': str(restored / 'artifacts'),
+                    'CUTFLOW_AUTH_DB': str(restored / 'auth.sqlite')})
+        script = '''
+import sys
+from fastapi.testclient import TestClient
+from apps.api.main import app
+with TestClient(app) as a, TestClient(app) as b:
+    for client, invite in ((a, sys.argv[1]), (b, sys.argv[2])):
+        response = client.post('/api/local/session', headers={'X-Cutflow-Login':'1'}, json={'invitation':invite})
+        assert response.status_code == 200, response.text
+        client.headers.update({'Origin':'http://testserver', 'X-Cutflow-CSRF':response.json()['csrfToken']})
+    assert a.get('/api/local/projects/'+sys.argv[3]).status_code == 200
+    assert a.get('/api/local/projects/'+sys.argv[4]).status_code == 200
+    assert b.get('/api/local/projects/'+sys.argv[3]).status_code == 404
+    assert b.get('/api/local/projects/'+sys.argv[5]).status_code == 200
+    assert b.get('/api/local/uploads/'+sys.argv[6]+'/media').status_code == 404
+    assert a.get('/api/local/uploads/'+sys.argv[6]+'/media').content == b'account-a-source'
+    assert b.get('/api/local/uploads/'+sys.argv[7]+'/media').content == b'account-b-source'
+'''
+        result = subprocess.run([sys.executable, '-c', script, invite_a, invite_b, first['id'], second['id'],
+                                 other['id'], source_a, source_b], cwd=ROOT, env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+
+    def test_wal_database_is_snapshotted_and_cli_restores_to_new_directory(self):
+        with closing(sqlite3.connect(self.projects.database)) as writer:
+            self.assertEqual(writer.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower(), 'wal')
+            writer.execute('BEGIN')
+            writer.execute('SELECT count(*) FROM projects').fetchone()
+            added = self.projects.create([{'id': 's2', 'startMs': 0, 'endMs': 45000, 'text': 'WAL 原话'}], [], 45000, '')
+            self.assertTrue(Path(str(self.projects.database) + '-wal').exists())
+            args = [sys.executable, str(ROOT / 'workers/media/backup_admin.py')]
+            created = subprocess.run([*args, 'create', str(self.root / 'wal-backup'), '--projects', str(self.projects.database),
+                '--jobs', str(self.jobs.database), '--uploads', str(self.uploads.root), '--artifacts', str(self.artifacts),
+                '--auth', str(self.auth.database), '--instance-id', self.instance_id, '--confirm-offline'],
+                cwd=ROOT, capture_output=True, timeout=20)
+            self.assertEqual(created.returncode, 0, created.stdout.decode('utf-8', errors='replace'))
+            anchor = json.loads(created.stdout)
+            common = ['--backup-id', anchor['backupId'], '--manifest-sha256', anchor['manifestSha256'],
+                      '--instance-id', self.instance_id]
+            checked = subprocess.run([*args, 'verify', str(self.root / 'wal-backup'), *common],
+                                     cwd=ROOT, capture_output=True, timeout=20)
+            self.assertEqual(checked.returncode, 0, checked.stdout.decode('utf-8', errors='replace'))
+            restored = subprocess.run([*args, 'restore', str(self.root / 'wal-backup'), str(self.root / 'wal-restore'),
+                                       *common, '--confirm'], cwd=ROOT, capture_output=True, timeout=20)
+            self.assertEqual(restored.returncode, 0, restored.stdout.decode('utf-8', errors='replace'))
+            restore_result = json.loads(restored.stdout)
+            self.assertNotEqual(restore_result['recoveryId'], anchor['backupId'])
+            output = self.root / 'wal-restore'
+            verified = subprocess.run([*args, 'verify-restored', str(output), '--backup-id', anchor['backupId'],
+                '--recovery-id', restore_result['recoveryId'], '--instance-id', self.instance_id,
+                '--restored-manifest-sha256', restore_result['restoredManifestSha256'],
+                '--confirm-offline'], cwd=ROOT, capture_output=True, timeout=20)
+            self.assertEqual(verified.returncode, 0, verified.stdout.decode('utf-8', errors='replace'))
+            recovered = LocalRevisions(output / 'projects.sqlite')
+            self.assertIn('WAL 原话', str(recovered.get_project(added['id'])))
+            check = subprocess.run([sys.executable, str(ROOT / 'workers/media/instance_admin.py'), 'check',
+                '--projects', str(output / 'projects.sqlite'), '--jobs', str(output / 'jobs.sqlite'),
+                '--uploads', str(output / 'uploads'), '--artifacts', str(output / 'artifacts'),
+                '--auth', str(output / 'auth.sqlite'), '--expected-id', self.instance_id,
+                '--expected-recovery-id', restore_result['recoveryId']], cwd=ROOT, capture_output=True, timeout=20)
+            self.assertEqual(check.returncode, 0, check.stdout.decode('utf-8', errors='replace'))
+            self.assertEqual(json.loads(check.stdout)['recoveryId'], restore_result['recoveryId'])
+
+    def test_restore_rechecks_archive_during_copy_and_leaves_guard_on_change(self):
+        first = self.create('first')
+        original = backup_admin._copy_file
+        changed = False
+        def alter_archive(source, target, expected):
+            nonlocal changed
+            original(source, target, expected)
+            if not changed:
+                (self.root / 'first' / 'data' / 'artifacts' / MARKER).write_text('changed', encoding='utf-8')
+                changed = True
+        with patch.object(backup_admin, '_copy_file', side_effect=alter_archive):
+            with self.assertRaisesRegex(BackupError, 'BACKUP_(SOURCE_CHANGED|CONTENT_MISMATCH)'):
+                self.restore('first', 'partial', first)
+        self.assertTrue((self.root / 'partial' / RESTORE_SENTINEL).exists())
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RESTORE_INCOMPLETE'):
+            verify_expected(self.restored_items(self.root / 'partial'), self.instance_id, first['backupId'])
+
+    def test_linked_source_is_rejected_and_existing_restore_is_never_overwritten(self):
+        old = self.artifacts / 'link-like'
+        old.write_text('private', encoding='utf-8')
+        original = backup_admin._linked
+        with patch.object(backup_admin, '_linked', side_effect=lambda p: p == old or original(p)):
+            with self.assertRaisesRegex(BackupError, 'BACKUP_LINK_REFUSED'):
+                self.create('linked')
+        old.unlink()
+        first = self.create('first')
+        destination = self.root / 'existing'
+        destination.mkdir()
+        keep = destination / 'keep.txt'
+        keep.write_text('preserve', encoding='utf-8')
+        with self.assertRaisesRegex(BackupError, 'RESTORE_DESTINATION_INVALID'):
+            self.restore('first', 'existing', first)
+        self.assertEqual(keep.read_text(encoding='utf-8'), 'preserve')
+
+    def test_incomplete_parent_cannot_contain_new_backup_or_restore(self):
+        first = self.create('first')
+        parent = self.root / 'incomplete-parent'
+        parent.mkdir()
+        (parent / RESTORE_SENTINEL).write_text('incomplete', encoding='ascii')
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RESTORE_INCOMPLETE'):
+            create_backup(parent / 'backup', self.projects.database, self.jobs.database, self.uploads.root,
+                          self.artifacts, self.auth.database, self.instance_id, None, True)
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RESTORE_INCOMPLETE'):
+            restore_backup(self.root / 'first', parent / 'restore', first['backupId'], first['manifestSha256'],
+                           self.instance_id, True)
+        self.assertFalse((parent / 'backup').exists())
+        self.assertFalse((parent / 'restore').exists())
+
+    def test_restore_interruption_blocks_startup_and_never_overwrites_target(self):
+        first = self.create('first')
+        target = self.root / 'interrupted'
+        script = '''
+import os, sys
+from pathlib import Path
+import backup_admin
+original = backup_admin._stamp_recovery
+def stop_after_one(items, backup_id):
+    original(items[:1], backup_id)
+    os._exit(73)
+backup_admin._stamp_recovery = stop_after_one
+backup_admin.restore_backup(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], True)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        result = subprocess.run([sys.executable, '-c', script, str(self.root / 'first'), str(target),
+                                 first['backupId'], first['manifestSha256'], self.instance_id],
+                                cwd=ROOT, env=env, timeout=20)
+        self.assertEqual(result.returncode, 73)
+        self.assertTrue((target / RESTORE_SENTINEL).is_file())
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RESTORE_INCOMPLETE'):
+            verify_expected(self.restored_items(target), self.instance_id, first['backupId'])
+        with self.assertRaisesRegex(BackupError, 'RESTORE_DESTINATION_INVALID'):
+            self.restore('first', 'interrupted', first)
+        env.update({'CUTFLOW_INSTANCE_ID': self.instance_id, 'CUTFLOW_RECOVERY_ID': first['backupId'],
+                    'CUTFLOW_LOCAL_DB': str(target / 'projects.sqlite'), 'CUTFLOW_JOBS_DB': str(target / 'jobs.sqlite'),
+                    'CUTFLOW_UPLOAD_DIR': str(target / 'uploads'), 'CUTFLOW_ARTIFACT_DIR': str(target / 'artifacts'),
+                    'CUTFLOW_AUTH_DB': str(target / 'auth.sqlite')})
+        api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertNotEqual(api.returncode, 0)
+        self.assertIn(b'INSTANCE_RESTORE_INCOMPLETE', api.stderr)
+        self.assertTrue(self.source.exists())
+
+    def test_restored_data_stays_locked_until_verified_with_independent_digest(self):
+        first = self.create('first')
+        target = self.root / 'awaiting'
+        result = restore_backup(self.root / 'first', target, first['backupId'], first['manifestSha256'], self.instance_id, True)
+        self.assertEqual(result['status'], 'awaiting_verification')
+        self.assertTrue((target / RESTORE_SENTINEL).exists())
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RESTORE_INCOMPLETE'):
+            verify_expected(self.restored_items(target), self.instance_id, result['recoveryId'])
+        with self.assertRaisesRegex(BackupError, 'RESTORE_MANIFEST_MISMATCH'):
+            verify_restored(target, first['backupId'], self.instance_id, result['recoveryId'], 'f' * 64, True)
+        with self.assertRaisesRegex(BackupError, 'RESTORE_MANIFEST_INVALID'):
+            verify_restored(target, first['backupId'], self.instance_id, 'e' * 32, result['restoredManifestSha256'], True)
+        self.assertTrue((target / RESTORE_SENTINEL).exists())
+        verified = verify_restored(target, first['backupId'], self.instance_id, result['recoveryId'], result['restoredManifestSha256'], True)
+        self.assertEqual(verified['status'], 'verified')
+        self.assertFalse((target / RESTORE_SENTINEL).exists())
+        verify_expected(self.restored_items(target), self.instance_id, result['recoveryId'])
+        self.assertEqual(verify_restored(target, first['backupId'], self.instance_id,
+                                         result['recoveryId'], result['restoredManifestSha256'], True)['status'], 'verified')
+
+    def test_failed_task_fencing_never_unlocks_restored_directory(self):
+        self.jobs.create('preview', {'projectId': self.project['id'], 'source': str(self.source)})
+        first = self.create('first')
+        target = self.root / 'unfenced'
+        with patch.object(LocalJobs, 'cancel', return_value=False):
+            with self.assertRaisesRegex(BackupError, 'RESTORE_PENDING_TASKS'):
+                restore_backup(self.root / 'first', target, first['backupId'], first['manifestSha256'], self.instance_id, True)
+        self.assertTrue((target / RESTORE_SENTINEL).exists())
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RESTORE_INCOMPLETE'):
+            verify_expected(self.restored_items(target), self.instance_id, first['backupId'])
+
+    def test_lost_restore_receipt_is_not_accepted_as_an_independent_anchor(self):
+        first = self.create('first')
+        target = self.root / 'lost-receipt'
+        script = '''
+import os, sys
+from pathlib import Path
+from backup_admin import restore_backup
+restore_backup(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], True)
+os._exit(73)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        result = subprocess.run([sys.executable, '-c', script, str(self.root / 'first'), str(target),
+                                 first['backupId'], first['manifestSha256'], self.instance_id],
+                                cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 73)
+        self.assertEqual(result.stdout, b'')
+        self.assertTrue((target / RESTORE_SENTINEL).exists())
+        with self.assertRaisesRegex(BackupError, 'RESTORE_EXPECTED_DIGEST_REQUIRED'):
+            verify_restored(target, first['backupId'], self.instance_id, first['backupId'], '', True)
+        with self.assertRaisesRegex(BackupError, 'RESTORE_DESTINATION_INVALID'):
+            self.restore('first', 'lost-receipt', first)
+        recovered = self.restore('first', 'retry-new', first)
+        self.assertEqual(verify_restored(self.root / 'retry-new', first['backupId'], self.instance_id,
+                                         recovered['recoveryId'], recovered['restoredManifestSha256'], True)['status'], 'verified')
+
+    def test_tampering_wrong_anchor_extra_files_and_unsafe_paths_fail(self):
+        first = self.create('first')
+        backup = self.root / 'first'
+        with self.assertRaisesRegex(BackupError, 'BACKUP_EXPECTED_ID_REQUIRED'):
+            inspect_backup(backup, '', first['manifestSha256'], self.instance_id)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_MANIFEST_MISMATCH'):
+            inspect_backup(backup, first['backupId'], 'f' * 64, self.instance_id)
+        (backup / 'data' / 'uploads' / 'extra.bin').write_bytes(b'extra')
+        with self.assertRaisesRegex(BackupError, 'BACKUP_CONTENT_MISMATCH'):
+            self.inspect('first', first)
+        (backup / 'data' / 'uploads' / 'extra.bin').unlink()
+        manifest_path = backup / 'manifest.json'
+        doc = json.loads(manifest_path.read_text(encoding='utf-8'))
+        doc['files'].append({'path': '../outside', 'size': 0, 'sha256': hashlib.sha256(b'').hexdigest()})
+        raw = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        manifest_path.write_bytes(raw)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_PATH_INVALID'):
+            inspect_backup(backup, first['backupId'], hashlib.sha256(raw).hexdigest(), self.instance_id)
+        self.assertFalse((self.root / 'outside').exists())
+
+    def test_busy_database_and_file_changes_abort_without_publishing_backup(self):
+        with closing(sqlite3.connect(self.projects.database, timeout=1)) as db:
+            db.execute('BEGIN IMMEDIATE')
+            with self.assertRaisesRegex(BackupError, 'BACKUP_DATABASE_BUSY'):
+                self.create('busy')
+            self.assertFalse((self.root / 'busy').exists())
+            db.rollback()
+        original = backup_admin._copy_file
+        changed = False
+        def modify_after_copy(source, target, expected):
+            nonlocal changed
+            original(source, target, expected)
+            if source == self.source and not changed:
+                source.write_bytes(b'changed while backing up')
+                changed = True
+        with patch.object(backup_admin, '_copy_file', side_effect=modify_after_copy):
+            with self.assertRaisesRegex(BackupError, 'BACKUP_SOURCE_CHANGED'):
+                self.create('changed')
+        self.assertTrue((self.root / 'changed' / BACKUP_SENTINEL).exists())
+        with self.assertRaisesRegex(BackupError, 'BACKUP_INCOMPLETE'):
+            inspect_backup(self.root / 'changed', 'a' * 32, 'b' * 64, self.instance_id)
+
+    def test_crashed_backup_keeps_incomplete_marker_and_releases_database_locks(self):
+        target = self.root / 'crashed-backup'
+        script = '''
+import os, sys
+from pathlib import Path
+import backup_admin
+original = backup_admin._snapshot_db
+def stop_after_first(source, target):
+    original(source, target)
+    os._exit(73)
+backup_admin._snapshot_db = stop_after_first
+root, target, instance_id = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+backup_admin.create_backup(target, root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads',
+                           root / 'artifacts', root / 'auth.sqlite', instance_id, None, True)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        result = subprocess.run([sys.executable, '-c', script, str(self.live), str(target), self.instance_id],
+                                cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 73)
+        self.assertTrue((target / BACKUP_SENTINEL).exists())
+        with self.assertRaisesRegex(BackupError, 'BACKUP_INCOMPLETE'):
+            inspect_backup(target, 'a' * 32, 'b' * 64, self.instance_id)
+        recovered = self.create('after-crash')
+        self.assertEqual(self.inspect('after-crash', recovered)['backupId'], recovered['backupId'])
+        self.assertTrue(self.source.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

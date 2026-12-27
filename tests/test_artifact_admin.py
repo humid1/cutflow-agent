@@ -23,7 +23,7 @@ class ArtifactAdminTest(unittest.TestCase):
         self.projects = Path(self.tmp.name) / 'projects.sqlite'
         LocalRevisions(self.projects)
         identity = bind(components(projects=self.projects, artifacts=self.root))
-        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity, 'CUTFLOW_RECOVERY_ID': ''})
         env.start()
         self.addCleanup(env.stop)
 

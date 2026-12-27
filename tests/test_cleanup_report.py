@@ -31,7 +31,7 @@ class CleanupReportTest(unittest.TestCase):
         self.jobs = LocalJobs(self.jobs_db)
         self.uploads = LocalUploads(self.root / 'uploads')
         identity = bind(components(self.projects_db, self.jobs_db, self.uploads.root, self.artifacts))
-        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity, 'CUTFLOW_RECOVERY_ID': ''})
         env.start()
         self.addCleanup(env.stop)
 

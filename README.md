@@ -49,6 +49,8 @@ $env:CUTFLOW_INSTANCE_ID = $created.instanceId
 
 升级已有实例时，先停止 API 和所有执行器，备份数据库及目录，并独立核实这些路径确属同一实例；使用上述命令将 `create` 改成 `bind`，将返回编号保存在数据目录外，再用 `check --expected-id <已保存的编号>` 检查。不使用账号时省略 `--auth`。缺失、未绑定或不一致的组件会阻止启动；绑定不会自动覆盖已有标识。中断恢复、备份和限制见 [实例归属与恢复指引](docs/instance-identity-runbook.md)。
 
+本机一致性备份和恢复可使用 `workers/media/backup_admin.py` 的 `create`、`verify`、`restore` 和 `verify-restored`。备份前必须独立确认所有写入者及其后代已停止；备份编号和清单摘要须保存在备份目录之外。恢复到新目录后还需核验恢复清单，并设置 `CUTFLOW_RECOVERY_ID`。完整命令、旧任务与账号处理见 [一致性备份与恢复](docs/consistent-backup-restore.md)。
+
 在第二个终端、同一仓库根目录启动任务执行器：
 
 ```powershell

@@ -1,9 +1,11 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from apps.api.auth_store import AuthStore
 
@@ -13,6 +15,9 @@ class AuthAdminTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db = Path(self.tmp.name) / 'auth.sqlite'
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': '', 'CUTFLOW_RECOVERY_ID': ''})
+        env.start()
+        self.addCleanup(env.stop)
 
     def command(self, *args):
         return subprocess.run([sys.executable, '-m', 'apps.api.auth_admin', '--db', str(self.db), *args],

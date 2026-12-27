@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
-from instance_identity import InstanceError, bind, components, verify, require_expected, _validate_paths
+from instance_identity import InstanceError, bind, components, verify, verify_expected, _verify_values, _validate_paths
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
 from local_uploads import LocalUploads
@@ -51,6 +52,8 @@ def main() -> int:
     parser.add_argument('--auth', type=Path)
     parser.add_argument('--confirm', action='store_true')
     parser.add_argument('--expected-id', help='Independently recorded instance ID for check')
+    parser.add_argument('--expected-recovery-id', default=os.getenv('CUTFLOW_RECOVERY_ID'),
+                        help='Independently recorded restored backup ID for check')
     args = parser.parse_args()
     items = components(args.projects, args.jobs, args.uploads, args.artifacts, args.auth)
     try:
@@ -77,12 +80,15 @@ def main() -> int:
                 AuthStore(args.auth)
         _check_schema(items)
         identity = verify(items) if args.action == 'check' else bind(items)
-        if args.expected_id is not None:
-            require_expected(identity, args.expected_id)
+        recovery = None
+        if args.action == 'check':
+            verify_expected(items, args.expected_id or identity, args.expected_recovery_id)
+            recovery = _verify_values(items)[1]
     except (InstanceError, OSError, sqlite3.Error) as exc:
         print(json.dumps({'error': str(exc) if isinstance(exc, InstanceError) else 'INSTANCE_OPERATION_FAILED'}))
         return 1
-    print(json.dumps({'instanceId': identity, 'status': 'verified', 'components': [item[0] for item in items]}))
+    print(json.dumps({'instanceId': identity, 'recoveryId': recovery, 'status': 'verified',
+                      'components': [item[0] for item in items]}))
     return 0
 
 

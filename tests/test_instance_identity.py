@@ -27,6 +27,9 @@ class InstanceIdentityTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        env = patch.dict(os.environ, {'CUTFLOW_RECOVERY_ID': ''})
+        env.start()
+        self.addCleanup(env.stop)
 
     def paths(self, name):
         root = self.root / name
@@ -382,6 +385,7 @@ bind(components(root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads'
         revisions = LocalRevisions(a['projects'])
         with patch.object(api, '_instance_items', self.items(a)), \
              patch.object(api, '_instance_id', verify(self.items(a))), \
+             patch.object(api, '_instance_recovery_id', None), \
              patch.object(api.app.state, 'revisions', revisions), \
              patch.object(api.app.state, 'auth', None):
             with TestClient(api.app) as client:

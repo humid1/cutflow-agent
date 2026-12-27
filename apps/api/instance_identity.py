@@ -11,8 +11,12 @@ from contextlib import closing
 from pathlib import Path
 
 MARKER = '.cutflow-instance.json'
+RECOVERY_MARKER = '.cutflow-recovery.json'
+RESTORE_SENTINEL = '.cutflow-restore-incomplete'
 _ID = re.compile(r'^[0-9a-f]{32}$')
 _TABLE = 'cutflow_instance_identity'
+_RECOVERY_TABLE = 'cutflow_recovery_identity'
+_USE_ENV = object()
 
 
 class InstanceError(ValueError):
@@ -62,10 +66,10 @@ def _read_db(path: Path, role: str) -> str | None:
     return value
 
 
-def _read_dir(path: Path, role: str) -> str | None:
+def _read_dir_marker(path: Path, role: str, marker_name: str, id_field: str) -> str | None:
     if not path.is_dir():
         raise InstanceError('INSTANCE_STORE_UNAVAILABLE')
-    marker = path / MARKER
+    marker = path / marker_name
     try:
         info = marker.lstat()
     except FileNotFoundError:
@@ -85,27 +89,72 @@ def _read_dir(path: Path, role: str) -> str | None:
         data = json.loads(marker.read_text(encoding='utf-8'), object_pairs_hook=unique)
     except (OSError, UnicodeError, ValueError):
         raise InstanceError('INSTANCE_MARKER_INVALID') from None
-    if (not isinstance(data, dict) or set(data) != {'instanceId', 'role', 'version'}
-            or not isinstance(data['instanceId'], str) or not _ID.fullmatch(data['instanceId'])
+    if (not isinstance(data, dict) or set(data) != {id_field, 'role', 'version'}
+            or not isinstance(data[id_field], str) or not _ID.fullmatch(data[id_field])
             or data['role'] != role or type(data['version']) is not int or data['version'] != 1):
         raise InstanceError('INSTANCE_MARKER_INVALID')
-    return data['instanceId']
+    return data[id_field]
+
+
+def _read_dir(path: Path, role: str) -> str | None:
+    return _read_dir_marker(path, role, MARKER, 'instanceId')
 
 
 def _read(role: str, kind: str, path: Path) -> str | None:
     return _read_db(path, role) if kind == 'db' else _read_dir(path, role)
 
 
-def verify(items: list[tuple[str, str, Path]]) -> str:
+def _read_recovery(role: str, kind: str, path: Path) -> str | None:
+    if kind == 'dir':
+        return _read_dir_marker(path, role, RECOVERY_MARKER, 'recoveryId')
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_RECOVERY_TABLE,)).fetchone():
+                return None
+            rows = db.execute(f'SELECT recovery_id, role, version FROM {_RECOVERY_TABLE}').fetchall()
+    except (sqlite3.Error, OSError):
+        raise InstanceError('INSTANCE_RECOVERY_MARKER_INVALID') from None
+    if len(rows) != 1:
+        raise InstanceError('INSTANCE_RECOVERY_MARKER_INVALID')
+    value, actual_role, version = rows[0]
+    if not isinstance(value, str) or not _ID.fullmatch(value) or actual_role != role or type(version) is not int or version != 1:
+        raise InstanceError('INSTANCE_RECOVERY_MARKER_INVALID')
+    return value
+
+
+def _check_incomplete(items: list[tuple[str, str, Path]]) -> None:
+    for _, kind, path in items:
+        start = path.resolve() if kind == 'dir' else path.resolve().parent
+        for parent in (start, *start.parents):
+            marker = parent / RESTORE_SENTINEL
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise InstanceError('INSTANCE_STORE_UNAVAILABLE') from None
+            raise InstanceError('INSTANCE_RESTORE_INCOMPLETE')
+
+
+def _verify_values(items: list[tuple[str, str, Path]], allow_incomplete: bool = False) -> tuple[str, str | None]:
     if not items:
         raise InstanceError('INSTANCE_CONFIGURATION_MISSING')
     _validate_paths(items)
+    if not allow_incomplete:
+        _check_incomplete(items)
     values = [_read(*item) for item in items]
     if any(value is None for value in values):
         raise InstanceError('INSTANCE_UNBOUND')
     if len(set(values)) != 1:
         raise InstanceError('INSTANCE_MISMATCH')
-    return values[0]
+    recovered = [_read_recovery(*item) for item in items]
+    if len(set(recovered)) != 1:
+        raise InstanceError('INSTANCE_RECOVERY_MISMATCH')
+    return values[0], recovered[0]
+
+
+def verify(items: list[tuple[str, str, Path]]) -> str:
+    return _verify_values(items)[0]
 
 
 def require_expected(actual: str, expected: str | None) -> str:
@@ -116,14 +165,21 @@ def require_expected(actual: str, expected: str | None) -> str:
     return actual
 
 
-def verify_expected(items: list[tuple[str, str, Path]], expected: str | None) -> str:
+def verify_expected(items: list[tuple[str, str, Path]], expected: str | None, recovery_id=_USE_ENV) -> str:
     """Reject even a consistent replacement of every configured component."""
     if not isinstance(expected, str) or not _ID.fullmatch(expected):
         raise InstanceError('INSTANCE_EXPECTED_ID_REQUIRED')
-    return require_expected(verify(items), expected)
+    actual, recovered = _verify_values(items)
+    require_expected(actual, expected)
+    recovery_id = os.getenv('CUTFLOW_RECOVERY_ID') if recovery_id is _USE_ENV else recovery_id
+    if recovered is not None and (not isinstance(recovery_id, str) or not _ID.fullmatch(recovery_id)):
+        raise InstanceError('INSTANCE_RECOVERY_ID_REQUIRED')
+    if recovered != (recovery_id or None):
+        raise InstanceError('INSTANCE_RECOVERY_CHANGED')
+    return actual
 
 
-def verify_databases(paths: list[Path]) -> str:
+def verify_databases(paths: list[Path], recovery_id=_USE_ENV) -> str:
     """Validate identity across a heterogeneous list before modifying any database."""
     if not paths or len({path.resolve() for path in paths}) != len(paths):
         raise InstanceError('INSTANCE_PATH_CONFLICT')
@@ -139,7 +195,13 @@ def verify_databases(paths: list[Path]) -> str:
         if len(row) != 1 or row[0][0] not in {'projects', 'jobs', 'uploads_db', 'auth'}:
             raise InstanceError('INSTANCE_MARKER_INVALID')
         items.append((row[0][0], 'db', path))
-    return verify(items)
+    actual, recovered = _verify_values(items)
+    recovery_id = os.getenv('CUTFLOW_RECOVERY_ID') if recovery_id is _USE_ENV else recovery_id
+    if recovered is not None and (not isinstance(recovery_id, str) or not _ID.fullmatch(recovery_id)):
+        raise InstanceError('INSTANCE_RECOVERY_ID_REQUIRED')
+    if recovered != (recovery_id or None):
+        raise InstanceError('INSTANCE_RECOVERY_CHANGED')
+    return actual
 
 
 def bind(items: list[tuple[str, str, Path]]) -> str:
@@ -147,7 +209,11 @@ def bind(items: list[tuple[str, str, Path]]) -> str:
     if not items:
         raise InstanceError('INSTANCE_CONFIGURATION_MISSING')
     _validate_paths(items)
+    _check_incomplete(items)
     values = [_read(*item) for item in items]
+    recovery_values = [_read_recovery(*item) for item in items]
+    if any(value is not None for value in recovery_values) and (len(set(recovery_values)) != 1 or any(value is None for value in values)):
+        raise InstanceError('INSTANCE_RECOVERY_MISMATCH')
     present = {value for value in values if value is not None}
     if len(present) > 1:
         raise InstanceError('INSTANCE_MISMATCH')

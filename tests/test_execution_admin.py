@@ -23,7 +23,7 @@ class ExecutionAdminTest(unittest.TestCase):
         self.jobs = LocalJobs(Path(self.tmp.name) / 'jobs.sqlite')
         self.projects = LocalRevisions(Path(self.tmp.name) / 'projects.sqlite')
         identity = bind(components(projects=self.projects.database, jobs=self.jobs.database))
-        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity, 'CUTFLOW_RECOVERY_ID': ''})
         env.start()
         self.addCleanup(env.stop)
 

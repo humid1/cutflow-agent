@@ -287,6 +287,7 @@ def main():
     parser.add_argument('--uploads', type=Path, help='Upload directory; clean expired incomplete sessions')
     parser.add_argument('--projects', type=Path, help='Project database; clean quiescent pending-deletion jobs')
     parser.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'), help='Expected local instance ID')
+    parser.add_argument('--recovery-id', default=os.getenv('CUTFLOW_RECOVERY_ID'), help='Expected restored backup ID')
     parser.add_argument('--cleanup-seconds', type=float, default=900, help='Cleanup interval in watch mode')
     args = parser.parse_args()
     if args.projects and not args.artifacts:
@@ -305,10 +306,10 @@ def main():
             parser.error('Upload directory and database must already exist and be valid')
     items = instance_components(args.projects, args.database, args.uploads, args.artifacts)
     try:
-        verify_expected(items, args.instance_id)
+        verify_expected(items, args.instance_id, args.recovery_id)
     except (InstanceError, OSError) as exc:
         parser.error(f'Instance storage check failed: {exc}')
-    instance_guard = lambda: verify_expected(items, args.instance_id)
+    instance_guard = lambda: verify_expected(items, args.instance_id, args.recovery_id)
     if args.artifacts:
         args.artifacts.mkdir(parents=True, exist_ok=True)
     jobs = LocalJobs(args.database)

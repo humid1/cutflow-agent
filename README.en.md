@@ -49,6 +49,8 @@ $env:CUTFLOW_INSTANCE_ID = $created.instanceId
 
 For an existing instance, stop the API and all workers, back up the databases and directories, and independently establish that the selected paths belong together. Replace `create` with `bind`, record the returned ID outside the data directories, then use `check --expected-id <recorded-id>`. Omit `--auth` when authentication is disabled. Missing, unbound or inconsistent components block startup; binding never silently replaces an existing marker. See the [instance identity and recovery runbook](docs/instance-identity-runbook.md) for interruptions, backups and limitations.
 
+Use `workers/media/backup_admin.py` (`create`, `verify`, `restore`, `verify-restored`) for offline local backups. Independently stop all writers and descendants, and keep the backup ID and manifest digest outside the backup. Restore to a new directory, verify its resulting manifest, and configure `CUTFLOW_RECOVERY_ID` before starting services. See the [backup and recovery guide](docs/consistent-backup-restore.md) for commands, pending jobs, credentials and limitations.
+
 In a second terminal at the repository root, start the worker:
 
 ```powershell

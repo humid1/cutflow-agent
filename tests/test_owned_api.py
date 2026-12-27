@@ -40,7 +40,7 @@ class OwnedApiTest(unittest.TestCase):
         api.app.state.artifact_dir = root / 'artifacts'
         api.app.state.artifact_dir.mkdir()
         identity = bind(components(root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads', root / 'artifacts', root / 'auth.sqlite'))
-        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity})
+        env = patch.dict(os.environ, {'CUTFLOW_INSTANCE_ID': identity, 'CUTFLOW_RECOVERY_ID': ''})
         env.start()
         self.addCleanup(env.stop)
         api.app.state.model = None

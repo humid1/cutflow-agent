@@ -35,7 +35,8 @@ def run() -> dict:
         api._instance_items = components(root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads',
                                          root / 'artifacts', root / 'auth.sqlite')
         api._instance_id = bind(api._instance_items)
-        guard = lambda: verify_expected(api._instance_items, api._instance_id)
+        api._instance_recovery_id = None
+        guard = lambda: verify_expected(api._instance_items, api._instance_id, api._instance_recovery_id)
         accounts = [api.app.state.auth.create_account() for _ in range(2)]
         with TestClient(api.app) as first, TestClient(api.app) as second:
             def login(client, account):

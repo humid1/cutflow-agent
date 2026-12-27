@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
 
 from .auth_store import AuthStore, INVITATION_TTL
+from .instance_identity import _read_db, components, verify_expected
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,6 +33,10 @@ def main(argv: list[str] | None = None) -> int:
         print('Authentication database does not exist; initialize it explicitly.', file=sys.stderr)
         return 2
     try:
+        if args.db.is_file():
+            marker = _read_db(args.db, 'auth')
+            if marker is not None or os.getenv('CUTFLOW_INSTANCE_ID'):
+                verify_expected(components(auth=args.db), os.getenv('CUTFLOW_INSTANCE_ID'))
         store = AuthStore(args.db)
         if args.command == 'init':
             print('Authentication database initialized.')
