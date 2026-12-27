@@ -51,6 +51,8 @@ $env:CUTFLOW_INSTANCE_ID = $created.instanceId
 
 本机一致性备份和恢复可使用 `workers/media/backup_admin.py` 的 `create`、`verify`、`restore` 和 `verify-restored`。备份前必须独立确认所有写入者及其后代已停止；备份编号和清单摘要须保存在备份目录之外。恢复到新目录后还需核验恢复清单，并设置 `CUTFLOW_RECOVERY_ID`。完整命令、旧任务与账号处理见 [一致性备份与恢复](docs/consistent-backup-restore.md)。
 
+认证实例的恢复批次要求配置同批次账号库；漏配时 API 拒绝启动，避免退回无认证模式。旧恢复批次的认证状态无法自动确认，兼容与迁移步骤见上述指引。
+
 在第二个终端、同一仓库根目录启动任务执行器：
 
 ```powershell

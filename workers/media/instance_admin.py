@@ -82,7 +82,7 @@ def main() -> int:
         identity = verify(items) if args.action == 'check' else bind(items)
         recovery = None
         if args.action == 'check':
-            verify_expected(items, args.expected_id or identity, args.expected_recovery_id)
+            verify_expected(items, args.expected_id or identity, args.expected_recovery_id, args.auth is not None)
             recovery = _verify_values(items)[1]
     except (InstanceError, OSError, sqlite3.Error) as exc:
         print(json.dumps({'error': str(exc) if isinstance(exc, InstanceError) else 'INSTANCE_OPERATION_FAILED'}))

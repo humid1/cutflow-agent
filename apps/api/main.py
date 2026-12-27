@@ -39,9 +39,10 @@ _instance_items = instance_components(
       ('CUTFLOW_LOCAL_DB', 'CUTFLOW_JOBS_DB', 'CUTFLOW_UPLOAD_DIR', 'CUTFLOW_ARTIFACT_DIR', 'CUTFLOW_AUTH_DB')))
 _instance_id = os.getenv('CUTFLOW_INSTANCE_ID')
 _instance_recovery_id = os.getenv('CUTFLOW_RECOVERY_ID')
+_instance_auth_configured = bool(os.getenv('CUTFLOW_AUTH_DB'))
 if _instance_items:
     try:
-        verify_expected(_instance_items, _instance_id, _instance_recovery_id)
+        verify_expected(_instance_items, _instance_id, _instance_recovery_id, _instance_auth_configured)
     except InstanceError as exc:
         raise RuntimeError(f'Local instance storage check failed: {exc}') from None
 app.state.revisions = LocalRevisions(Path(os.environ['CUTFLOW_LOCAL_DB'])) if os.getenv('CUTFLOW_LOCAL_DB') else None
@@ -136,7 +137,9 @@ async def attach_trace_id(request: Request, call_next):
 async def verify_local_instance(request: Request, call_next):
     if request.url.path.startswith('/api/local/') and _instance_items:
         try:
-            await run_in_threadpool(verify_expected, _instance_items, _instance_id, _instance_recovery_id)
+            if _instance_auth_configured and app.state.auth is None:
+                raise InstanceError('INSTANCE_AUTH_UNAVAILABLE')
+            await run_in_threadpool(verify_expected, _instance_items, _instance_id, _instance_recovery_id, _instance_auth_configured)
         except (InstanceError, OSError):
             return error_response(request, 503, 'Local instance storage unavailable', 'INSTANCE_STORAGE_UNAVAILABLE')
     return await call_next(request)
@@ -367,7 +370,9 @@ def require_available_upload(upload_id: str) -> None:
 def media_session_active(request: Request, owner_id: str | None) -> bool:
     if _instance_items:
         try:
-            verify_expected(_instance_items, _instance_id, _instance_recovery_id)
+            if _instance_auth_configured and app.state.auth is None:
+                return False
+            verify_expected(_instance_items, _instance_id, _instance_recovery_id, _instance_auth_configured)
         except (InstanceError, OSError):
             return False
     store = app.state.auth

@@ -66,6 +66,22 @@ class BackupAdminTest(unittest.TestCase):
         return components(root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads',
                           root / 'artifacts', root / 'auth.sqlite')
 
+    @staticmethod
+    def downgrade_recovery_policy(root, has_auth):
+        databases = [root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads' / 'uploads.sqlite']
+        if has_auth:
+            databases.append(root / 'auth.sqlite')
+        for path in databases:
+            with closing(sqlite3.connect(path)) as db:
+                db.execute('UPDATE cutflow_recovery_identity SET version=1, requires_auth=NULL')
+                db.commit()
+        for role in ('uploads', 'artifacts'):
+            path = root / role / RECOVERY_MARKER
+            data = json.loads(path.read_text(encoding='utf-8'))
+            data.pop('requiresAuth')
+            data['version'] = 1
+            path.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+
     def test_two_backups_detect_mixed_files_and_restored_generations(self):
         (self.artifacts / 'context.txt').write_text('version one', encoding='utf-8')
         first = self.create('first')
@@ -140,6 +156,69 @@ class BackupAdminTest(unittest.TestCase):
         verify_expected(self.restored_items(self.root / 'second-restore'), self.instance_id, second_restore['recoveryId'])
         with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_CHANGED'):
             verify_expected(self.restored_items(self.root / 'second-restore'), self.instance_id, first_restore['recoveryId'])
+
+    def test_inconsistent_recovery_auth_policy_blocks_even_matching_generation(self):
+        backup = self.create('first')
+        result = self.restore('first', 'restored', backup)
+        root = self.root / 'restored'
+        marker = root / 'artifacts' / RECOVERY_MARKER
+        data = json.loads(marker.read_text(encoding='utf-8'))
+        data['requiresAuth'] = False
+        marker.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_POLICY_MISMATCH'):
+            verify_expected(self.restored_items(root), self.instance_id, result['recoveryId'])
+        data.pop('requiresAuth')
+        marker.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_MARKER_INVALID'):
+            verify_expected(self.restored_items(root), self.instance_id, result['recoveryId'])
+
+    def test_legacy_authenticated_recovery_requires_auth_configuration(self):
+        backup = self.create('first')
+        result = self.restore('first', 'legacy-auth', backup)
+        root = self.root / 'legacy-auth'
+        self.downgrade_recovery_policy(root, True)
+        env = {key: value for key, value in os.environ.items() if not key.startswith('CUTFLOW_')}
+        env.update({'CUTFLOW_INSTANCE_ID': self.instance_id, 'CUTFLOW_RECOVERY_ID': result['recoveryId'],
+                    'CUTFLOW_LOCAL_DB': str(root / 'projects.sqlite'), 'CUTFLOW_JOBS_DB': str(root / 'jobs.sqlite'),
+                    'CUTFLOW_UPLOAD_DIR': str(root / 'uploads'), 'CUTFLOW_ARTIFACT_DIR': str(root / 'artifacts'),
+                    'CUTFLOW_AUTH_DB': str(root / 'auth.sqlite')})
+        api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(api.returncode, 0, api.stderr.decode(errors='replace'))
+        env.pop('CUTFLOW_AUTH_DB')
+        api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertNotEqual(api.returncode, 0)
+        self.assertIn(b'INSTANCE_RECOVERY_AUTH_UNKNOWN', api.stderr)
+
+    def test_pending_legacy_restore_can_be_verified_without_rewriting_its_manifest(self):
+        backup = self.create('first')
+        target = self.root / 'legacy-pending'
+        real_details = backup_admin._verify_details
+        def stamp_v1(items, recovery_id, has_auth):
+            for role, kind, path in items:
+                if kind == 'db':
+                    with closing(sqlite3.connect(path)) as db:
+                        db.execute('CREATE TABLE cutflow_recovery_identity '
+                                   '(singleton INTEGER PRIMARY KEY, recovery_id TEXT NOT NULL, role TEXT NOT NULL, version INTEGER NOT NULL)')
+                        db.execute('INSERT INTO cutflow_recovery_identity VALUES (1, ?, ?, 1)', (recovery_id, role))
+                        db.commit()
+                else:
+                    (path / RECOVERY_MARKER).write_text(json.dumps({'recoveryId': recovery_id, 'role': role, 'version': 1},
+                                                                   separators=(',', ':')), encoding='utf-8')
+        def legacy_writer_check(items, allow_incomplete=False):
+            actual, recovery, policy = real_details(items, allow_incomplete)
+            return actual, recovery, True if recovery is not None and policy is None else policy
+        with patch.object(backup_admin, '_stamp_recovery', side_effect=stamp_v1), \
+             patch.object(backup_admin, '_verify_details', side_effect=legacy_writer_check):
+            result = restore_backup(self.root / 'first', target, backup['backupId'], backup['manifestSha256'],
+                                    self.instance_id, True)
+        self.assertTrue((target / RESTORE_SENTINEL).exists())
+        verified = verify_restored(target, backup['backupId'], self.instance_id, result['recoveryId'],
+                                   result['restoredManifestSha256'], True)
+        self.assertEqual(verified['status'], 'verified')
+        self.assertFalse((target / RESTORE_SENTINEL).exists())
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_AUTH_UNKNOWN'):
+            verify_expected(components(target / 'projects.sqlite', target / 'jobs.sqlite', target / 'uploads',
+                                       target / 'artifacts'), self.instance_id, result['recoveryId'], False)
 
     def test_two_restores_of_same_backup_have_distinct_recovery_generations(self):
         backup = self.create('first')
@@ -229,6 +308,36 @@ class BackupAdminTest(unittest.TestCase):
         self.assertFalse((target / 'auth.sqlite').exists())
         self.assertEqual(verify_restored(target, backup['backupId'], identity,
                                          result['recoveryId'], result['restoredManifestSha256'], True)['status'], 'verified')
+        env = {key: value for key, value in os.environ.items() if not key.startswith('CUTFLOW_')}
+        env.update({'CUTFLOW_INSTANCE_ID': identity, 'CUTFLOW_RECOVERY_ID': result['recoveryId'],
+                    'CUTFLOW_LOCAL_DB': str(target / 'projects.sqlite'), 'CUTFLOW_JOBS_DB': str(target / 'jobs.sqlite'),
+                    'CUTFLOW_UPLOAD_DIR': str(target / 'uploads'), 'CUTFLOW_ARTIFACT_DIR': str(target / 'artifacts')})
+        api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(api.returncode, 0, api.stderr.decode(errors='replace'))
+        # Legacy v1 recovery metadata cannot establish whether authentication was originally required.
+        self.downgrade_recovery_policy(target, False)
+        api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertNotEqual(api.returncode, 0)
+        self.assertIn(b'INSTANCE_RECOVERY_AUTH_UNKNOWN', api.stderr)
+        check = subprocess.run([sys.executable, str(ROOT / 'workers/media/instance_admin.py'), 'check',
+                                 '--projects', str(target / 'projects.sqlite'), '--jobs', str(target / 'jobs.sqlite'),
+                                 '--uploads', str(target / 'uploads'), '--artifacts', str(target / 'artifacts'),
+                                 '--expected-id', identity, '--expected-recovery-id', result['recoveryId']],
+                                cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(json.loads(check.stdout)['error'], 'INSTANCE_RECOVERY_AUTH_UNKNOWN')
+        upgraded_backup = create_backup(self.root / 'legacy-no-auth-backup', target / 'projects.sqlite', target / 'jobs.sqlite',
+                                        target / 'uploads', target / 'artifacts', None, identity,
+                                        result['recoveryId'], True, True)
+        upgraded = restore_backup(self.root / 'legacy-no-auth-backup', self.root / 'legacy-no-auth-upgraded',
+                                  upgraded_backup['backupId'], upgraded_backup['manifestSha256'], identity, True, True)
+        upgraded_root = self.root / 'legacy-no-auth-upgraded'
+        verify_restored(upgraded_root, upgraded_backup['backupId'], identity, upgraded['recoveryId'],
+                        upgraded['restoredManifestSha256'], True)
+        env.update({'CUTFLOW_RECOVERY_ID': upgraded['recoveryId'],
+                    'CUTFLOW_LOCAL_DB': str(upgraded_root / 'projects.sqlite'), 'CUTFLOW_JOBS_DB': str(upgraded_root / 'jobs.sqlite'),
+                    'CUTFLOW_UPLOAD_DIR': str(upgraded_root / 'uploads'), 'CUTFLOW_ARTIFACT_DIR': str(upgraded_root / 'artifacts')})
+        api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(api.returncode, 0, api.stderr.decode(errors='replace'))
 
     def test_missing_active_source_or_cross_account_reference_blocks_backup(self):
         missing = self.source.with_suffix('.held')
@@ -301,6 +410,15 @@ class BackupAdminTest(unittest.TestCase):
                     'CUTFLOW_AUTH_DB': str(restored / 'auth.sqlite')})
         api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=env, capture_output=True, timeout=20)
         self.assertEqual(api.returncode, 0, api.stderr.decode(errors='replace'))
+        without_auth = {key: value for key, value in env.items() if key != 'CUTFLOW_AUTH_DB'}
+        api = subprocess.run([sys.executable, '-c', 'import apps.api.main'], cwd=ROOT, env=without_auth, capture_output=True, timeout=20)
+        self.assertNotEqual(api.returncode, 0)
+        self.assertIn(b'INSTANCE_RECOVERY_AUTH_REQUIRED', api.stderr)
+        with self.assertRaisesRegex(InstanceError, 'INSTANCE_RECOVERY_AUTH_REQUIRED'):
+            create_backup(self.root / 'omitted-restored-auth', restored / 'projects.sqlite', restored / 'jobs.sqlite',
+                          restored / 'uploads', restored / 'artifacts', None, self.instance_id,
+                          result['recoveryId'], True, True)
+        self.assertFalse((self.root / 'omitted-restored-auth').exists())
         worker = subprocess.run([sys.executable, str(ROOT / 'workers/media/local_worker.py'), str(restored / 'jobs.sqlite'),
                                  '--projects', str(restored / 'projects.sqlite'), '--uploads', str(restored / 'uploads'),
                                  '--artifacts', str(restored / 'artifacts')], cwd=ROOT, env=env, capture_output=True, timeout=20)
@@ -321,9 +439,24 @@ class BackupAdminTest(unittest.TestCase):
         first = self.projects.create(sentences, [], 45000, '', upload_id=source_a, owner_id=owner_a)
         second = self.projects.create(sentences, [], 45000, '', upload_id=source_a, owner_id=owner_a)
         other = self.projects.create(sentences, [], 45000, '', upload_id=source_b, owner_id=owner_b)
-        backup = self.create('accounts')
-        result = self.restore('accounts', 'restored-accounts', backup)
+        tool = [sys.executable, str(ROOT / 'workers/media/backup_admin.py')]
+        def command(args):
+            proc = subprocess.run([*tool, *args], cwd=ROOT, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stdout.decode('utf-8', errors='replace'))
+            return json.loads(proc.stdout.decode('utf-8'))
+        backup_dir = self.root / 'accounts'
         restored = self.root / 'restored-accounts'
+        backup = command(['create', str(backup_dir), '--projects', str(self.projects.database), '--jobs', str(self.jobs.database),
+                          '--uploads', str(self.uploads.root), '--artifacts', str(self.artifacts), '--auth', str(self.auth.database),
+                          '--instance-id', self.instance_id, '--confirm-offline'])
+        anchor = ['--backup-id', backup['backupId'], '--manifest-sha256', backup['manifestSha256'], '--instance-id', self.instance_id]
+        self.assertEqual(command(['verify', str(backup_dir), *anchor])['status'], 'verified')
+        result = command(['restore', str(backup_dir), str(restored), *anchor, '--confirm'])
+        self.assertTrue((restored / RESTORE_SENTINEL).exists())
+        self.assertEqual(command(['verify-restored', str(restored), '--backup-id', backup['backupId'],
+                                  '--recovery-id', result['recoveryId'], '--instance-id', self.instance_id,
+                                  '--restored-manifest-sha256', result['restoredManifestSha256'],
+                                  '--confirm-offline'])['status'], 'verified')
         auth = AuthStore(restored / 'auth.sqlite')
         invite_a, invite_b = auth.issue_invitation(owner_a), auth.issue_invitation(owner_b)
         env = {key: value for key, value in os.environ.items() if not key.startswith('CUTFLOW_')}
@@ -347,10 +480,45 @@ with TestClient(app) as a, TestClient(app) as b:
     assert b.get('/api/local/uploads/'+sys.argv[6]+'/media').status_code == 404
     assert a.get('/api/local/uploads/'+sys.argv[6]+'/media').content == b'account-a-source'
     assert b.get('/api/local/uploads/'+sys.argv[7]+'/media').content == b'account-b-source'
+    assert a.delete('/api/local/projects/'+sys.argv[3], headers={'X-Cutflow-Confirm':'delete'}).status_code == 202
+    assert a.get('/api/local/projects/'+sys.argv[4]).status_code == 200
+    assert a.get('/api/local/uploads/'+sys.argv[6]+'/media').content == b'account-a-source'
+    assert b.get('/api/local/deletions').json()['deletions'] == []
+    app.state.auth = None
+    assert a.get('/api/local/projects').status_code == 503
 '''
         result = subprocess.run([sys.executable, '-c', script, invite_a, invite_b, first['id'], second['id'],
                                  other['id'], source_a, source_b], cwd=ROOT, env=env, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+        worker = [sys.executable, str(ROOT / 'workers/media/local_worker.py'), str(restored / 'jobs.sqlite'),
+                  '--projects', str(restored / 'projects.sqlite'), '--uploads', str(restored / 'uploads'),
+                  '--artifacts', str(restored / 'artifacts')]
+        result = subprocess.run(worker, cwd=ROOT, env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+        self.assertTrue((restored / 'uploads' / (source_a + '.bin')).is_file())
+        self.assertTrue((restored / 'uploads' / (source_b + '.bin')).is_file())
+        recovered_projects = LocalRevisions(restored / 'projects.sqlite')
+        self.assertFalse(recovered_projects.project_needs_scrub(first['id']))
+        self.assertIsNotNone(recovered_projects.get_project(second['id'], owner_a))
+        invite = auth.issue_invitation(owner_a)
+        delete_last = '''
+import sys
+from fastapi.testclient import TestClient
+from apps.api.main import app
+with TestClient(app) as c:
+    response = c.post('/api/local/session', headers={'X-Cutflow-Login':'1'}, json={'invitation':sys.argv[1]})
+    assert response.status_code == 200
+    c.headers.update({'Origin':'http://testserver', 'X-Cutflow-CSRF':response.json()['csrfToken']})
+    assert c.delete('/api/local/projects/'+sys.argv[2], headers={'X-Cutflow-Confirm':'delete'}).status_code == 202
+'''
+        result = subprocess.run([sys.executable, '-c', delete_last, invite, second['id']], cwd=ROOT,
+                                env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+        result = subprocess.run(worker, cwd=ROOT, env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+        self.assertFalse((restored / 'uploads' / (source_a + '.bin')).exists())
+        self.assertTrue((restored / 'uploads' / (source_b + '.bin')).is_file())
+        self.assertIsNotNone(recovered_projects.get_project(other['id'], owner_b))
 
     def test_wal_database_is_snapshotted_and_cli_restores_to_new_directory(self):
         with closing(sqlite3.connect(self.projects.database)) as writer:
@@ -448,8 +616,8 @@ import os, sys
 from pathlib import Path
 import backup_admin
 original = backup_admin._stamp_recovery
-def stop_after_one(items, backup_id):
-    original(items[:1], backup_id)
+def stop_after_one(items, backup_id, has_auth):
+    original(items[:1], backup_id, has_auth)
     os._exit(73)
 backup_admin._stamp_recovery = stop_after_one
 backup_admin.restore_backup(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], True)
@@ -529,6 +697,36 @@ os._exit(73)
         self.assertEqual(verify_restored(self.root / 'retry-new', first['backupId'], self.instance_id,
                                          recovered['recoveryId'], recovered['restoredManifestSha256'], True)['status'], 'verified')
 
+    def test_verify_receipt_lost_after_unlock_can_be_safely_retried(self):
+        backup = self.create('first')
+        target = self.root / 'awaiting'
+        result = restore_backup(self.root / 'first', target, backup['backupId'], backup['manifestSha256'],
+                                self.instance_id, True)
+        script = '''
+import os, sys
+from pathlib import Path
+from backup_admin import verify_restored, RESTORE_SENTINEL
+original = Path.unlink
+def interrupt(path, *args, **kwargs):
+    value = original(path, *args, **kwargs)
+    if path.name == RESTORE_SENTINEL:
+        os._exit(73)
+    return value
+Path.unlink = interrupt
+verify_restored(Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], True)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        proc = subprocess.run([sys.executable, '-c', script, str(target), backup['backupId'], self.instance_id,
+                               result['recoveryId'], result['restoredManifestSha256']], cwd=ROOT, env=env,
+                              capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 73)
+        self.assertEqual(proc.stdout, b'')
+        self.assertFalse((target / RESTORE_SENTINEL).exists())
+        verified = verify_restored(target, backup['backupId'], self.instance_id, result['recoveryId'],
+                                   result['restoredManifestSha256'], True)
+        self.assertEqual(verified['status'], 'verified')
+        verify_expected(self.restored_items(target), self.instance_id, result['recoveryId'])
+
     def test_tampering_wrong_anchor_extra_files_and_unsafe_paths_fail(self):
         first = self.create('first')
         backup = self.root / 'first'
@@ -596,6 +794,28 @@ backup_admin.create_backup(target, root / 'projects.sqlite', root / 'jobs.sqlite
         recovered = self.create('after-crash')
         self.assertEqual(self.inspect('after-crash', recovered)['backupId'], recovered['backupId'])
         self.assertTrue(self.source.exists())
+
+    def test_lost_backup_receipt_is_not_treated_as_a_trusted_anchor(self):
+        target = self.root / 'lost-backup-receipt'
+        script = '''
+import os, sys
+from pathlib import Path
+from backup_admin import create_backup
+root, target, instance_id = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+create_backup(target, root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads',
+              root / 'artifacts', root / 'auth.sqlite', instance_id, None, True)
+os._exit(73)
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api') + os.pathsep + str(ROOT / 'workers/media')}
+        result = subprocess.run([sys.executable, '-c', script, str(self.live), str(target), self.instance_id],
+                                cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 73)
+        self.assertEqual(result.stdout, b'')
+        self.assertFalse((target / BACKUP_SENTINEL).exists())
+        with self.assertRaisesRegex(BackupError, 'BACKUP_EXPECTED_DIGEST_REQUIRED'):
+            inspect_backup(target, 'a' * 32, '', self.instance_id)
+        recovered = self.create('new-backup-after-lost-receipt')
+        self.assertEqual(self.inspect('new-backup-after-lost-receipt', recovered)['backupId'], recovered['backupId'])
 
 
 if __name__ == '__main__':

@@ -51,6 +51,8 @@ For an existing instance, stop the API and all workers, back up the databases an
 
 Use `workers/media/backup_admin.py` (`create`, `verify`, `restore`, `verify-restored`) for offline local backups. Independently stop all writers and descendants, and keep the backup ID and manifest digest outside the backup. Restore to a new directory, verify its resulting manifest, and configure `CUTFLOW_RECOVERY_ID` before starting services. See the [backup and recovery guide](docs/consistent-backup-restore.md) for commands, pending jobs, credentials and limitations.
 
+Restored authenticated instances require the matching restored authentication database; the API refuses to start if it is omitted. Older recovery batches lack this policy, so consult the guide for safe compatibility and migration.
+
 In a second terminal at the repository root, start the worker:
 
 ```powershell

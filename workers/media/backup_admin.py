@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
 from instance_identity import (InstanceError, MARKER, RECOVERY_MARKER, RESTORE_SENTINEL,
-                               _check_incomplete, _verify_values, components, verify_expected)
+                               _check_incomplete, _verify_details, _verify_values, components, verify_expected)
 from local_jobs import LocalJobs
 
 FORMAT = 'cutflow-offline-backup-v1'
@@ -198,7 +198,7 @@ def create_backup(target: Path, projects: Path, jobs: Path, uploads: Path, artif
         raise BackupError('BACKUP_DESTINATION_INVALID')
     _check_incomplete([('backup_parent', 'dir', target.parent)])
     source_items = components(projects, jobs, uploads, artifacts, auth)
-    verify_expected(source_items, instance_id, recovery_id)
+    verify_expected(source_items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
     dbs = [('projects.sqlite', projects), ('jobs.sqlite', jobs), ('uploads/uploads.sqlite', uploads / 'uploads.sqlite')]
     if auth is not None:
         dbs.append(('auth.sqlite', auth))
@@ -215,7 +215,7 @@ def create_backup(target: Path, projects: Path, jobs: Path, uploads: Path, artif
                 connection.execute('BEGIN IMMEDIATE')
             except sqlite3.OperationalError:
                 raise BackupError('BACKUP_DATABASE_BUSY') from None
-        verify_expected(source_items, instance_id, recovery_id)
+        verify_expected(source_items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
         exclude = {'uploads.sqlite', 'uploads.sqlite-wal', 'uploads.sqlite-shm', 'uploads.sqlite-journal'}
         upload_dirs, upload_files = _tree(uploads, 'uploads', exclude)
         artifact_dirs, artifact_files = _tree(artifacts, 'artifacts')
@@ -233,9 +233,10 @@ def create_backup(target: Path, projects: Path, jobs: Path, uploads: Path, artif
                 _copy_file(root / Path(*rel.parts), data / Path(*_safe_relative(name).parts), info)
         if _tree(uploads, 'uploads', exclude) != (upload_dirs, upload_files) or _tree(artifacts, 'artifacts') != (artifact_dirs, artifact_files):
             raise BackupError('BACKUP_SOURCE_CHANGED')
-        verify_expected(source_items, instance_id, recovery_id)
+        verify_expected(source_items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
         verify_expected(components(data / 'projects.sqlite', data / 'jobs.sqlite', data / 'uploads', data / 'artifacts',
-                                   data / 'auth.sqlite' if auth is not None else None), instance_id, recovery_id)
+                                   data / 'auth.sqlite' if auth is not None else None), instance_id, recovery_id,
+                        auth is not None, auth is None and confirm_no_auth)
         unconfirmed = _validate_relationships(data, auth is not None)
         all_dirs, all_files = _tree(data, 'data')
         # Manifest paths are relative to the data directory.
@@ -340,7 +341,7 @@ def inspect_backup(target: Path, backup_id: str, manifest_sha256: str, instance_
     data = target / 'data'
     items = components(data / 'projects.sqlite', data / 'jobs.sqlite', data / 'uploads', data / 'artifacts',
                        data / 'auth.sqlite' if manifest['hasAuth'] else None)
-    verify_expected(items, instance_id, manifest['sourceRecoveryId'])
+    verify_expected(items, instance_id, manifest['sourceRecoveryId'], manifest['hasAuth'], not manifest['hasAuth'])
     for path in (data / 'projects.sqlite', data / 'jobs.sqlite', data / 'uploads' / 'uploads.sqlite',
                  *([data / 'auth.sqlite'] if manifest['hasAuth'] else [])):
         _check_database(path)
@@ -349,23 +350,28 @@ def inspect_backup(target: Path, backup_id: str, manifest_sha256: str, instance_
     return manifest
 
 
-def _stamp_recovery(items: list[tuple[str, str, Path]], backup_id: str) -> None:
+def _stamp_recovery(items: list[tuple[str, str, Path]], backup_id: str, has_auth: bool) -> None:
     for role, kind, path in items:
         if kind == 'db':
             with closing(sqlite3.connect(path, timeout=10)) as db:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('CREATE TABLE IF NOT EXISTS cutflow_recovery_identity '
                            '(singleton INTEGER PRIMARY KEY CHECK(singleton=1), recovery_id TEXT NOT NULL, '
-                           'role TEXT NOT NULL, version INTEGER NOT NULL)')
+                           'role TEXT NOT NULL, version INTEGER NOT NULL, requires_auth INTEGER)')
+                columns = {row[1] for row in db.execute('PRAGMA table_info(cutflow_recovery_identity)')}
+                if 'requires_auth' not in columns:
+                    db.execute('ALTER TABLE cutflow_recovery_identity ADD COLUMN requires_auth INTEGER')
                 db.execute('DELETE FROM cutflow_recovery_identity')
-                db.execute('INSERT INTO cutflow_recovery_identity VALUES (1, ?, ?, 1)', (backup_id, role))
+                db.execute('INSERT INTO cutflow_recovery_identity (singleton, recovery_id, role, version, requires_auth) '
+                           'VALUES (1, ?, ?, 2, ?)', (backup_id, role, int(has_auth)))
                 db.commit()
         else:
             marker = path / RECOVERY_MARKER
             if _linked(marker):
                 raise BackupError('BACKUP_LINK_REFUSED')
             temp = path / ('.cutflow-recovery-' + uuid.uuid4().hex + '.tmp')
-            encoded = json.dumps({'recoveryId': backup_id, 'role': role, 'version': 1}, separators=(',', ':')).encode('utf-8')
+            encoded = json.dumps({'recoveryId': backup_id, 'role': role, 'version': 2,
+                                  'requiresAuth': has_auth}, separators=(',', ':')).encode('utf-8')
             with temp.open('xb') as out:
                 out.write(encoded)
                 out.flush()
@@ -439,9 +445,9 @@ def restore_backup(backup: Path, destination: Path, backup_id: str, manifest_sha
                        (invalidated_invitations,))
             db.commit()
     _validate_restore_barriers(destination, manifest['hasAuth'])
-    _stamp_recovery(items, recovery_id)
-    actual, recovery = _verify_values(items, allow_incomplete=True)
-    if actual != instance_id or recovery != recovery_id:
+    _stamp_recovery(items, recovery_id, manifest['hasAuth'])
+    actual, recovery, auth_policy = _verify_details(items, allow_incomplete=True)
+    if actual != instance_id or recovery != recovery_id or auth_policy is not manifest['hasAuth']:
         raise BackupError('RESTORE_CONTENT_MISMATCH')
     for _, kind, path in items:
         if kind == 'db':
@@ -552,8 +558,9 @@ def verify_restored(destination: Path, backup_id: str, instance_id: str, recover
         raise BackupError('RESTORE_CONTENT_MISMATCH')
     items = components(destination / 'projects.sqlite', destination / 'jobs.sqlite', destination / 'uploads',
                        destination / 'artifacts', destination / 'auth.sqlite' if manifest['hasAuth'] else None)
-    actual_identity, actual_recovery = _verify_values(items, allow_incomplete=True)
-    if actual_identity != instance_id or actual_recovery != recovery_id:
+    actual_identity, actual_recovery, auth_policy = _verify_details(items, allow_incomplete=True)
+    if (actual_identity != instance_id or actual_recovery != recovery_id
+            or (auth_policy is not None and auth_policy is not manifest['hasAuth'])):
         raise BackupError('INSTANCE_RECOVERY_MISMATCH')
     for _, kind, db_path in items:
         if kind == 'db':
