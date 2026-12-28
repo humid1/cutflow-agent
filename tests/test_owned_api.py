@@ -797,6 +797,14 @@ os._exit(73)
         self.assertEqual(receipt['blocker'], 'DIAGNOSTICS_UNAVAILABLE')
         self.assertNotIn(job, str(receipt))
         self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
+        with api.app.state.jobs.connect() as db:
+            db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps({'projectId': project['id']}), job))
+            db.execute('INSERT INTO job_executions (job_id, token) VALUES (?, ?)', ('f' * 32, 'private-token'))
+        response = self.client_a.get('/api/local/deletions')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['deletions'][0]['blocker'], 'DIAGNOSTICS_UNAVAILABLE')
+        self.assertNotIn('private-token', response.text)
+        self.assertEqual(self.client_b.get('/api/local/deletions').json()['deletions'], [])
         jobs = api.app.state.jobs
         try:
             api.app.state.jobs = None

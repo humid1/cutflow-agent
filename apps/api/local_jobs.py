@@ -433,7 +433,30 @@ class LocalJobs:
                               (job_id, token)).rowcount == 1
 
     @staticmethod
+    def _require_cleanup_metadata_valid(db):
+        # SQLite's json_extract may accept JSON5 values that json_valid rejects.
+        # Cleanup must agree with the conservative diagnostics before selecting
+        # or mutating any scoped jobs.
+        if db.execute("SELECT 1 FROM jobs WHERE "
+                      "CASE WHEN json_valid(payload) THEN json_type(payload) ELSE NULL END IS NOT 'object' OR "
+                      "(result IS NOT NULL AND CASE WHEN json_valid(result) THEN json_type(result) ELSE NULL END IS NOT 'object') LIMIT 1").fetchone():
+            raise ValueError('JOB_METADATA_UNVERIFIABLE')
+        # The diagnostic also parses documents in Python; a document accepted by
+        # SQLite can exceed Python's nesting limit and cannot be safely scoped.
+        for payload, result in db.execute('SELECT payload, result FROM jobs'):
+            try:
+                json.loads(payload)
+                if result is not None:
+                    json.loads(result)
+            except (TypeError, ValueError, RecursionError):
+                raise ValueError('JOB_METADATA_UNVERIFIABLE') from None
+        if db.execute('SELECT 1 FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
+                      'WHERE e.stopped_at IS NULL AND j.id IS NULL LIMIT 1').fetchone():
+            raise ValueError('JOB_EXECUTIONS_UNVERIFIABLE')
+
+    @staticmethod
     def _project_jobs(db, project_id: str):
+        LocalJobs._require_cleanup_metadata_valid(db)
         return db.execute("SELECT id, kind, payload, result, owner_id FROM jobs WHERE "
                           "json_extract(payload, '$.projectId')=? OR "
                           "(json_valid(result) AND json_extract(result, '$.projectId')=?) ORDER BY id",
@@ -519,6 +542,7 @@ class LocalJobs:
 
     @staticmethod
     def _upload_jobs(db, upload_id: str):
+        LocalJobs._require_cleanup_metadata_valid(db)
         return db.execute("SELECT id, kind, payload, result, owner_id FROM jobs WHERE json_extract(payload, '$.uploadId')=? ORDER BY id",
                           (upload_id,)).fetchall()
 

@@ -140,7 +140,10 @@ def diagnose_project_consistency(database: Path, projects_database: Path, upload
         orphan = jobs.execute('SELECT count(*) FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
                               'WHERE e.stopped_at IS NULL AND j.id IS NULL').fetchone()[0]
         entries, issue_count, malformed_unattributed = [], 0, 0
-        for row in jobs.execute('SELECT id, kind, payload, result, owner_id FROM jobs ORDER BY id'):
+        for row in jobs.execute("SELECT id, kind, payload, result, owner_id, "
+                                "CASE WHEN json_valid(payload) THEN json_type(payload) END AS payload_type, "
+                                "CASE WHEN json_valid(result) THEN json_type(result) END AS result_type "
+                                "FROM jobs ORDER BY id"):
             def parse(value, optional=False):
                 if optional and value is None:
                     return None, True
@@ -151,6 +154,8 @@ def diagnose_project_consistency(database: Path, projects_database: Path, upload
                 return (decoded, True) if isinstance(decoded, dict) else (None, False)
             payload, payload_ok = parse(row['payload'])
             result, result_ok = parse(row['result'], True)
+            payload_ok = payload_ok and row['payload_type'] == 'object'
+            result_ok = result_ok and (row['result'] is None or row['result_type'] == 'object')
             subjects = [doc.get('projectId') for doc in (payload, result) if doc and doc.get('projectId') is not None]
             project_match = project_id in subjects
             upload_match = bool(retired_pending and payload and payload.get('uploadId') == upload_id)
@@ -192,6 +197,69 @@ def diagnose_project_consistency(database: Path, projects_database: Path, upload
             'note': '只读跨库观察；空结果不证明任务安全、进程已退出或清理完成。'}
 
 
+def diagnose_global_unattributed(database: Path, projects_database: Path, instance_id: str | None,
+                                 kind: str, confirm_offline: bool, limit: int = 100,
+                                 after: str | None = None) -> dict:
+    """Locate malformed task documents or unconfirmed orphan execution groups."""
+    if not confirm_offline:
+        raise ValueError('OFFLINE_CONFIRMATION_REQUIRED')
+    if kind not in ('malformed', 'orphan'):
+        raise ValueError('INVALID_DIAGNOSTIC_KIND')
+    if type(limit) is not int or not 1 <= limit <= 1000 or (after is not None and
+            (not isinstance(after, str) or not re.fullmatch(r'[0-9a-f]{32}', after))):
+        raise ValueError('INVALID_DIAGNOSTIC_PAGE')
+    items = instance_components(projects=projects_database, jobs=database)
+    verify_expected(items, instance_id)
+    with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
+        if kind == 'malformed':
+            rows = db.execute("SELECT id, payload, result, "
+                              "CASE WHEN json_valid(payload) THEN json_type(payload) END AS payload_type, "
+                              "CASE WHEN json_valid(result) THEN json_type(result) END AS result_type "
+                              "FROM jobs ORDER BY id")
+        else:
+            rows = db.execute('SELECT e.job_id AS id, count(*) AS amount FROM job_executions e '
+                              'LEFT JOIN jobs j ON j.id=e.job_id WHERE j.id IS NULL AND e.stopped_at IS NULL '
+                              'GROUP BY e.job_id ORDER BY e.job_id')
+        entries, total, invalid_ids, next_after = [], 0, 0, None
+        for row in rows:
+            issues = []
+            if kind == 'malformed':
+                for field in ('payload', 'result'):
+                    if field == 'result' and row[field] is None:
+                        continue
+                    try:
+                        decoded = json.loads(row[field])
+                        if not isinstance(decoded, dict) or row[field + '_type'] != 'object':
+                            raise ValueError('invalid document')
+                    except (TypeError, ValueError, RecursionError):
+                        issues.append('PAYLOAD_INVALID' if field == 'payload' else 'RESULT_INVALID')
+                if not issues:
+                    continue
+            else:
+                issues = ['UNCONFIRMED_ORPHAN']
+            total += 1
+            identifier = row['id']
+            if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
+                invalid_ids += 1
+                continue
+            if after is not None and identifier <= after:
+                continue
+            if len(entries) >= limit:
+                if next_after is None:
+                    next_after = entries[-1]['jobId']
+                continue
+            entry = {'jobId': identifier, 'issues': issues}
+            if kind == 'orphan':
+                entry['unconfirmedExecutions'] = row['amount']
+            entries.append(entry)
+        verify_expected(items, instance_id)
+    return {'status': 'review', 'kind': kind, 'items': entries, 'totalAffected': total,
+            'invalidIdentifierRecords': invalid_ids, 'nextAfter': next_after,
+            'note': '只读观察，不证明项目归属、进程退出或清理完成；非法编号仅计数。'}
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if not stream.isatty() and hasattr(stream, 'reconfigure'):
@@ -209,6 +277,12 @@ def main() -> int:
     diagnostic.add_argument('project_id')
     diagnostic.add_argument('--uploads-db', type=Path, required=True)
     diagnostic.add_argument('--limit', type=int, default=100)
+    global_diagnostic = commands.add_parser('diagnose-global', help='Locate malformed jobs or unconfirmed orphan groups')
+    global_diagnostic.add_argument('projects_database', type=Path)
+    global_diagnostic.add_argument('--kind', choices=('malformed', 'orphan'), required=True)
+    global_diagnostic.add_argument('--confirm-offline', action='store_true')
+    global_diagnostic.add_argument('--limit', type=int, default=100)
+    global_diagnostic.add_argument('--after')
     confirm = commands.add_parser('confirm-stopped', help='Record operator confirmation that an execution exited')
     confirm.add_argument('job_id')
     confirm.add_argument('token', nargs='?')
@@ -252,6 +326,16 @@ def main() -> int:
         try:
             result = diagnose_project_consistency(args.database, args.projects_database, args.uploads_db,
                                                   args.project_id, args.instance_id, args.limit)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            error = str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else 'OPERATION_FAILED'
+            print(json.dumps({'error': error}, ensure_ascii=False))
+            return 1
+    if args.command == 'diagnose-global':
+        try:
+            result = diagnose_global_unattributed(args.database, args.projects_database, args.instance_id,
+                                                  args.kind, args.confirm_offline, args.limit, args.after)
             print(json.dumps(result, ensure_ascii=False))
             return 0
         except (ValueError, sqlite3.Error, OSError) as exc:

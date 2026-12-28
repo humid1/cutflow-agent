@@ -536,7 +536,7 @@ def list_local_deletions(http_request: Request, limit: int = Query(default=20, g
             retired_upload = upload_id if status == 'PENDING' else None
             if app.state.jobs.has_unconfirmed_cleanup_execution(receipt['id'], retired_upload):
                 receipt['blocker'] = 'UNCONFIRMED_EXECUTION'
-        except sqlite3.Error:
+        except (sqlite3.Error, ValueError, TypeError):
             # Diagnostic queries are advisory: retain the owner-filtered receipt on failure.
             receipt['blocker'] = 'DIAGNOSTICS_UNAVAILABLE'
     return receipts

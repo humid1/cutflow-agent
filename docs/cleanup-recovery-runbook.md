@@ -35,6 +35,17 @@
 
 此报告是跨库非原子观察，不确认进程退出、不自动修复、不授权删除；空问题列表不代表清理或物理擦除已完成。根据可信记录核实来源后处理原因，再让执行器重试。不要为使报告通过而改写归属或删除异常记录。
 
+若项目诊断报告无法归属的损坏任务或未确认孤儿执行，可在确认相关写入者停止后，使用本机全局只读定位：
+
+```powershell
+.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') diagnose-global (Join-Path $work 'projects.sqlite') --kind malformed --confirm-offline --limit 100
+.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') diagnose-global (Join-Path $work 'projects.sqlite') --kind orphan --confirm-offline --limit 100
+```
+
+`malformed` 定位任务文档不是有效 JSON 对象的记录；`orphan` 按缺少任务行的编号汇总尚未确认退出的执行数量，不输出执行令牌。输出的合法任务编号仍是敏感运维数据；非法编号只计入 `invalidIdentifierRecords`，不会回显。`nextAfter` 非空时以 `--after <nextAfter>` 读取下一页，分页期间须持续停写。命令核对实例及恢复编号，不证明项目归属、原进程和后代已停止，也不会自动修复或删除记录。应使用可信来源核实并恢复必要记录，在独立确认执行及后代停止后才按既有流程处理；无法确认时继续保留屏障。
+
+项目关联任务清理和已回收素材清理在任何任务文档不是严格 JSON 对象、或存在未确认孤儿执行时会保守暂停，因而一个账号的异常可能暂时阻塞其他账号的项目清理；这与只读报表的“诊断不可用”一致，不代表可跨账号访问数据。执行器独立的过期上传和可识别失效产物清理仍可能运行；如需保全现场，应按本机流程停止执行器及其他写入者。排除原因后由执行器重试。旧版 API 和执行器不具备这一屏障，升级时须停止旧进程，不要混跑。
+
 ## 未确认退出的特殊处理
 
 `execution_admin.py list-project` 只读列出待清理项目的候选未确认执行，以及原素材已进入回收时相关的分析执行；素材仍被活动项目共享时不会列出分析执行。输出的任务编号和内部令牌属于敏感运维数据，仅在可信本机查看和保存；旧版位置参数方式还可能将令牌留在本机进程列表或终端历史中，应控制访问并按本机策略处理历史记录。遇到损坏、无法归属或跨账号元数据时命令拒绝给出候选；旧执行器产生的异常数据也可能需要人工排查。

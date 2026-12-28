@@ -1100,6 +1100,26 @@ backup_admin.diagnose_backup_job_ownership(Path(sys.argv[2]), *sys.argv[3:6], Tr
             backup_admin.diagnose_upload_integrity(*no_auth)
         self.assertEqual(backup_admin.diagnose_upload_integrity(*no_auth, confirm_no_auth=True)['items'], [])
 
+    def test_global_execution_diagnostics_requires_restored_batch_identity(self):
+        anchor = self.create('global-execution-backup')
+        recovered = self.restore('global-execution-backup', 'global-execution-restored', anchor)
+        root = self.root / 'global-execution-restored'
+        command = [sys.executable, str(ROOT / 'workers/media/execution_admin.py'), str(root / 'jobs.sqlite'),
+                   '--instance-id', self.instance_id, 'diagnose-global', str(root / 'projects.sqlite'),
+                   '--kind', 'orphan', '--confirm-offline']
+        clean_env = {key: value for key, value in os.environ.items() if not key.startswith('CUTFLOW_')}
+        def run(recovery_id=None):
+            env = dict(clean_env)
+            if recovery_id is not None:
+                env['CUTFLOW_RECOVERY_ID'] = recovery_id
+            proc = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=30)
+            return proc.returncode, json.loads(proc.stdout.decode('utf-8'))
+        self.assertEqual(run()[1]['error'], 'INSTANCE_RECOVERY_ID_REQUIRED')
+        self.assertEqual(run('f' * 32)[1]['error'], 'INSTANCE_RECOVERY_CHANGED')
+        code, report = run(recovered['recoveryId'])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report['items'], [])
+
     def test_upload_diagnostic_rejects_invalid_identifier_without_echo(self):
         with closing(sqlite3.connect(self.uploads.db)) as db:
             db.execute("INSERT INTO uploads (id,size,digest,offset,state,expires_at) VALUES (?,1,?,0,'OPEN',unixepoch()+1000)",
