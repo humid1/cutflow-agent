@@ -78,6 +78,8 @@ H5 上传续传与存储故障：[实施计划](upload-resume-browser-plan.md) �
 
 执行列表完整性：[实施计划](execution-list-integrity-plan.md) · [三轮审计](audits/36-execution-list-integrity.md)。
 
+已确认执行的备份恢复：[实施计划](confirmed-execution-backup-plan.md) · [三轮审计](audits/37-confirmed-execution-backup.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

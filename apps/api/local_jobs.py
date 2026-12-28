@@ -404,14 +404,20 @@ class LocalJobs:
             return self._unconfirmed_executions_snapshot(db)
 
     @staticmethod
+    def _running_execution_unverifiable(db, job_id=None) -> bool:
+        scope = 'j.id=? AND ' if job_id is not None else ''
+        return db.execute("SELECT 1 FROM jobs j WHERE " + scope + "j.state='RUNNING' AND ("
+                      "NOT EXISTS (SELECT 1 FROM job_executions e WHERE e.job_id=j.id AND e.token=j.token) OR "
+                      "(j.lease_until>unixepoch() AND NOT EXISTS (SELECT 1 FROM job_executions e "
+                      "WHERE e.job_id=j.id AND e.token=j.token AND e.stopped_at IS NULL))) LIMIT 1",
+                          (job_id,) if job_id is not None else ()).fetchone() is not None
+
+    @staticmethod
     def _unconfirmed_executions_snapshot(db) -> list[dict]:
         if db.execute('SELECT 1 FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
                       'WHERE e.stopped_at IS NULL AND j.id IS NULL LIMIT 1').fetchone():
             raise ValueError('JOB_EXECUTIONS_UNVERIFIABLE')
-        if db.execute("SELECT 1 FROM jobs j WHERE j.state='RUNNING' AND ("
-                      "NOT EXISTS (SELECT 1 FROM job_executions e WHERE e.job_id=j.id AND e.token=j.token) OR "
-                      "(j.lease_until>unixepoch() AND NOT EXISTS (SELECT 1 FROM job_executions e "
-                      "WHERE e.job_id=j.id AND e.token=j.token AND e.stopped_at IS NULL))) LIMIT 1").fetchone():
+        if LocalJobs._running_execution_unverifiable(db):
             raise ValueError('JOB_EXECUTIONS_UNVERIFIABLE')
         rows = db.execute("SELECT e.job_id, e.token, j.kind, j.state, j.attempt, j.stage, "
                               "CASE WHEN j.state='RUNNING' AND j.token=e.token AND j.lease_until>unixepoch() "

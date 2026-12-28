@@ -350,8 +350,7 @@ def _validate_relationships(data: Path, has_auth: bool, prefix_stats: dict | Non
         if len(tables) == 1:
             raise BackupError('BACKUP_UPLOAD_INVALID')
         has_integrity = len(tables) == 2
-        if jobs.execute("SELECT 1 FROM jobs j WHERE j.state='RUNNING' AND (j.token IS NULL OR NOT EXISTS "
-                        "(SELECT 1 FROM job_executions e WHERE e.job_id=j.id AND e.token=j.token AND e.stopped_at IS NULL)) LIMIT 1").fetchone():
+        if LocalJobs._running_execution_unverifiable(jobs):
             raise BackupError('BACKUP_EXECUTION_UNVERIFIABLE')
         if jobs.execute('SELECT 1 FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
                         'WHERE e.stopped_at IS NULL AND j.id IS NULL LIMIT 1').fetchone():

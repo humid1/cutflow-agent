@@ -72,9 +72,7 @@ def project_executions(database: Path, projects_database: Path, project_id: str,
             matching.append((row['id'], row['state'], row['token']))
         executions = []
         for job_id, state, token in matching:
-            if state == 'RUNNING' and (not token or db.execute(
-                    'SELECT 1 FROM job_executions WHERE job_id=? AND token=? AND stopped_at IS NULL',
-                    (job_id, token)).fetchone() is None):
+            if state == 'RUNNING' and LocalJobs._running_execution_unverifiable(db, job_id):
                 raise ValueError('JOB_EXECUTIONS_UNVERIFIABLE')
             rows = db.execute("SELECT e.job_id, e.token, j.kind, j.state, j.attempt, j.stage, "
                               "CASE WHEN j.state='RUNNING' AND j.token=e.token AND j.lease_until>unixepoch() "

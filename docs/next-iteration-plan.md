@@ -73,6 +73,8 @@ H5 的 API 请求现绑定页面预期账号，服务端在执行处理器前拒
 
 项目执行列表现复用清理的元数据屏障；全局列表发现孤儿或运行记录不完整时拒绝输出部分结果。恢复与局限见 [实施计划](execution-list-integrity-plan.md) 和 [三轮审计](audits/36-execution-list-integrity.md)。
 
+人工确认已退出且租约已过期的运行任务现可继续列举其他执行并进行一致性备份；异常记录、恢复锁与账号隔离仍有保护。见 [实施计划](confirmed-execution-backup-plan.md) 和 [三轮审计](audits/37-confirmed-execution-backup.md)。
+
 ## 建议先做的一个完整功能批次
 
 本批已完成验收 CLI 编码修复与**渲染版本升级和字幕交付一致性**的本机验证，执行内容包括：

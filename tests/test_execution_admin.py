@@ -92,6 +92,22 @@ class ExecutionAdminTest(unittest.TestCase):
         with self.jobs.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM job_executions WHERE token='orphan'").fetchone()[0], 1)
 
+    def test_project_list_continues_after_expired_execution_is_confirmed(self):
+        owner = 'a' * 32
+        project = self.projects.create([{'id': 's', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '', owner_id=owner)
+        self.projects.begin_deletion(project['id'], owner_id=owner)
+        first = self.jobs.create('preview', {'projectId': project['id']}, owner_id=owner)
+        first_claim = self.jobs.claim(kind='preview')
+        second = self.jobs.create('export', {'projectId': project['id']}, owner_id=owner)
+        self.jobs.claim(kind='export')
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (first,))
+        self.assertTrue(self.jobs.confirm_execution_stopped(first, first_claim['token']))
+        result = self.cli('list-project', str(self.projects.database), project['id'])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual([entry['jobId'] for entry in json.loads(result.stdout)['executions']], [second])
+        self.assertNotIn(first_claim['token'], result.stdout)
+
     def test_project_list_rejects_nonstandard_json_before_exposing_executions(self):
         owner, other = 'a' * 32, 'b' * 32
         project = self.projects.create([{'id': 's', 'startMs': 0, 'endMs': 45000, 'text': '私密'}], [], 45000, '', owner_id=owner)

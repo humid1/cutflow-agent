@@ -125,6 +125,48 @@ class BackupAdminTest(unittest.TestCase):
         self.assertIsNotNone(restored_jobs.get(valid, owner_a))
         self.assertIsNone(restored_jobs.get(valid, owner_b))
 
+    def test_confirmed_expired_execution_can_be_backed_up_and_restored(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        sentences = [{'id': 's', 'startMs': 0, 'endMs': 45000, 'text': '私密原文'}]
+        project_a = self.projects.create(sentences, [], 45000, '', owner_id=owner_a)
+        project_b = self.projects.create(sentences, [], 45000, '', owner_id=owner_b)
+        session = self.auth.redeem_invitation(self.auth.issue_invitation(owner_a))
+        job_a = self.jobs.create('preview', {'projectId': project_a['id']}, owner_id=owner_a)
+        claim = self.jobs.claim(kind='preview')
+        job_b = self.jobs.create('export', {'projectId': project_b['id']}, owner_id=owner_b)
+        unconfirmed = self.jobs.claim(kind='export')
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job_a,))
+        self.assertTrue(self.jobs.confirm_execution_stopped(job_a, claim['token']))
+        anchor = self.create('confirmed-running')
+        self.assertEqual(anchor['unconfirmedExecutions'], 1)
+        self.inspect('confirmed-running', anchor)
+        interrupted = self.root / 'confirmed-interrupted'
+        with patch.object(backup_admin, '_stamp_recovery', side_effect=RuntimeError('simulated interruption')):
+            with self.assertRaisesRegex(RuntimeError, 'simulated interruption'):
+                restore_backup(self.root / 'confirmed-running', interrupted, anchor['backupId'],
+                               anchor['manifestSha256'], self.instance_id, True)
+        self.assertTrue((interrupted / RESTORE_SENTINEL).is_file())
+        with self.assertRaises(InstanceError):
+            verify_expected(self.restored_items(interrupted), self.instance_id)
+        target = self.root / 'confirmed-restored'
+        restored = restore_backup(self.root / 'confirmed-running', target, anchor['backupId'],
+                                  anchor['manifestSha256'], self.instance_id, True)
+        self.assertTrue((target / RESTORE_SENTINEL).is_file())
+        with self.assertRaises(InstanceError):
+            verify_expected(self.restored_items(target), self.instance_id, restored['recoveryId'])
+        verify_restored(target, anchor['backupId'], self.instance_id, restored['recoveryId'],
+                        restored['restoredManifestSha256'], True)
+        recovered = LocalJobs(target / 'jobs.sqlite')
+        self.assertEqual(recovered.get(job_a, owner_a)['state'], 'CANCELLED')
+        self.assertEqual(recovered.get(job_b, owner_b)['state'], 'CANCELLED')
+        self.assertIsNone(recovered.get(job_a, owner_b))
+        self.assertIsNone(recovered.get(job_b, owner_a))
+        with recovered.connect() as db:
+            self.assertIsNone(db.execute('SELECT stopped_at FROM job_executions WHERE job_id=? AND token=?',
+                                         (job_b, unconfirmed['token'])).fetchone()['stopped_at'])
+        self.assertIsNone(AuthStore(target / 'auth.sqlite').authenticate(session['sessionToken']))
+
     def test_existing_conflicting_backup_is_refused_before_restoring(self):
         owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
         project = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原文'}],
@@ -722,6 +764,16 @@ backup_admin.diagnose_backup_job_ownership(Path(sys.argv[2]), *sys.argv[3:6], Tr
             db.execute("INSERT INTO job_executions (job_id, token) VALUES (?, 'orphan')", ('f' * 32,))
         with self.assertRaisesRegex(BackupError, 'BACKUP_EXECUTION_UNVERIFIABLE'):
             self.create('orphan')
+
+    def test_active_lease_with_stopped_execution_blocks_backup(self):
+        job = self.jobs.create('preview', {'projectId': self.project['id']})
+        claim = self.jobs.claim(kind='preview')
+        with self.jobs.connect() as db:
+            db.execute('UPDATE job_executions SET stopped_at=unixepoch() WHERE job_id=? AND token=?',
+                       (job, claim['token']))
+        with self.assertRaisesRegex(BackupError, 'BACKUP_EXECUTION_UNVERIFIABLE'):
+            self.create('contradictory-execution')
+        self.assertTrue((self.root / 'contradictory-execution' / BACKUP_SENTINEL).is_file())
 
     def test_no_auth_restore_requires_a_second_explicit_confirmation(self):
         root = self.root / 'without-auth'
