@@ -17,7 +17,7 @@ from instance_identity import bind, components
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
 from local_uploads import LocalUploads
-from h5_deep_link_smoke import free_port, port_free, wait_http
+from h5_deep_link_smoke import free_port, port_free, stop_test_process, wait_http
 
 
 def main() -> int:
@@ -110,16 +110,11 @@ def main() -> int:
                 browser.close()
         finally:
             for process in (vite, api):
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                stop_test_process(process)
             for stream in logs:
                 stream.close()
-        print(json.dumps({'ok': True, 'checks': ['out_of_band_switch', 'lost_request_retry_fenced',
-                                                  'no_cross_account_project']}, ensure_ascii=False))
+    print(json.dumps({'ok': True, 'checks': ['out_of_band_switch', 'lost_request_retry_fenced',
+                                              'no_cross_account_project']}, ensure_ascii=False))
     return 0
 
 

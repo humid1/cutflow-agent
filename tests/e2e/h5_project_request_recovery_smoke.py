@@ -17,11 +17,11 @@ from instance_identity import bind, components
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
 from local_uploads import LocalUploads
-from h5_deep_link_smoke import free_port, port_free, wait_http
+from h5_deep_link_smoke import free_port, port_free, stop_test_process, wait_http
 
 
 def main() -> int:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     if not port_free(8000):
         raise SystemExit('API port 8000 is already in use; stop the existing service first.')
@@ -61,7 +61,8 @@ def main() -> int:
                 page = context.new_page()
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))
-                page.on('dialog', lambda dialog: dialog.accept())
+                accept_dialog = [True]
+                page.on('dialog', lambda dialog: dialog.accept() if accept_dialog[0] else dialog.dismiss())
                 page.goto(base + '/', wait_until='domcontentloaded')
                 def login(tab, owner):
                     tab.locator('#invitation').fill(auth.issue_invitation(owner))
@@ -99,7 +100,40 @@ def main() -> int:
                 login(page, owner_a)
                 page.locator('#topic').fill('恢复演练')
                 page.locator('#transcript').fill('0-45 恢复演练需要核验的原文。')
+                page.locator('#keyword').fill('绝不存在的词语')
+                search = page.get_by_role('button', name='查找候选片段')
+                search.focus()
+                page.keyboard.press('Enter')
+                result_status = page.locator('section.result [role=status][aria-atomic=true]')
+                expect(result_status).to_have_text('暂未找到候选片段，可以调整条件或从原文手选。')
+                manual = page.get_by_role('button', name='从原文手选')
+                manual.focus()
+                page.keyboard.press('Enter')
+                heading = page.get_by_role('heading', name='调整片段')
+                expect(heading).to_be_focused()
+                page.keyboard.press('Tab')
+                expect(page.locator('#first')).to_be_focused()
+                page.locator('#caption-s1').fill('修改后的字幕')
+                accept_dialog[0] = False
+                manual.focus()
+                page.keyboard.press('Enter')
+                expect(manual).to_be_focused()
+                expect(page.locator('#caption-s1')).to_have_value('修改后的字幕')
+                accept_dialog[0] = True
+                page.keyboard.press('Enter')
+                expect(heading).to_be_focused()
+                expect(page.locator('#caption-s1')).to_have_value('恢复演练需要核验的原文。')
+                manual.focus()
+                page.keyboard.press('Enter')
+                expect(heading).to_be_focused()
+                page.locator('#keyword').fill('')
+                expect(result_status).to_be_empty()
                 page.get_by_role('button', name='查找候选片段').click()
+                expect(result_status).to_contain_text('个候选片段')
+                candidate = page.get_by_role('button', name='审阅这段').first
+                candidate.focus()
+                page.keyboard.press('Enter')
+                expect(heading).to_be_focused()
                 page.get_by_role('button', name='从原文手选').click()
                 captured, handler = lose_after_commit('**/api/local/projects', 201)
                 page.get_by_role('button', name='创建本地项目').click()
@@ -240,17 +274,12 @@ def main() -> int:
                 browser.close()
         finally:
             for process in (vite, api):
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                stop_test_process(process)
             for stream in logs:
                 stream.close()
-        print(json.dumps({'ok': True, 'checks': ['create', 'save', 'restore', 'intent', 'unknown_not_replayed',
-                                                  'same_account_relogin', 'logout_isolation', 'storage_denied',
-                                                  'unreadable_record_not_overwritten']}, ensure_ascii=False))
+    print(json.dumps({'ok': True, 'checks': ['keyboard_selection_and_status', 'create', 'save', 'restore', 'intent', 'unknown_not_replayed',
+                                              'same_account_relogin', 'logout_isolation', 'storage_denied',
+                                              'unreadable_record_not_overwritten']}, ensure_ascii=False))
     return 0
 
 

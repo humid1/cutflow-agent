@@ -39,6 +39,20 @@ def port_free(port: int) -> bool:
         return sock.connect_ex(('127.0.0.1', port)) != 0
 
 
+def stop_test_process(process: subprocess.Popen) -> None:
+    # On Windows the venv launcher may have a child holding test log handles.
+    if os.name == 'nt' and process.poll() is None:
+        subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    elif process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
 def wait_http(url: str, process: subprocess.Popen, timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -361,15 +375,10 @@ def main() -> int:
                 browser.close()
         finally:
             for process in (vite, api):
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                stop_test_process(process)
             api_log.close()
             vite_log.close()
-        print(json.dumps({'ok': True, 'checks': checks, **ids}, ensure_ascii=False))
+    print(json.dumps({'ok': True, 'checks': checks, **ids}, ensure_ascii=False))
     return 0
 
 

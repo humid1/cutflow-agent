@@ -56,6 +56,8 @@ H5 上传续传与存储故障：[实施计划](upload-resume-browser-plan.md) �
 
 项目操作未知结果核对：[实施计划](project-request-recovery-plan.md) · [三轮审计](audits/25-project-request-recovery.md)。
 
+选段键盘与状态反馈：[实施计划](h5-keyboard-selection-plan.md) · [三轮审计](audits/26-h5-keyboard-selection.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onBeforeUnmount, onMounted } from 'vue'
+import { ref, computed, watch, onBeforeUnmount, onMounted, nextTick } from 'vue'
 
 type Sentence = { id: string; startMs: number; endMs: number; text: string }
 type Candidate = { firstSentenceId: string; lastSentenceId: string; inMs: number; outMs: number; reason: string; evidenceSentenceIds: string[]; warnings: string[]; topicEvidenceSentenceIds?: string[]; keywordEvidenceSentenceIds?: string[]; topicMatch?: 'exact' | 'clues' }
@@ -24,6 +24,9 @@ const keyword = ref('')
 const duration = ref(45)
 const transcript = ref('')
 const candidates = ref<Candidate[] | null>(null)
+const searchStatus = ref('')
+const editorHeading = ref<HTMLElement | null>(null)
+watch(candidates, () => { searchStatus.value = '' }, { flush: 'sync' })
 const diagnostics = ref<Diagnostics | null>(null)
 const rerankConfigured = ref(false)
 const useLocalModel = ref(false)
@@ -625,6 +628,7 @@ function validAnalysisResult(result: unknown): result is { transcript: { sentenc
 
 watch(useLocalModel, () => {
   inputVersion++
+  searchStatus.value = ''
   candidates.value = null
   diagnostics.value = null
   rankingMessage.value = ''
@@ -978,6 +982,7 @@ async function restoreHistory() {
 
 watch([topic, keyword, duration, transcript], () => {
   inputVersion++
+  searchStatus.value = ''
   rememberUnsavedInput()
   candidates.value = null
   diagnostics.value = null
@@ -1043,7 +1048,7 @@ watch([firstId, lastId, keyword, submittedSentences], checkSelectedKeyword, { fl
 function confirmSelectionReplacement(first: string, last: string) {
   if (!firstId.value) return true
   const editedCaption = submittedSentences.value.some(s => captionEdits.value[s.id] !== undefined && captionEdits.value[s.id] !== s.text)
-  if (firstId.value === first && lastId.value === last && !editedCaption) return false
+  if (firstId.value === first && lastId.value === last && !editedCaption) return true
   return window.confirm(`切换片段会重置当前首尾句和字幕修改。${localProject.value ? '已保存的版本不会改变。' : ''}继续吗？`)
 }
 function choose(candidate: Candidate) {
@@ -1051,6 +1056,7 @@ function choose(candidate: Candidate) {
   firstId.value = candidate.firstSentenceId
   lastId.value = candidate.lastSentenceId
   captionEdits.value = Object.fromEntries(submittedSentences.value.map(s => [s.id, s.text]))
+  void nextTick(() => editorHeading.value?.focus())
 }
 function chooseManually() {
   const sentences = submittedSentences.value
@@ -1059,6 +1065,7 @@ function chooseManually() {
   firstId.value = sentences[0]!.id
   lastId.value = sentences[sentences.length - 1]!.id
   captionEdits.value = Object.fromEntries(sentences.map(s => [s.id, s.text]))
+  void nextTick(() => editorHeading.value?.focus())
 }
 
 function beginIntentEdit() {
@@ -2103,16 +2110,19 @@ async function submit() {
   if (busy.value) return
   if (firstId.value && !window.confirm(`重新查找会替换当前片段和字幕编辑。${localProject.value ? '已保存的版本不会改变。' : ''}继续吗？`)) return
   error.value = ''
+  searchStatus.value = ''
   const requestVersion = inputVersion
   const editSnapshot = editVersion
   try {
     const sentences = parseTranscript(transcript.value)
     if (!topic.value.trim() || !sentences.length) throw new Error('请填写主题并至少输入一句转写。')
     busy.value = true
+    searchStatus.value = '正在查找候选片段。'
     const response = await apiFetch('/api/local/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: topic.value, targetSec: duration.value, requiredKeyword: keyword.value, sentences, useLocalModel: useLocalModel.value }) })
     if (!response.ok) throw new Error(response.status === 422 ? '请检查时间顺序、句子范围和目标时长。' : '服务暂时不可用，请稍后重试。')
     const result = await response.json()
     if (requestVersion !== inputVersion || editSnapshot !== editVersion) {
+      searchStatus.value = ''
       error.value = '页面内容已变化，请确认后重新查找。'
       return
     }
@@ -2122,7 +2132,9 @@ async function submit() {
     candidates.value = result.candidates
     diagnostics.value = result.diagnostics ?? null
     rankingMessage.value = rankingLabel(result.ranking)
+    searchStatus.value = result.candidates.length ? `找到 ${result.candidates.length} 个候选片段。` : '暂未找到候选片段，可以调整条件或从原文手选。'
   } catch (e) {
+    searchStatus.value = ''
     if (requestVersion === inputVersion) error.value = e instanceof TypeError ? '无法连接本地服务，请确认 API 已启动。' : (e as Error).message
   } finally { busy.value = false }
 }
@@ -2216,13 +2228,13 @@ async function submit() {
       <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy" @click="cancelAnalysis">取消任务</button> <button v-if="['FAILED', 'CANCELLED'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy || saving" @click="retryAnalysis">{{ analysisBusy ? '提交中…' : '重试分析' }}</button> <button v-if="recoveredAnalysis" type="button" class="secondary" :disabled="analysisBusy || saving || uploadBusy || previewBusy || exportBusy || previewCancelBusy || exportCancelBusy" @click="applyRecoveredAnalysis">载入任务结果</button></div>
       <p v-if="analysisWarning" class="warning" role="status">{{ analysisWarning }}</p><label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
-    </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
+    </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p class="hint" role="status" aria-atomic="true">{{ searchStatus }}</p><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
       <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p v-if="diagnostics?.code === 'KEYWORD_NOT_FOUND'">转写中没有准确找到必含原话，请回听并核对。手选时仍会按原文严格校验。</p><p v-else-if="diagnostics?.code === 'TOPIC_NOT_FOUND'">转写中没有找到足够的主题线索，请检查主题或原文后重试。</p><p v-else>没有找到符合条件的连续片段，可以调整条件或手选句子。</p><div v-if="diagnostics?.suggestions?.length" class="similar-cues"><p>以下是有一处字符差异的原文线索，仅供回听，不代表必含词已命中。</p><ul class="context"><li v-for="item in diagnostics.suggestions" :key="item.sentenceId"><button type="button" class="time-link" :aria-label="`定位原片 ${clock(item.startMs)}`" :disabled="!sourceUrl || !!sourceError" @click="seek(item.startMs)">{{ clock(item.startMs) }}</button><span>{{ item.text }}</span></li></ul><p v-if="!sourceUrl" class="hint">关联原片后可点击时间回听。</p></div><p v-if="diagnostics?.scanTruncated" class="hint">仅检查了部分转写，请继续人工核对。</p></div>
       <div v-else class="candidate-list"><p v-if="sourceUrl" class="hint">回听在上下文结尾附近暂停，精确切点以保存的时间为准。</p><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :aria-label="`定位原片 ${clock(sentence.startMs)}`" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="evidenceLabel(item, sentence.id)">{{ evidenceLabel(item, sentence.id) }}</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" :disabled="!sourceUrl || !!sourceError" @click="playContext(item)">回听前后文</button> <button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>
-    <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2>调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>
+    <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2 ref="editorHeading" tabindex="-1" class="focus-heading">调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>
       <div class="range-summary" aria-live="polite"><p v-if="selectedRange.startMs !== undefined && selectedRange.endMs !== undefined && selectedRange.durationMs !== undefined">{{ preciseClock(selectedRange.startMs) }} — {{ preciseClock(selectedRange.endMs) }} · {{ secondsText(selectedRange.durationMs) }} 秒</p><p v-if="selectedRange.message" :class="selectedRange.valid ? 'warning' : 'error'">{{ selectedRange.message }}</p><p v-if="selectedRange.outsideEdits" class="warning">{{ selectedRange.outsideEdits }} 条已修改字幕在片段范围外，本次保存不会包含。</p></div>
       <p v-if="keywordCheckState === 'checking'" class="hint" role="status">正在核对所选原文中的必含词…</p><p v-else-if="keywordCheckState === 'missing'" class="error" role="status">所选原文不包含必含词；修改字幕不能改变原声，请调整片段或先移除必含词。</p><div v-else-if="keywordCheckState === 'error'"><p class="warning" role="status">暂时无法核对必含词，请检查连接并重试。</p><button type="button" class="secondary" @click="checkSelectedKeyword">重试核对</button></div>
       <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><label for="caption-style">字幕样式</label><select id="caption-style" v-model="captionStyle"><option value="standard">标准白字（与原样式一致）</option><option value="bold">醒目加粗（大字号描边）</option><option value="minimal">轻量小字（半透明底条）</option></select><label for="highlight-words">关键词高亮（可选）</label><input id="highlight-words" v-model="highlightInput" maxlength="400" placeholder="用逗号分隔，如：阴天, 布光"><p class="hint">按字面匹配字幕文字中的关键词并以暖金色高亮，最多 20 个词、每词 20 字；字幕样式或高亮变更会随版本保存，旧版本还原时一并保留。外置 SRT 不含颜色标签。</p><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，渲染时可能换成多行并缩小字号，仍可能遮挡画面或难以阅读。请检查样片，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>

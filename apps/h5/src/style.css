@@ -22,5 +22,6 @@
 small,.context li.outside{color:#61736b}
 .intro>p:last-child,.section-head>p,.empty,footer{color:#5d6e66}
 button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #075c46;outline-offset:2px}
+.focus-heading:focus{outline:3px solid #075c46;outline-offset:4px;scroll-margin:24px}
 .shell{padding-top:env(safe-area-inset-top,0px);padding-right:max(28px,env(safe-area-inset-right,0px));padding-bottom:env(safe-area-inset-bottom,0px);padding-left:max(28px,env(safe-area-inset-left,0px))}
 @media(max-width:767px){.shell{padding-right:max(18px,env(safe-area-inset-right,0px));padding-left:max(18px,env(safe-area-inset-left,0px))}}
