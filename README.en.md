@@ -79,6 +79,8 @@ Discarding an incomplete upload first closes the session, then removes its tempo
 
 Upload recovery records are separated by account and matched against the server's expected file digest and size. If browser storage is unavailable, retry works within the current page, but may not survive a refresh. Upgrade API and H5 together: the page refuses to resume against older status responses without a digest. Legacy unscoped browser records are retained and may contain file digests and upload IDs; clearing site data also removes other unfinished-upload recovery records.
 
+The current H5 opts into joining an in-progress upload of the same file for the same account, and reconciles offset conflicts with the server. Discarding a shared upload closes that session for the other tabs, which must restart. Uploading again after completion can create a new asset; older clients and separate instances do not participate in this coordination.
+
 With `--artifacts`, new jobs keep analysis intermediates, render subtitles and outputs in that private directory. At startup and periodically while running, the worker removes identifiable stale task files while preserving files protected by an active lease and registered outputs. Unknown files, unmarked temporary directories from older versions, and ambiguous contents are left in place. Files in use are retried on a later sweep. This does not replace project deletion or full data-retention cleanup.
 
 After confirming an unmarked legacy temporary directory is no longer in use, inspect it and remove it explicitly by name with the local operator tool; by default only non-link directories older than 24 hours with a known legacy layout are eligible:

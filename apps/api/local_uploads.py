@@ -46,6 +46,7 @@ class LocalUploads:
             if 'owner_id' not in {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}:
                 db.execute('ALTER TABLE uploads ADD COLUMN owner_id TEXT')
             db.execute('CREATE INDEX IF NOT EXISTS uploads_owner_idx ON uploads(owner_id, id)')
+            db.execute('CREATE INDEX IF NOT EXISTS uploads_resume_idx ON uploads(owner_id, state, digest, size, expires_at)')
             # Older API processes do not recognize DISCARDING and could try to
             # finish it. Keep the committed discard state irreversible even if
             # such a process is accidentally left running during an upgrade.
@@ -69,8 +70,11 @@ class LocalUploads:
             raise UploadError('NOT_FOUND')
         return self.root / (upload_id + '.bin')
 
-    def create(self, size: int, digest: str, request_key: str | None = None, owner_id: str | None = None) -> str:
+    def create(self, size: int, digest: str, request_key: str | None = None, owner_id: str | None = None,
+               join_existing: bool = False) -> str:
         if type(size) is not int or not 0 < size <= MAX_SIZE or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise UploadError('INVALID_METADATA')
+        if type(join_existing) is not bool:
             raise UploadError('INVALID_METADATA')
         try:
             require_owner_or_legacy(owner_id)
@@ -94,6 +98,31 @@ class LocalUploads:
                     if existing['state'] == 'DISCARDING':
                         raise UploadError('UPLOAD_DISCARDED')
                     return old['upload_id']
+            if join_existing:
+                candidates = db.execute("SELECT id, offset FROM uploads WHERE owner_id IS ? AND state='OPEN' "
+                    'AND size=? AND digest=? AND expires_at>unixepoch() ORDER BY offset DESC, id',
+                    (owner_id, size, digest))
+                for candidate in candidates:
+                    existing_id, offset = candidate['id'], candidate['offset']
+                    if not valid_owner(existing_id) or type(offset) is not int or not 0 <= offset <= size:
+                        continue
+                    path = self._path(existing_id)
+                    try:
+                        if path.is_symlink() or getattr(os.path, 'isjunction', lambda _: False)(path):
+                            continue
+                        if path.exists():
+                            if not path.is_file():
+                                continue
+                            length = path.stat().st_size
+                            if length < offset or length > size or (offset == size and length != size):
+                                continue
+                        elif offset != 0:
+                            continue
+                    except OSError:
+                        continue
+                    if request_key is not None:
+                        db.execute('INSERT INTO upload_requests VALUES (?,?,?,?)', (request_key, size, digest, existing_id))
+                    return existing_id
             db.execute('INSERT INTO uploads (id,size,digest,expires_at,owner_id) VALUES (?,?,?,unixepoch()+?,?)',
                        (upload_id, size, digest, UPLOAD_TTL_SECONDS, owner_id))
             if request_key is not None:

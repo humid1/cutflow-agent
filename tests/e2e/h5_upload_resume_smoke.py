@@ -19,6 +19,7 @@ from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
 from local_uploads import LocalUploads
 from h5_deep_link_smoke import free_port, port_free, wait_http
+from workers.media.probe import probe
 
 
 def main() -> int:
@@ -175,6 +176,29 @@ def main() -> int:
                 complete(variants[0])
                 assert uploads.status(other_id, account_b)['state'] == 'COMPLETE'
                 other_tab.close()
+                # A second tab may complete and remove the shared browser
+                # pointer while this tab still has an unknown PATCH result.
+                interrupted(variants[0])
+                pending = record(scoped(account_b, variants[0]))
+                pending_id = pending['id']
+                other_tab = context.new_page()
+                other_tab.on('dialog', lambda dialog: dialog.accept())
+                other_tab.goto(base + '/', wait_until='domcontentloaded')
+                other_tab.locator('#topic').wait_for(timeout=15000)
+                other_tab.locator('#video-file').set_input_files(str(variants[0]))
+                other_tab.locator('label.consent input[type="checkbox"]').first.check()
+                with other_tab.expect_response(lambda response: response.url.endswith('/finish') and
+                                               response.request.method == 'POST', timeout=30000) as finish_info:
+                    other_tab.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                assert finish_info.value.status == 200
+                assert uploads.status(pending_id, account_b)['state'] == 'COMPLETE'
+                page.bring_to_front()
+                with page.expect_response(lambda response: response.url.endswith('/' + pending_id) and
+                                          response.request.method == 'GET', timeout=30000) as status_info:
+                    submit()
+                assert status_info.value.status == 200
+                page.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
+                other_tab.close()
                 # A stale/corrupt browser record points to a different file of
                 # exactly the same size. The server digest must prevent reuse.
                 page.evaluate('([key, value]) => localStorage.setItem(key, value)',
@@ -306,6 +330,139 @@ def main() -> int:
                     assert len(seen) == 1 and seen[0] == created_ids[0]
                     assert uploads.status(seen[0], account_b)['state'] == 'COMPLETE'
                     isolated.close()
+
+                # Two same-account tabs cannot coordinate via browser storage.
+                # They use different keys but the API joins the open session.
+                coordinated = browser.new_context(viewport={'width': 390, 'height': 844})
+                coordinated.add_init_script('''for (const name of ['getItem', 'setItem', 'removeItem'])
+                    Object.defineProperty(Storage.prototype, name, {value() { throw new DOMException('blocked') }});''')
+                first = coordinated.new_page()
+                first.goto(base + '/', wait_until='domcontentloaded')
+                first.locator('#invitation').fill(auth.issue_invitation(account_b))
+                first.get_by_role('button', name='登录', exact=True).click()
+                first.locator('#topic').wait_for(timeout=15000)
+                second = coordinated.new_page()
+                second.goto(base + '/', wait_until='domcontentloaded')
+                second.locator('#topic').wait_for(timeout=15000)
+                def prepare_shared(tab):
+                    tab.bring_to_front()
+                    tab.locator('#video-file').set_input_files(str(variants[3]))
+                    tab.locator('label.consent input[type="checkbox"]').first.check()
+                    def stop_patch(route):
+                        if route.request.method == 'PATCH':
+                            route.fulfill(status=503, content_type='application/json', body='{"detail":"paused"}')
+                        else:
+                            route.continue_()
+                    tab.route('**/api/local/uploads/*', stop_patch)
+                    with tab.expect_response(lambda response: response.url.endswith('/api/local/uploads') and
+                                             response.request.method == 'POST', timeout=30000) as created_info:
+                        tab.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                    response = created_info.value
+                    assert response.status == 201
+                    created = response.json()['id']
+                    request_key = response.request.headers['idempotency-key']
+                    tab.get_by_text('上传中断，请重试以恢复进度。', exact=False).wait_for(timeout=30000)
+                    tab.unroute('**/api/local/uploads/*', stop_patch)
+                    return created, request_key
+                first_id, first_key = prepare_shared(first)
+                second_id, second_key = prepare_shared(second)
+                assert first_id == second_id and first_key != second_key
+                shared_data = variants[3].read_bytes()
+                assert uploads.status(first_id, account_b)['offset'] == 0
+                conflicts = []
+                def race_patch(route):
+                    if route.request.method != 'PATCH':
+                        route.continue_()
+                        return
+                    assert route.request.headers['upload-offset'] == '0'
+                    uploads.append(first_id, 0, shared_data, account_b)
+                    upstream = route.fetch()
+                    assert upstream.status == 409
+                    assert upstream.json()['detail']['code'] == 'OFFSET_CONFLICT'
+                    conflicts.append(True)
+                    route.fulfill(response=upstream)
+                second.route('**/api/local/uploads/*', race_patch)
+                second.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                second.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
+                second.unroute('**/api/local/uploads/*', race_patch)
+                assert len(conflicts) == 1 and uploads.status(first_id, account_b)['state'] == 'COMPLETE'
+                first.bring_to_front()
+                first.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                first.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
+
+                # A spurious conflict with no server-side progress must stop,
+                # rather than enter an unbounded retry loop.
+                third = coordinated.new_page()
+                third.goto(base + '/', wait_until='domcontentloaded')
+                third.locator('#topic').wait_for(timeout=15000)
+                third_id, _ = prepare_shared(third)
+                assert third_id != first_id
+                spurious = []
+                def no_progress(route):
+                    if route.request.method != 'PATCH':
+                        route.continue_()
+                        return
+                    spurious.append(True)
+                    route.fulfill(status=409, content_type='application/json',
+                                  body='{"detail":{"code":"OFFSET_CONFLICT"}}')
+                third.route('**/api/local/uploads/*', no_progress)
+                third.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                third.get_by_text('上传偏移已变化，请重试以恢复进度。', exact=False).wait_for(timeout=30000)
+                third.unroute('**/api/local/uploads/*', no_progress)
+                assert len(spurious) == 1 and uploads.status(third_id, account_b)['offset'] == 0
+                third.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                third.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
+                assert uploads.status(third_id, account_b)['state'] == 'COMPLETE'
+
+                # Another tab can also finish before our queued PATCH arrives.
+                fourth = coordinated.new_page()
+                fourth.goto(base + '/', wait_until='domcontentloaded')
+                fourth.locator('#topic').wait_for(timeout=15000)
+                fourth_id, _ = prepare_shared(fourth)
+                completed_races = []
+                def already_complete(route):
+                    if route.request.method != 'PATCH':
+                        route.continue_()
+                        return
+                    uploads.append(fourth_id, 0, shared_data, account_b)
+                    uploads.finish(fourth_id, validate=probe, owner_id=account_b)
+                    upstream = route.fetch()
+                    assert upstream.status == 409 and upstream.json()['detail']['code'] == 'UPLOAD_CLOSED'
+                    completed_races.append(True)
+                    route.fulfill(response=upstream)
+                fourth.route('**/api/local/uploads/*', already_complete)
+                fourth.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                fourth.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
+                fourth.unroute('**/api/local/uploads/*', already_complete)
+                assert len(completed_races) == 1 and uploads.status(fourth_id, account_b)['state'] == 'COMPLETE'
+
+                # Even continuously advancing competing writes have a finite
+                # automatic retry budget; the next user retry can resume.
+                fifth = coordinated.new_page()
+                fifth.goto(base + '/', wait_until='domcontentloaded')
+                fifth.locator('#topic').wait_for(timeout=15000)
+                fifth_id, _ = prepare_shared(fifth)
+                advancing = []
+                def repeated_conflicts(route):
+                    if route.request.method != 'PATCH':
+                        route.continue_()
+                        return
+                    offset = uploads.status(fifth_id, account_b)['offset']
+                    assert int(route.request.headers['upload-offset']) == offset
+                    uploads.append(fifth_id, offset, shared_data[offset:offset + 1], account_b)
+                    upstream = route.fetch()
+                    assert upstream.status == 409 and upstream.json()['detail']['code'] == 'OFFSET_CONFLICT'
+                    advancing.append(True)
+                    route.fulfill(response=upstream)
+                fifth.route('**/api/local/uploads/*', repeated_conflicts)
+                fifth.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                fifth.get_by_text('多个标签页正在上传，请稍后重试以恢复进度。', exact=False).wait_for(timeout=30000)
+                fifth.unroute('**/api/local/uploads/*', repeated_conflicts)
+                assert len(advancing) == 9 and uploads.status(fifth_id, account_b)['offset'] == 9
+                fifth.get_by_role('button', name='上传素材到本地服务', exact=True).click()
+                fifth.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
+                assert uploads.status(fifth_id, account_b)['state'] == 'COMPLETE'
+                coordinated.close()
                 browser.close()
         finally:
             for process in (vite, api):
@@ -318,8 +475,11 @@ def main() -> int:
             for stream in logs:
                 stream.close()
         print(json.dumps({'ok': True, 'checks': ['two_accounts_resume', 'same_name_different_bytes',
-            'cross_tab_record_update', 'legacy_owned_id', 'legacy_key_only', 'old_api_digest_missing', 'storage_denied', 'deep_link_without_storage',
-            'quota_failure', 'storage_read_failure', 'storage_read_fails_after_write', 'malformed_create_and_offset']},
+            'cross_tab_record_update', 'shared_record_removed_after_completion', 'legacy_owned_id', 'legacy_key_only',
+            'old_api_digest_missing', 'storage_denied', 'deep_link_without_storage',
+            'quota_failure', 'storage_read_failure', 'storage_read_fails_after_write', 'malformed_create_and_offset',
+            'same_account_distinct_keys', 'automatic_offset_reconciliation', 'no_progress_conflict_stops',
+            'already_completed_conflict', 'bounded_advancing_conflicts']},
             ensure_ascii=False))
     return 0
 

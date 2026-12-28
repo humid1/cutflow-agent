@@ -1,9 +1,12 @@
 import hashlib
 import importlib.util
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -187,6 +190,95 @@ class LocalUploadsTest(unittest.TestCase):
         self.assertEqual(first, self.store.create(len(self.data), digest, 'request-key'))
         with self.assertRaisesRegex(module.UploadError, 'IDEMPOTENCY_CONFLICT'):
             self.store.create(len(self.data) + 1, digest, 'request-key')
+
+    def test_opt_in_concurrent_creates_join_only_same_account_and_file(self):
+        owner_a, owner_b = 'a' * 32, 'b' * 32
+        digest = hashlib.sha256(self.data).hexdigest()
+        def create(key):
+            return self.store.create(len(self.data), digest, key, owner_a, join_existing=True)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ids = list(pool.map(create, ('one', 'two', 'three', 'four')))
+        self.assertEqual(len(set(ids)), 1)
+        shared = ids[0]
+        self.store.append(shared, 0, self.data[:5], owner_a)
+        self.assertEqual(create('five'), shared)
+        self.assertEqual(self.store.create(len(self.data), digest, 'local-join', join_existing=True), self.upload)
+        self.assertNotEqual(self.store.create(len(self.data), digest, 'other', owner_b, join_existing=True), shared)
+        self.assertNotEqual(self.store.create(len(self.data), hashlib.sha256(b'x' * len(self.data)).hexdigest(),
+                                              'different', owner_a, join_existing=True), shared)
+        separate = self.store.create(len(self.data), digest, 'legacy-client', owner_a)
+        self.assertNotEqual(separate, shared)
+        self.assertEqual(self.store.create(len(self.data), digest, 'legacy-client', owner_a, join_existing=True), separate)
+        self.assertTrue(self.store.discard(shared, owner_a))
+        with self.assertRaisesRegex(module.UploadError, 'NOT_FOUND'):
+            self.store.status(shared, owner_a)
+        self.assertIsNotNone(self.store.status(separate, owner_a))
+
+    def test_opt_in_creates_join_across_processes(self):
+        digest = hashlib.sha256(self.data).hexdigest()
+        script = ('import sys; from apps.api.local_uploads import LocalUploads; from pathlib import Path; '
+                  'store=LocalUploads(Path(sys.argv[1])); '
+                  'print(store.create(int(sys.argv[2]),sys.argv[3],sys.argv[4],sys.argv[5],join_existing=True))')
+        root = Path(__file__).resolve().parents[1]
+        processes = [subprocess.Popen([sys.executable, '-c', script, str(self.store.root), str(len(self.data)), digest,
+                                       'process-' + str(index), 'a' * 32], cwd=root,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) for index in range(4)]
+        ids = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 0, stderr.decode(errors='replace'))
+            ids.append(stdout.decode('ascii').strip())
+        self.assertEqual(len(set(ids)), 1)
+
+    def test_legacy_upload_database_gains_join_index_without_changing_existing_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            digest = hashlib.sha256(self.data).hexdigest()
+            old_id = 'f' * 32
+            with closing(sqlite3.connect(root / 'uploads.sqlite')) as db:
+                db.execute("CREATE TABLE uploads (id TEXT PRIMARY KEY, size INTEGER NOT NULL, digest TEXT NOT NULL, "
+                           "offset INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'OPEN')")
+                db.execute('INSERT INTO uploads (id,size,digest) VALUES (?,?,?)', (old_id, len(self.data), digest))
+                db.commit()
+            store = module.LocalUploads(root)
+            self.assertEqual(store.create(len(self.data), digest, 'new-client', join_existing=True), old_id)
+            self.assertEqual(store.status(old_id)['offset'], 0)
+
+    def test_join_skips_expired_discarding_completed_and_missing_uploads(self):
+        owner = 'a' * 32
+        digest = hashlib.sha256(self.data).hexdigest()
+        for state in ('expired', 'discarding', 'complete', 'missing', 'truncated', 'oversized', 'directory'):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                store = module.LocalUploads(Path(tmp))
+                old = store.create(len(self.data), digest, 'old', owner)
+                store.append(old, 0, self.data[:5], owner)
+                if state == 'complete':
+                    store.append(old, 5, self.data[5:], owner)
+                    store.finish(old, owner_id=owner)
+                elif state == 'missing':
+                    store._path(old).unlink()
+                elif state == 'truncated':
+                    store._path(old).write_bytes(self.data[:4])
+                elif state == 'oversized':
+                    store._path(old).write_bytes(b'x' * (len(self.data) + 1))
+                elif state == 'directory':
+                    store._path(old).unlink()
+                    store._path(old).mkdir()
+                else:
+                    with store.connect() as db:
+                        if state == 'expired':
+                            db.execute('UPDATE uploads SET expires_at=unixepoch()-1 WHERE id=?', (old,))
+                        else:
+                            db.execute("UPDATE uploads SET state='DISCARDING' WHERE id=?", (old,))
+                current = store.create(len(self.data), digest, 'new', owner, join_existing=True)
+                self.assertNotEqual(old, current)
+                if state == 'discarding':
+                    with self.assertRaisesRegex(module.UploadError, 'UPLOAD_DISCARDED'):
+                        store.create(len(self.data), digest, 'old', owner, join_existing=True)
+                else:
+                    self.assertEqual(store.create(len(self.data), digest, 'old', owner, join_existing=True), old)
+                with store.connect() as db:
+                    self.assertIsNotNone(db.execute('SELECT 1 FROM uploads WHERE id=?', (old,)).fetchone())
 
     def test_removed_session_releases_its_request_key_but_completed_session_does_not(self):
         digest = hashlib.sha256(self.data).hexdigest()

@@ -249,6 +249,7 @@ class LocalIntentRequest(BaseModel):
 class LocalUploadRequest(BaseModel):
     size: int = Field(gt=0, le=1024 ** 3)
     sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    joinExisting: bool = Field(default=False, strict=True)
 
 
 class LocalAnalysisRequest(BaseModel):
@@ -652,7 +653,7 @@ def create_local_upload(request: LocalUploadRequest, http_request: Request, idem
     try:
         store = upload_store()
         owner = owner_of(http_request)
-        upload_id = store.create(request.size, request.sha256, idempotency_key, owner)
+        upload_id = store.create(request.size, request.sha256, idempotency_key, owner, request.joinExisting)
         require_available_upload(upload_id)
         return {'id': upload_id, 'offset': store.status(upload_id, owner)['offset']}
     except UploadError as exc:

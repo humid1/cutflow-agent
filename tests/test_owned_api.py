@@ -100,6 +100,40 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(created.status_code, 201, created.text)
         self.assertNotEqual(created.json()['id'], upload)
 
+    def test_opt_in_upload_coordination_is_account_scoped_and_preserves_legacy(self):
+        data = b'shared-progress'
+        body = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'joinExisting': True}
+        def create(client, key, payload=body):
+            response = client.post('/api/local/uploads', headers={'Idempotency-Key': key}, json=payload)
+            self.assertEqual(response.status_code, 201, response.text)
+            return response.json()['id']
+        first = create(self.client_a, 'a-first')
+        second = create(self.client_a, 'a-second')
+        other = create(self.client_b, 'b-first')
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, other)
+        legacy = create(self.client_a, 'legacy', {'size': len(data), 'sha256': body['sha256']})
+        self.assertNotEqual(legacy, first)
+        url = f'/api/local/uploads/{first}'
+        headers = {'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}
+        self.assertEqual(self.client_a.patch(url, headers=headers, content=data).status_code, 200)
+        conflict = self.client_a.patch(url, headers=headers, content=data)
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()['detail']['code'], 'OFFSET_CONFLICT')
+        self.assertEqual(self.client_a.post(url + '/finish').status_code, 200)
+        # Completed assets are not automatically merged with a new upload.
+        self.assertEqual(create(self.client_a, 'after-complete'), legacy)
+        self.assertNotEqual(create(self.client_a, 'after-complete'), first)
+        new_data = b'another-source'
+        new_body = {'size': len(new_data), 'sha256': hashlib.sha256(new_data).hexdigest(), 'joinExisting': True}
+        open_one = create(self.client_a, 'open-one', new_body)
+        self.assertEqual(create(self.client_a, 'open-two', new_body), open_one)
+        self.assertEqual(self.client_a.delete(f'/api/local/uploads/{open_one}').status_code, 204)
+        self.assertEqual(self.client_a.get(f'/api/local/uploads/{open_one}').status_code, 404)
+        self.assertEqual(self.client_b.get(f'/api/local/uploads/{other}').status_code, 200)
+        self.assertEqual(self.client_a.post('/api/local/uploads', headers={'Idempotency-Key': 'bad-flag'},
+            json={**body, 'joinExisting': 'true'}).status_code, 422)
+
     def test_keyword_precheck_is_not_authority_for_saving_project(self):
         sentences = [{'id': 's1', 'startMs': 0, 'endMs': 20000, 'text': '阴天的窗边。'},
                      {'id': 's2', 'startMs': 20000, 'endMs': 40000, 'text': '窗边布光。'}]

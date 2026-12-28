@@ -1175,10 +1175,11 @@ function hashFile(file: File): Promise<string> {
 type UploadSession = { key?: string; id?: string; legacySnapshot?: string }
 const volatileUploadRecords = new Map<string, string | null>()
 const unpersistedUploadRecords = new Set<string>()
-function readUploadRecord(key: string): string | null {
+function readUploadRecord(key: string, preserveOnRemoval = false): string | null {
   if (unpersistedUploadRecords.has(key)) return volatileUploadRecords.get(key) ?? null
   try {
     const value = localStorage.getItem(key)
+    if (value === null && preserveOnRemoval && volatileUploadRecords.has(key)) return volatileUploadRecords.get(key) ?? null
     volatileUploadRecords.set(key, value)
     return value
   } catch {
@@ -1247,7 +1248,7 @@ async function uploadVideo() {
     if (typeof sessionIdentity !== 'string') throw new Error('无法确认当前账号，请重新登录后重试。')
     const legacyKey = `cutflow-upload:${digest}:${file.size}`
     const key = `cutflow-upload:v2:${sessionIdentity}:${digest}:${file.size}`
-    let session = parseUploadRecord(readUploadRecord(key)) ?? {}
+    let session = parseUploadRecord(readUploadRecord(key, true)) ?? {}
     let fromLegacy = false
     if (!session.key) {
       const legacyRaw = readUploadRecord(legacyKey)
@@ -1287,7 +1288,7 @@ async function uploadVideo() {
       const requestKey = session.key
       if (!requestKey) throw new Error('无法保存上传会话，请重试。')
       const response = await apiFetch('/api/local/uploads', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': requestKey },
-        body: JSON.stringify({ size: file.size, sha256: digest }) })
+        body: JSON.stringify({ size: file.size, sha256: digest, joinExisting: true }) })
       if (response.status === 404 || response.status === 410) { finishRecord(); throw new Error('上传会话已失效，请重试重新开始。') }
       if (response.status === 409) {
         const detail = await response.json().catch(() => null)
@@ -1306,13 +1307,38 @@ async function uploadVideo() {
       writeUploadRecord(key, session)
     }
     if (!id) throw new Error('上传会话响应异常，请重试恢复进度。')
+    let conflicts = 0
     while (offset < file.size) {
       uploadMessage.value = `正在上传 ${Math.round(offset / file.size * 100)}%`
       uploadProgress.value = Math.round(offset / file.size * 100)
       const chunk = file.slice(offset, offset + 4 * 1024 * 1024)
       const response = await apiFetch(`/api/local/uploads/${id}`, { method: 'PATCH',
         headers: { 'Content-Type': 'application/octet-stream', 'Upload-Offset': String(offset) }, body: chunk })
-      if (!response.ok) throw new Error(response.status === 409 ? '上传偏移已变化，请重试以恢复进度。' : '上传中断，请重试以恢复进度。')
+      if (!response.ok) {
+        if (response.status === 409) {
+          const detail = await response.json().catch(() => null)
+          if (detail?.detail?.code === 'OFFSET_CONFLICT' || detail?.detail?.code === 'UPLOAD_CLOSED') {
+            if (++conflicts > 8) throw new Error('多个标签页正在上传，请稍后重试以恢复进度。')
+            const status = await apiFetch(`/api/local/uploads/${id}`)
+            if (status.status === 404 || status.status === 410) {
+              finishRecord()
+              throw new Error('上传会话已关闭，请重试重新开始。')
+            }
+            if (!status.ok) throw new Error('无法读取上传进度，请重试。')
+            const info = await status.json().catch(() => { throw new Error('上传进度响应异常，请重试。') })
+            if (info.sha256 !== digest || info.size !== file.size || !validUploadOffset(info.offset, file.size) ||
+                !['OPEN', 'COMPLETE'].includes(info.state) || (info.state === 'COMPLETE' && info.offset !== file.size))
+              throw new Error('上传进度响应异常，请重试。')
+            if (info.state === 'COMPLETE') {
+              uploadedId.value = id; finishRecord(); uploadMessage.value = '素材已上传并通过格式检查。'; return
+            }
+            if (info.offset <= offset) throw new Error('上传偏移已变化，请重试以恢复进度。')
+            offset = info.offset
+            continue
+          }
+        }
+        throw new Error(response.status === 409 ? '上传偏移已变化，请重试以恢复进度。' : '上传中断，请重试以恢复进度。')
+      }
       const result = await response.json().catch(() => { throw new Error('上传进度响应异常，请重试。') })
       if (!validUploadOffset(result.offset, file.size) || result.offset !== offset + chunk.size)
         throw new Error('上传进度响应异常，请重试。')
@@ -1994,7 +2020,7 @@ async function submit() {
       <input id="video-file" ref="videoFileInput" type="file" accept="video/mp4,video/quicktime" :disabled="uploadBusy || saving || analysisBusy || previewBusy || exportBusy || previewCancelBusy || exportCancelBusy" @change="selectVideo">
       <p v-if="selectedFile" class="hint file-info">当前选择：{{ selectedFile.name }} · {{ selectedSize }}<template v-if="selectedDuration !== null"> · {{ clock(selectedDuration * 1000) }}</template></p>
       <p v-if="selectedSizeError" class="error" role="status">{{ selectedSizeError }}</p>
-      <p class="hint">支持 MP4/MOV、H.264/AAC、1–20 分钟、最大 1 GiB。也可在电脑上传，稍后在手机审片。</p>
+      <p class="hint">支持 MP4/MOV、H.264/AAC、1–20 分钟、最大 1 GiB。也可在电脑上传，稍后在手机审片。同账号多个标签页上传同一文件时可能共用进度；放弃该上传会影响其他标签页。</p>
       <video v-if="sourceUrl" ref="video" class="player" :src="sourceUrl" controls playsinline preload="metadata" aria-label="原片播放器" @error="sourcePlaybackError" @loadedmetadata="sourceMetadata" @timeupdate="stopContextAtEnd" @ended="onSourceEnded"></video>
       <p v-if="sourceError" class="warning" role="status">{{ sourceError }}</p><p v-if="contextPlaybackMessage" class="hint" role="status">{{ contextPlaybackMessage }}</p>
       <label v-if="selectedFile" class="consent"><input v-model="uploadAuthorized" type="checkbox" :disabled="uploadBusy">我有权上传并处理此视频</label>
