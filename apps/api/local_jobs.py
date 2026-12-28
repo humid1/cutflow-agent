@@ -400,7 +400,20 @@ class LocalJobs:
     def unconfirmed_executions(self) -> list[dict]:
         """List private execution identifiers for a local operator after a worker crash."""
         with self.connect() as db:
-            rows = db.execute("SELECT e.job_id, e.token, j.kind, j.state, j.attempt, j.stage, "
+            db.execute('BEGIN')
+            return self._unconfirmed_executions_snapshot(db)
+
+    @staticmethod
+    def _unconfirmed_executions_snapshot(db) -> list[dict]:
+        if db.execute('SELECT 1 FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
+                      'WHERE e.stopped_at IS NULL AND j.id IS NULL LIMIT 1').fetchone():
+            raise ValueError('JOB_EXECUTIONS_UNVERIFIABLE')
+        if db.execute("SELECT 1 FROM jobs j WHERE j.state='RUNNING' AND ("
+                      "NOT EXISTS (SELECT 1 FROM job_executions e WHERE e.job_id=j.id AND e.token=j.token) OR "
+                      "(j.lease_until>unixepoch() AND NOT EXISTS (SELECT 1 FROM job_executions e "
+                      "WHERE e.job_id=j.id AND e.token=j.token AND e.stopped_at IS NULL))) LIMIT 1").fetchone():
+            raise ValueError('JOB_EXECUTIONS_UNVERIFIABLE')
+        rows = db.execute("SELECT e.job_id, e.token, j.kind, j.state, j.attempt, j.stage, "
                               "CASE WHEN j.state='RUNNING' AND j.token=e.token AND j.lease_until>unixepoch() "
                               "THEN 1 ELSE 0 END AS active_lease "
                               'FROM job_executions e JOIN jobs j ON j.id=e.job_id '

@@ -92,6 +92,65 @@ class ExecutionAdminTest(unittest.TestCase):
         with self.jobs.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM job_executions WHERE token='orphan'").fetchone()[0], 1)
 
+    def test_project_list_rejects_nonstandard_json_before_exposing_executions(self):
+        owner, other = 'a' * 32, 'b' * 32
+        project = self.projects.create([{'id': 's', 'startMs': 0, 'endMs': 45000, 'text': '私密'}], [], 45000, '', owner_id=owner)
+        self.projects.begin_deletion(project['id'], owner_id=owner)
+        job = self.jobs.create('preview', {'projectId': project['id']}, owner_id=owner)
+        execution = self.jobs.claim(kind='preview')
+        foreign = self.jobs.create('export', {'projectId': 'f' * 32}, owner_id=other)
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET payload=? WHERE id=?', ('{"secret":"private","value":NaN}', foreign))
+            before = [tuple(row) for row in db.execute('SELECT * FROM jobs ORDER BY id')]
+        result = self.cli('list-project', str(self.projects.database), project['id'])
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), {'error': 'JOB_METADATA_UNVERIFIABLE'})
+        self.assertNotIn(execution['token'], result.stdout + result.stderr)
+        with self.jobs.connect() as db:
+            self.assertEqual(before, [tuple(row) for row in db.execute('SELECT * FROM jobs ORDER BY id')])
+            db.execute('UPDATE jobs SET payload=? WHERE id=?', (json.dumps({'projectId': 'f' * 32}), foreign))
+        recovered = self.cli('list-project', str(self.projects.database), project['id'])
+        self.assertEqual(recovered.returncode, 0)
+        self.assertEqual([entry['jobId'] for entry in json.loads(recovered.stdout)['executions']], [job])
+        self.assertNotIn(foreign, recovered.stdout)
+
+    def test_global_list_rejects_incomplete_executions_without_partial_output(self):
+        job = self.jobs.create('preview', {'projectId': 'a' * 32})
+        execution = self.jobs.claim(kind='preview')
+        with self.jobs.connect() as db:
+            db.execute('INSERT INTO job_executions (job_id, token) VALUES (?,?)', ('f' * 32, 'orphan-secret'))
+            before = [tuple(row) for row in db.execute('SELECT * FROM job_executions ORDER BY job_id, token')]
+        refused = self.cli('list')
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(json.loads(refused.stdout), {'error': 'JOB_EXECUTIONS_UNVERIFIABLE'})
+        self.assertNotIn(execution['token'], refused.stdout + refused.stderr)
+        with self.jobs.connect() as db:
+            self.assertEqual(before, [tuple(row) for row in db.execute('SELECT * FROM job_executions ORDER BY job_id, token')])
+            db.execute("UPDATE job_executions SET stopped_at=unixepoch() WHERE job_id=?", ('f' * 32,))
+            db.execute('DELETE FROM job_executions WHERE job_id=?', (job,))
+        refused = self.cli('list')
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(json.loads(refused.stdout), {'error': 'JOB_EXECUTIONS_UNVERIFIABLE'})
+        with self.jobs.connect() as db:
+            db.execute('INSERT INTO job_executions (job_id, token, stopped_at) VALUES (?,?,unixepoch())', (job, execution['token']))
+        active_stopped = self.cli('list')
+        self.assertEqual(json.loads(active_stopped.stdout), {'error': 'JOB_EXECUTIONS_UNVERIFIABLE'})
+        with self.jobs.connect() as db:
+            db.execute('UPDATE job_executions SET stopped_at=NULL WHERE job_id=?', (job,))
+        recovered = self.cli('list')
+        self.assertEqual(recovered.returncode, 0)
+        self.assertEqual([entry['jobId'] for entry in json.loads(recovered.stdout)['executions']], [job])
+
+    def test_global_list_does_not_migrate_legacy_database(self):
+        with self.jobs.connect() as db:
+            db.execute('DROP TABLE job_attempts')
+            before = [tuple(row) for row in db.execute('SELECT type, name, sql FROM sqlite_master ORDER BY type, name')]
+        result = self.cli('list')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(result.stdout), {'executions': []})
+        with self.jobs.connect() as db:
+            self.assertEqual(before, [tuple(row) for row in db.execute('SELECT type, name, sql FROM sqlite_master ORDER BY type, name')])
+
     def test_diagnose_project_explains_conflicts_without_changing_or_leaking_data(self):
         root = Path(self.tmp.name)
         uploads = LocalUploads(root / 'uploads')

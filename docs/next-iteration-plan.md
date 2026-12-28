@@ -71,6 +71,8 @@ H5 的 API 请求现绑定页面预期账号，服务端在执行处理器前拒
 
 管理员现可分页定位损坏任务和未确认孤儿执行；清理器对严格 JSON 校验失败或未确认孤儿保守暂停。跨账号影响、可信来源恢复和混跑限制见 [实施计划](cleanup-unattributed-diagnostics-plan.md) 与 [三轮审计](audits/35-cleanup-unattributed-diagnostics.md)。
 
+项目执行列表现复用清理的元数据屏障；全局列表发现孤儿或运行记录不完整时拒绝输出部分结果。恢复与局限见 [实施计划](execution-list-integrity-plan.md) 和 [三轮审计](audits/36-execution-list-integrity.md)。
+
 ## 建议先做的一个完整功能批次
 
 本批已完成验收 CLI 编码修复与**渲染版本升级和字幕交付一致性**的本机验证，执行内容包括：

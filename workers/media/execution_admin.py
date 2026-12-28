@@ -49,15 +49,13 @@ def project_executions(database: Path, projects_database: Path, project_id: str,
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN')
-        if db.execute('SELECT 1 FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
-                      'WHERE e.stopped_at IS NULL AND j.id IS NULL LIMIT 1').fetchone():
-            raise ValueError('JOB_EXECUTIONS_UNVERIFIABLE')
+        LocalJobs._require_cleanup_metadata_valid(db)
         matching = []
         for row in db.execute('SELECT id, kind, payload, result, owner_id, state, token FROM jobs ORDER BY id'):
             try:
                 payload = json.loads(row['payload'])
                 result = json.loads(row['result']) if row['result'] is not None else None
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise ValueError('JOB_METADATA_UNVERIFIABLE') from None
             if not isinstance(payload, dict) or (result is not None and not isinstance(result, dict)):
                 raise ValueError('JOB_METADATA_UNVERIFIABLE')
@@ -356,10 +354,20 @@ def main() -> int:
             error = str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else 'OPERATION_FAILED'
             print(json.dumps({'error': error}, ensure_ascii=False))
             return 1
-    jobs = LocalJobs(args.database)
     if args.command == 'list':
-        print(json.dumps({'executions': jobs.unconfirmed_executions()}, ensure_ascii=False))
-        return 0
+        try:
+            with closing(sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute('BEGIN')
+                executions = LocalJobs._unconfirmed_executions_snapshot(db)
+                verify_expected(instance_components(jobs=args.database), args.instance_id)
+            print(json.dumps({'executions': executions}, ensure_ascii=False))
+            return 0
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            error = str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else 'OPERATION_FAILED'
+            print(json.dumps({'error': error}, ensure_ascii=False))
+            return 1
+    jobs = LocalJobs(args.database)
     try:
         changed = jobs.confirm_execution_stopped(args.job_id, args.token)
     except ValueError as exc:
