@@ -54,6 +54,8 @@ Use `workers/media/backup_admin.py` (`create`, `verify`, `restore`, `verify-rest
 
 Backup and recovery verification reject jobs whose identifiable, existing project or upload belongs to a different owner. They cannot establish ownership when a target has been deleted or its reference is unrecognizable. Older backups with conflicts may now be refused; consult the recovery guide for investigation.
 
+After stopping writers, `backup_admin.py diagnose-job-ownership` provides a paginated, read-only report of conflicting or unverifiable job references. It omits account IDs and transcripts but includes job and target IDs. See the recovery guide for commands and limitations.
+
 Restored authenticated instances require the matching restored authentication database; the API refuses to start if it is omitted. Older recovery batches lack this policy, so consult the guide for safe compatibility and migration.
 
 After a renderer upgrade, retrying an already submitted task request with the same key and confirmation returns its original successor without creating another export. Retry a failed old successor to use the current renderer; a new export still requires confirmation of a current preview. See the [job retry notes](docs/job-retry-implementation.md) (Chinese) for compatibility limits.

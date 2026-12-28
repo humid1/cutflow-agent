@@ -118,26 +118,79 @@ def _check_database(path: Path) -> None:
             raise BackupError('BACKUP_DATABASE_INVALID')
 
 
+def _job_ownership_issues(job, projects, uploads):
+    for field in ('payload', 'result'):
+        if field == 'result' and job[field] is None:
+            continue
+        try:
+            document = json.loads(job[field])
+        except (TypeError, ValueError):
+            yield {'field': field, 'reason': 'DOCUMENT_INVALID'}
+            continue
+        if not isinstance(document, dict):
+            yield {'field': field, 'reason': 'DOCUMENT_INVALID'}
+            continue
+        references = [('projectId', projects, 'projects')]
+        if field == 'payload':
+            references.append(('uploadId', uploads, 'uploads'))
+        for key, db, table in references:
+            subject = document.get(key)
+            if subject is None:
+                continue
+            location = field + '.' + key
+            if not isinstance(subject, str) or not HEX32.fullmatch(subject):
+                yield {'field': location, 'reason': 'REFERENCE_INVALID'}
+                continue
+            record = db.execute(f'SELECT owner_id FROM {table} WHERE id=?', (subject,)).fetchone()
+            if record is None:
+                yield {'field': location, 'reason': 'TARGET_MISSING', 'subjectId': subject}
+            elif record['owner_id'] != job['owner_id']:
+                yield {'field': location, 'reason': 'OWNER_MISMATCH', 'subjectId': subject}
+
+
 def _validate_job_ownership(jobs, projects, uploads) -> None:
     """Reject identifiable cross-owner links; missing historical targets remain unknown."""
     for job in jobs.execute('SELECT owner_id, payload, result FROM jobs'):
-        for field in ('payload', 'result'):
-            try:
-                document = json.loads(job[field]) if job[field] else None
-            except (TypeError, ValueError):
+        if any(issue['reason'] == 'OWNER_MISMATCH' for issue in _job_ownership_issues(job, projects, uploads)):
+            raise BackupError('BACKUP_JOB_OWNERSHIP_MISMATCH')
+
+
+def diagnose_job_ownership(projects: Path, jobs: Path, uploads: Path, artifacts: Path, auth: Path | None,
+                           instance_id: str | None, recovery_id: str | None, confirm_offline: bool,
+                           confirm_no_auth: bool = False, limit: int = 50, after: str | None = None) -> dict:
+    if not confirm_offline:
+        raise BackupError('OFFLINE_CONFIRMATION_REQUIRED')
+    if auth is None and not confirm_no_auth:
+        raise BackupError('BACKUP_AUTH_CONFIGURATION_UNCONFIRMED')
+    if (type(limit) is not int or not 1 <= limit <= 200 or
+            (after is not None and (not isinstance(after, str) or not HEX32.fullmatch(after)))):
+        raise BackupError('DIAGNOSTIC_PAGE_INVALID')
+    items = components(projects, jobs, uploads, artifacts, auth)
+    verify_expected(items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
+    with ExitStack() as stack:
+        def read_db(path):
+            db = stack.enter_context(closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)))
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            return db
+        project_db, job_db, upload_db = read_db(projects), read_db(jobs), read_db(uploads / 'uploads.sqlite')
+        rows = (job_db.execute('SELECT id, owner_id, payload, result FROM jobs ORDER BY id') if after is None else
+                job_db.execute('SELECT id, owner_id, payload, result FROM jobs WHERE id>? ORDER BY id', (after,)))
+        entries = []
+        next_after = None
+        for job in rows:
+            if not isinstance(job['id'], str) or not HEX32.fullmatch(job['id']):
+                raise BackupError('DIAGNOSTIC_JOB_ID_INVALID')
+            issues = list(_job_ownership_issues(job, project_db, upload_db))
+            if not issues:
                 continue
-            if not isinstance(document, dict):
-                continue
-            project_id = document.get('projectId')
-            if isinstance(project_id, str) and HEX32.fullmatch(project_id):
-                project = projects.execute('SELECT owner_id FROM projects WHERE id=?', (project_id,)).fetchone()
-                if project is not None and project['owner_id'] != job['owner_id']:
-                    raise BackupError('BACKUP_JOB_OWNERSHIP_MISMATCH')
-            upload_id = document.get('uploadId') if field == 'payload' else None
-            if isinstance(upload_id, str) and HEX32.fullmatch(upload_id):
-                upload = uploads.execute('SELECT owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
-                if upload is not None and upload['owner_id'] != job['owner_id']:
-                    raise BackupError('BACKUP_JOB_OWNERSHIP_MISMATCH')
+            if len(entries) == limit:
+                next_after = entries[-1]['jobId']
+                break
+            entries.append({'jobId': job['id'], 'issues': issues})
+        verify_expected(items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
+    return {'status': 'review', 'items': entries, 'nextAfter': next_after,
+            'note': '只读跨库观察，不证明目标缺失原因、任务可用或所有写入者已停止。'}
 
 
 def _validate_relationships(data: Path, has_auth: bool) -> int:
@@ -668,6 +721,18 @@ def main() -> int:
     create.add_argument('--recovery-id', default=os.getenv('CUTFLOW_RECOVERY_ID'))
     create.add_argument('--confirm-offline', action='store_true')
     create.add_argument('--confirm-no-auth', action='store_true', help='Confirm the source instance does not use an auth database')
+    diagnose = commands.add_parser('diagnose-job-ownership', help='Inspect task ownership references offline without changing data')
+    diagnose.add_argument('--projects', type=Path, required=True)
+    diagnose.add_argument('--jobs', type=Path, required=True)
+    diagnose.add_argument('--uploads', type=Path, required=True)
+    diagnose.add_argument('--artifacts', type=Path, required=True)
+    diagnose.add_argument('--auth', type=Path)
+    diagnose.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
+    diagnose.add_argument('--recovery-id', default=os.getenv('CUTFLOW_RECOVERY_ID'))
+    diagnose.add_argument('--confirm-offline', action='store_true')
+    diagnose.add_argument('--confirm-no-auth', action='store_true')
+    diagnose.add_argument('--limit', type=int, default=50)
+    diagnose.add_argument('--after')
     for action in ('verify', 'restore'):
         sub = commands.add_parser(action, help='Verify a backup or restore it to a new directory')
         sub.add_argument('backup', type=Path)
@@ -690,6 +755,10 @@ def main() -> int:
         if args.action == 'create':
             result = create_backup(args.destination, args.projects, args.jobs, args.uploads, args.artifacts,
                                    args.auth, args.instance_id, args.recovery_id, args.confirm_offline, args.confirm_no_auth)
+        elif args.action == 'diagnose-job-ownership':
+            result = diagnose_job_ownership(args.projects, args.jobs, args.uploads, args.artifacts, args.auth,
+                                            args.instance_id, args.recovery_id, args.confirm_offline,
+                                            args.confirm_no_auth, args.limit, args.after)
         elif args.action == 'verify':
             manifest = inspect_backup(args.backup, args.backup_id, args.manifest_sha256, args.instance_id)
             result = {'status': 'verified', 'backupId': manifest['backupId'], 'instanceId': manifest['instanceId'],

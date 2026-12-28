@@ -167,6 +167,118 @@ class BackupAdminTest(unittest.TestCase):
         self.assertTrue((target / RESTORE_SENTINEL).is_file())
         self.restore('before-restore-check', 'restore-good-after-conflict', anchor)
 
+    def test_job_diagnostics_cli_is_paginated_redacted_and_read_only(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        project = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '敏感转写标记'}],
+                                       [], 45000, '', owner_id=owner_a)
+        source = b'shared-diagnostic-source'
+        upload = self.uploads.create(len(source), hashlib.sha256(source).hexdigest(), owner_id=owner_a)
+        self.uploads.append(upload, 0, source, owner_id=owner_a)
+        self.uploads.finish(upload, owner_id=owner_a)
+        shared_a = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '甲'}],
+                                        [], 45000, '', upload_id=upload, owner_id=owner_a)
+        shared_b = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '乙'}],
+                                        [], 45000, '', upload_id=upload, owner_id=owner_a)
+        shared_jobs = [self.jobs.create('preview', {'projectId': item['id']}, owner_id=owner_a)
+                       for item in (shared_a, shared_b)]
+        good = self.jobs.create('preview', {'projectId': project['id']}, owner_id=owner_a)
+        mismatch = self.jobs.create('preview', {'projectId': project['id'], 'secret': '绝不输出'}, owner_id=owner_b)
+        legacy_mismatch = self.jobs.create('analyze', {'uploadId': upload})
+        missing = self.jobs.create('analyze', {'uploadId': 'f' * 32}, owner_id=owner_a)
+        invalid = self.jobs.create('preview', {'projectId': '敏感非法编号'}, owner_id=owner_a)
+        broken = self.jobs.create('preview', {}, owner_id=owner_a)
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET payload=? WHERE id=?', ('敏感损坏正文', broken))
+            db.execute('UPDATE jobs SET result=? WHERE id=?', (json.dumps({'projectId': project['id']}), mismatch))
+        def snapshot():
+            result = []
+            for path in (self.projects.database, self.jobs.database, self.uploads.root / 'uploads.sqlite', self.auth.database):
+                with closing(sqlite3.connect(path)) as db:
+                    result.append(tuple(db.iterdump()))
+            return result
+        before = snapshot()
+        args = [sys.executable, str(ROOT / 'workers/media/backup_admin.py'), 'diagnose-job-ownership',
+                '--projects', str(self.projects.database), '--jobs', str(self.jobs.database),
+                '--uploads', str(self.uploads.root), '--artifacts', str(self.artifacts), '--auth', str(self.auth.database),
+                '--instance-id', self.instance_id, '--confirm-offline', '--limit', '1']
+        def run(*extra):
+            proc = subprocess.run([*args, *extra], cwd=ROOT, capture_output=True, timeout=30)
+            return proc.returncode, json.loads(proc.stdout.decode('utf-8'))
+        items = []
+        cursor = None
+        while True:
+            code, report = run(*(['--after', cursor] if cursor else []))
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report['status'], 'review')
+            items.extend(report['items'])
+            cursor = report['nextAfter']
+            if cursor is None:
+                break
+        self.assertEqual([item['jobId'] for item in items], sorted([mismatch, legacy_mismatch, missing, invalid, broken]))
+        reasons = {item['jobId']: item['issues'][0]['reason'] for item in items}
+        self.assertEqual(reasons, {mismatch: 'OWNER_MISMATCH', legacy_mismatch: 'OWNER_MISMATCH', missing: 'TARGET_MISSING',
+                                   invalid: 'REFERENCE_INVALID', broken: 'DOCUMENT_INVALID'})
+        mismatch_issues = next(item['issues'] for item in items if item['jobId'] == mismatch)
+        self.assertEqual({item['field'] for item in mismatch_issues}, {'payload.projectId', 'result.projectId'})
+        self.assertNotIn(good, reasons)
+        self.assertTrue(all(job not in reasons for job in shared_jobs))
+        rendered = json.dumps(items, ensure_ascii=False)
+        for secret in (owner_a, owner_b, '绝不输出', '敏感非法编号', '敏感损坏正文', '敏感转写标记'):
+            self.assertNotIn(secret, rendered)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(run('--instance-id', 'e' * 32)[1]['error'], 'INSTANCE_CHANGED')
+        self.assertEqual(run('--after', 'invalid')[1]['error'], 'DIAGNOSTIC_PAGE_INVALID')
+        no_confirmation = subprocess.run([arg for arg in args if arg != '--confirm-offline'], cwd=ROOT,
+                                         capture_output=True, timeout=30)
+        self.assertEqual(json.loads(no_confirmation.stdout.decode('utf-8'))['error'], 'OFFLINE_CONFIRMATION_REQUIRED')
+        with self.assertRaisesRegex(BackupError, 'BACKUP_JOB_OWNERSHIP_MISMATCH'):
+            self.create('diagnosed-conflict')
+        with self.jobs.connect() as db:
+            db.execute('UPDATE jobs SET owner_id=? WHERE id=?', (owner_a, mismatch))
+            db.execute('UPDATE jobs SET owner_id=? WHERE id=?', (owner_a, legacy_mismatch))
+        anchor = self.create('diagnostic-repaired')
+        self.assertEqual(self.inspect('diagnostic-repaired', anchor)['backupId'], anchor['backupId'])
+
+    def test_job_diagnostics_requires_restored_batch_and_detects_invalid_job_id(self):
+        anchor = self.create('diagnostic-source')
+        restored = self.restore('diagnostic-source', 'diagnostic-restored', anchor)
+        root = self.root / 'diagnostic-restored'
+        arguments = (root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads', root / 'artifacts',
+                     root / 'auth.sqlite', self.instance_id)
+        with self.assertRaises(backup_admin.InstanceError):
+            backup_admin.diagnose_job_ownership(*arguments, None, True)
+        result = backup_admin.diagnose_job_ownership(*arguments, restored['recoveryId'], True)
+        self.assertEqual(result['items'], [])
+        with self.assertRaises(backup_admin.InstanceError):
+            backup_admin.diagnose_job_ownership(*arguments[:4], None, self.instance_id,
+                                                restored['recoveryId'], True, confirm_no_auth=True)
+        command = [sys.executable, str(ROOT / 'workers/media/backup_admin.py'), 'diagnose-job-ownership',
+                   '--projects', str(root / 'projects.sqlite'), '--jobs', str(root / 'jobs.sqlite'),
+                   '--uploads', str(root / 'uploads'), '--artifacts', str(root / 'artifacts'),
+                   '--auth', str(root / 'auth.sqlite'), '--instance-id', self.instance_id,
+                   '--recovery-id', restored['recoveryId'], '--confirm-offline']
+        proc = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout.decode('utf-8'))['items'], [])
+        jobs = LocalJobs(root / 'jobs.sqlite')
+        job = jobs.create('preview', {})
+        with jobs.connect() as db:
+            db.execute('UPDATE jobs SET id=? WHERE id=?', ('', job))
+        with self.assertRaisesRegex(BackupError, 'DIAGNOSTIC_JOB_ID_INVALID'):
+            backup_admin.diagnose_job_ownership(*arguments, restored['recoveryId'], True)
+
+    def test_job_diagnostics_requires_explicit_no_auth_confirmation(self):
+        root = self.root / 'no-auth-diagnostics'
+        root.mkdir()
+        artifacts = root / 'artifacts'
+        artifacts.mkdir()
+        projects, jobs, uploads = LocalRevisions(root / 'projects.sqlite'), LocalJobs(root / 'jobs.sqlite'), LocalUploads(root / 'uploads')
+        instance_id = bind(components(projects.database, jobs.database, uploads.root, artifacts))
+        args = (projects.database, jobs.database, uploads.root, artifacts, None, instance_id, None)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_AUTH_CONFIGURATION_UNCONFIRMED'):
+            backup_admin.diagnose_job_ownership(*args, True)
+        self.assertEqual(backup_admin.diagnose_job_ownership(*args, True, confirm_no_auth=True)['items'], [])
+
     def test_two_backups_detect_mixed_files_and_restored_generations(self):
         (self.artifacts / 'context.txt').write_text('version one', encoding='utf-8')
         first = self.create('first')
