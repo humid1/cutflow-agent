@@ -191,6 +191,7 @@ const projectRequestResults = ref<Record<string, { message: string; projectId?: 
 const projectRequestChecking = ref('')
 const projectRequestStoragePrefix = 'cutflow.pending-project-requests.v1:'
 let projectRequestStorageReadable = true
+let projectRequestStorageSnapshot: string | null = null
 
 function recoveryStorageKey(identity = sessionIdentity): string | null {
   return typeof identity === 'string' ? projectRequestStoragePrefix + identity : null
@@ -202,11 +203,12 @@ function loadProjectRequestRecovery() {
   projectRequestRecovery.value = []
   projectRequestResults.value = {}
   projectRequestStorageReadable = true
+  projectRequestStorageSnapshot = null
   const key = recoveryStorageKey()
   if (!key) return
   try {
     const raw = sessionStorage.getItem(key)
-    if (!raw) return
+    if (raw === null) return
     const records: unknown = JSON.parse(raw)
     if (!Array.isArray(records) || records.length > 50) throw new Error('Invalid records')
     const valid = records.every((entry: unknown) => {
@@ -220,44 +222,83 @@ function loadProjectRequestRecovery() {
     })
     if (!valid) throw new Error('Invalid records')
     projectRequestRecovery.value = records as ProjectRequestRecovery[]
+    projectRequestStorageSnapshot = raw
   } catch {
     projectRequestStorageReadable = false
-    projectRequestStorageWarning.value = '无法读取本标签页的请求恢复线索；刷新后请通过项目列表核对。'
+    projectRequestStorageWarning.value = '无法读取本标签页的请求恢复线索；项目修改请求会被阻止。恢复存储后请刷新并通过项目列表核对。'
   }
 }
-function persistProjectRequestRecovery() {
+function persistProjectRequestRecovery(records: ProjectRequestRecovery[]): boolean {
   const key = recoveryStorageKey()
-  if (!key) return
+  if (!key) {
+    projectRequestStorageWarning.value = '无法确定当前账号，项目操作未提交。请重新检查会话后重试。'
+    return false
+  }
   if (!projectRequestStorageReadable) {
-    projectRequestStorageWarning.value = '无法读取本标签页的请求恢复线索；刷新后请通过项目列表核对。'
-    return
+    projectRequestStorageWarning.value = '无法验证本标签页的请求恢复线索；本次项目操作未提交。恢复存储后请刷新并通过项目列表核对。'
+    return false
   }
   try {
-    if (projectRequestRecovery.value.length) sessionStorage.setItem(key, JSON.stringify(projectRequestRecovery.value))
-    else sessionStorage.removeItem(key)
+    const previous = sessionStorage.getItem(key)
+    if (previous !== projectRequestStorageSnapshot) {
+      projectRequestStorageReadable = false
+      projectRequestStorageWarning.value = '本标签页的恢复线索已被其他操作更改；本次项目操作未提交，请刷新后核对。'
+      return false
+    }
+    const serialized = records.length ? JSON.stringify(records) : null
+    if (serialized === null) sessionStorage.removeItem(key)
+    else sessionStorage.setItem(key, serialized)
+    if (sessionStorage.getItem(key) !== serialized) throw new Error('Recovery record verification failed')
+    projectRequestStorageSnapshot = serialized
     projectRequestStorageWarning.value = ''
+    return true
   } catch {
-    projectRequestStorageWarning.value = '无法保存请求恢复线索；刷新后请通过项目列表核对。'
+    let preserved = false
+    try {
+      if (sessionStorage.getItem(key) !== projectRequestStorageSnapshot) {
+        if (projectRequestStorageSnapshot === null) sessionStorage.removeItem(key)
+        else sessionStorage.setItem(key, projectRequestStorageSnapshot)
+      }
+      preserved = sessionStorage.getItem(key) === projectRequestStorageSnapshot
+      if (!preserved) projectRequestStorageReadable = false
+    } catch { projectRequestStorageReadable = false }
+    projectRequestStorageWarning.value = preserved
+      ? '无法保存并验证请求恢复线索；本次项目操作未提交，已有线索已保留。请释放浏览器存储空间后重试。'
+      : '无法保存并验证请求恢复线索；本次项目操作未提交，也无法确认已有线索未被更改。请刷新后通过项目列表核对。'
+    return false
   }
 }
-function rememberProjectRequest(kind: ProjectRequestKind, key: string, projectId?: string) {
+function rememberProjectRequest(kind: ProjectRequestKind, key: string, projectId?: string): boolean {
   const entry: ProjectRequestRecovery = projectId ? { kind, key, projectId } : { kind, key }
   const id = recoveryEntryId(entry)
-  if (projectRequestRecovery.value.some(item => recoveryEntryId(item) === id)) return
-  if (projectRequestRecovery.value.length >= 50) {
-    projectRequestStorageWarning.value = '请求恢复线索已达上限；新请求刷新后请通过项目列表核对。'
-    return
+  if (projectRequestRecovery.value.some(item => recoveryEntryId(item) === id)) {
+    return persistProjectRequestRecovery(projectRequestRecovery.value)
   }
-  projectRequestRecovery.value = [...projectRequestRecovery.value, entry]
-  persistProjectRequestRecovery()
+  if (projectRequestRecovery.value.length >= 50) {
+    projectRequestStorageWarning.value = '请求恢复线索已达 50 条上限；本次项目操作未提交。请先核对或移除已有线索。'
+    return false
+  }
+  const next = [...projectRequestRecovery.value, entry]
+  if (!persistProjectRequestRecovery(next)) return false
+  projectRequestRecovery.value = next
+  return true
 }
-function forgetProjectRequest(entry: ProjectRequestRecovery) {
+function forgetProjectRequest(entry: ProjectRequestRecovery): boolean {
   const id = recoveryEntryId(entry)
-  projectRequestRecovery.value = projectRequestRecovery.value.filter(item => recoveryEntryId(item) !== id)
+  const next = projectRequestRecovery.value.filter(item => recoveryEntryId(item) !== id)
+  if (!persistProjectRequestRecovery(next)) return false
+  projectRequestRecovery.value = next
   const remaining = { ...projectRequestResults.value }
   delete remaining[id]
   projectRequestResults.value = remaining
-  persistProjectRequestRecovery()
+  return true
+}
+function forgetProjectRequestsForProject(projectId: string) {
+  const next = projectRequestRecovery.value.filter(entry => entry.projectId !== projectId)
+  if (next.length === projectRequestRecovery.value.length || !persistProjectRequestRecovery(next)) return
+  projectRequestRecovery.value = next
+  const retained = new Set(next.map(recoveryEntryId))
+  projectRequestResults.value = Object.fromEntries(Object.entries(projectRequestResults.value).filter(([id]) => retained.has(id)))
 }
 function clearProjectRequestRecovery(keepIdentity?: string) {
   projectRequestRecovery.value = []
@@ -303,7 +344,9 @@ async function checkProjectRequest(entry: ProjectRequestRecovery) {
 }
 function dismissProjectRequest(entry: ProjectRequestRecovery) {
   if (!window.confirm('移除后将无法用这条线索查询；请求仍可能已经提交。继续吗？')) return
-  forgetProjectRequest(entry)
+  if (!forgetProjectRequest(entry) && projectRequestStorageReadable) {
+    projectRequestStorageWarning.value = '无法确认线索已移除；现有请求记录仍保留，请检查浏览器存储后重试。'
+  }
 }
 function openRecoveredProject(entry: ProjectRequestRecovery) {
   const id = projectRequestResults.value[recoveryEntryId(entry)]?.projectId
@@ -694,8 +737,7 @@ async function loadDeletions() {
 }
 
 function forgetDeletedProject(id: string, inputSnapshot: number, editSnapshot: number, wasCurrent: boolean, sourceAtStart: string) {
-  projectRequestRecovery.value = projectRequestRecovery.value.filter(entry => entry.projectId !== id)
-  persistProjectRequestRecovery()
+  forgetProjectRequestsForProject(id)
   if (localProject.value?.id === id) {
     const unchanged = inputSnapshot === inputVersion && editSnapshot === editVersion
     localProject.value = null
@@ -944,9 +986,13 @@ async function restoreHistory() {
     }
   }
   if (!window.confirm(`将第 ${target} 版还原为新版本？当前未保存修改会被替换。`)) return
-  pendingRestore ??= { projectId: project.id, key: crypto.randomUUID(), body }
-  const recovery: ProjectRequestRecovery = { kind: 'restore', key: pendingRestore.key, projectId: project.id }
-  rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)
+  const request = pendingRestore ?? { projectId: project.id, key: crypto.randomUUID(), body }
+  const recovery: ProjectRequestRecovery = { kind: 'restore', key: request.key, projectId: project.id }
+  if (!rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)) {
+    historyMessage.value = projectRequestStorageWarning.value || '无法保存请求恢复线索；还原未提交。'
+    return
+  }
+  pendingRestore = request
   const inputSnapshot = inputVersion
   const editSnapshot = editVersion
   const analysisSnapshot = analysisGeneration
@@ -1111,9 +1157,13 @@ async function updateProjectIntent() {
     }
   }
   if (!window.confirm('更新目标后，旧页面不能继续保存或导出旧目标。当前未保存编辑不会保留，继续吗？')) return
-  pendingIntent ??= { projectId: project.id, key: crypto.randomUUID(), body: JSON.stringify(desired) }
-  const recovery: ProjectRequestRecovery = { kind: 'intent', key: pendingIntent.key, projectId: project.id }
-  rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)
+  const request = pendingIntent ?? { projectId: project.id, key: crypto.randomUUID(), body: JSON.stringify(desired) }
+  const recovery: ProjectRequestRecovery = { kind: 'intent', key: request.key, projectId: project.id }
+  if (!rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)) {
+    intentMessage.value = projectRequestStorageWarning.value || '无法保存请求恢复线索；目标未更新。'
+    return
+  }
+  pendingIntent = request
   const inputSnapshot = inputVersion
   const editSnapshot = editVersion
   const analysisSnapshot = analysisGeneration
@@ -1170,9 +1220,12 @@ async function createProject() {
     const body = JSON.stringify({ durationMs: Math.max(...sentences.map(s => s.endMs)), requiredKeyword: keyword.value, topic: topic.value, targetSec: duration.value,
       uploadId: uploadedId.value || null, sentences, cues: sentences })
     if (pendingCreate && pendingCreate.body !== body) throw new Error('上次创建结果未知，请恢复原内容后重试。')
-    pendingCreate ??= { key: crypto.randomUUID(), body }
-    const recovery: ProjectRequestRecovery = { kind: 'create', key: pendingCreate.key }
-    rememberProjectRequest(recovery.kind, recovery.key)
+    const request = pendingCreate ?? { key: crypto.randomUUID(), body }
+    const recovery: ProjectRequestRecovery = { kind: 'create', key: request.key }
+    if (!rememberProjectRequest(recovery.kind, recovery.key)) {
+      throw new Error(projectRequestStorageWarning.value || '无法保存请求恢复线索；项目未创建。')
+    }
+    pendingCreate = request
     const response = await apiFetch('/api/local/projects', { method: 'POST',
       body: pendingCreate.body, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingCreate.key } })
     if (response.status >= 500) throw new Error('创建结果未知，请直接重试当前内容；如持续失败，请检查本地服务。')
@@ -1223,9 +1276,13 @@ async function saveRevision() {
     saveMessage.value = '上次保存结果未知，请先恢复原编辑内容并重试。'
     return
   }
-  pendingSave ??= { key: crypto.randomUUID(), body }
-  const recovery: ProjectRequestRecovery = { kind: 'save', key: pendingSave.key, projectId: project.id }
-  rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)
+  const request = pendingSave ?? { key: crypto.randomUUID(), body }
+  const recovery: ProjectRequestRecovery = { kind: 'save', key: request.key, projectId: project.id }
+  if (!rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)) {
+    saveMessage.value = projectRequestStorageWarning.value || '无法保存请求恢复线索；片段未提交。'
+    return
+  }
+  pendingSave = request
   saving.value = true
   const snapshot = inputVersion
   const editSnapshot = editVersion

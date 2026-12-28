@@ -82,6 +82,8 @@ H5 上传续传与存储故障：[实施计划](upload-resume-browser-plan.md) �
 
 H5 项目目标编辑保护：[实施计划](h5-intent-edit-safety-plan.md) · [三轮审计](audits/38-h5-intent-edit-safety.md)。
 
+H5 项目请求恢复线索持久化：[实施计划](h5-project-request-persistence-plan.md) · [三轮审计](audits/39-h5-project-request-persistence.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

@@ -77,6 +77,8 @@ H5 的 API 请求现绑定页面预期账号，服务端在执行处理器前拒
 
 H5 未提交的项目目标编辑现有离开与收起提示，项目操作进行时禁止目标输入；验证和浏览器限制见 [实施计划](h5-intent-edit-safety-plan.md) 和 [三轮审计](audits/38-h5-intent-edit-safety.md)。
 
+H5 项目请求恢复线索现在会在创建、保存、还原和更新目标前先写入并回读验证；存储不可读、写入失败、已满 50 条或回读不一致时阻止请求并保留旧线索；验证和边界见 [实施计划](h5-project-request-persistence-plan.md) 和 [三轮审计](audits/39-h5-project-request-persistence.md)。
+
 ## 建议先做的一个完整功能批次
 
 本批已完成验收 CLI 编码修复与**渲染版本升级和字幕交付一致性**的本机验证，执行内容包括：

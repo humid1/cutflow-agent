@@ -37,6 +37,12 @@ def main() -> int:
         uploads = LocalUploads(root / 'uploads')
         auth = AuthStore(root / 'auth.sqlite')
         owner_a, owner_b = auth.create_account(), auth.create_account()
+        ops_sentences = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '持久化屏障测试原文。'}]
+        ops_cues = [{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '持久化屏障测试原文。'}]
+        ops_project = projects.create(ops_sentences, ops_cues, 45000, '', topic='持久化屏障', target_sec=45,
+                                      owner_id=owner_a)
+        projects.save(ops_project['id'], ops_project['intentId'], 0, 's1', 's1', [], 'contain', owner_id=owner_a)
+        projects.save(ops_project['id'], ops_project['intentId'], 1, 's1', 's1', [], 'cover', owner_id=owner_a)
         instance = bind(components(projects.database, jobs.database, uploads.root, artifacts, auth.database))
         env = {key: value for key, value in os.environ.items()
                if not key.startswith('CUTFLOW_') and key != 'PYTHONPATH'}
@@ -75,6 +81,10 @@ def main() -> int:
                 def records():
                     raw = page.evaluate('(key) => sessionStorage.getItem(key)',
                                         'cutflow.pending-project-requests.v1:' + owner_a)
+                    return json.loads(raw) if raw else []
+                def records_for(tab, owner):
+                    raw = tab.evaluate('(key) => sessionStorage.getItem(key)',
+                                       'cutflow.pending-project-requests.v1:' + owner)
                     return json.loads(raw) if raw else []
                 def lose_after_commit(pattern, expected):
                     captured = []
@@ -281,26 +291,36 @@ def main() -> int:
                 assert not errors, errors
                 context.close()
 
-                # Storage denial must not block an otherwise valid operation.
+                # If recovery storage is inaccessible, block the write rather
+                # than submit without a durable idempotency clue.
                 denied = browser.new_context(viewport={'width': 390, 'height': 844})
                 denied.add_init_script("Object.defineProperty(window, 'sessionStorage', {get() { throw new DOMException('blocked') }})")
                 tab = denied.new_page()
+                tab.on('pageerror', lambda error: errors.append(str(error)))
                 tab.on('dialog', lambda dialog: dialog.accept())
                 tab.goto(base + '/', wait_until='domcontentloaded')
                 login(tab, owner_a)
-                tab.get_by_text('无法读取本标签页的请求恢复线索', exact=False).wait_for(timeout=15000)
+                tab.get_by_text('项目修改请求会被阻止', exact=False).wait_for(timeout=15000)
                 tab.locator('#topic').fill('存储拒绝测试')
                 tab.locator('#transcript').fill('0-45 存储拒绝测试的原文。')
                 tab.get_by_role('button', name='查找候选片段').click()
                 tab.get_by_role('button', name='从原文手选').click()
+                blocked_posts = [0]
+                def count_inaccessible_posts(route):
+                    if route.request.method == 'POST':
+                        blocked_posts[0] += 1
+                    route.continue_()
+                tab.route('**/api/local/projects', count_inaccessible_posts)
                 tab.get_by_role('button', name='创建本地项目').click()
-                tab.get_by_text('本地项目已创建', exact=False).wait_for(timeout=15000)
+                tab.get_by_text('本次项目操作未提交', exact=False).first.wait_for(timeout=15000)
+                assert blocked_posts[0] == 0
                 denied.close()
 
                 # A temporary read failure must not overwrite earlier clues
                 # even if writes would otherwise succeed.
                 preserved = browser.new_context(viewport={'width': 390, 'height': 844})
                 tab = preserved.new_page()
+                tab.on('pageerror', lambda error: errors.append(str(error)))
                 tab.on('dialog', lambda dialog: dialog.accept())
                 tab.goto(base + '/', wait_until='domcontentloaded')
                 login(tab, owner_a)
@@ -314,15 +334,147 @@ def main() -> int:
                         return original.call(this, key);
                     }; })();''')
                 tab.reload(wait_until='domcontentloaded')
-                tab.get_by_text('无法读取本标签页的请求恢复线索', exact=False).wait_for(timeout=15000)
+                tab.get_by_text('项目修改请求会被阻止', exact=False).wait_for(timeout=15000)
                 tab.locator('#topic').fill('读取失败保护测试')
                 tab.locator('#transcript').fill('0-45 读取失败保护测试的原文。')
                 tab.get_by_role('button', name='查找候选片段').click()
                 tab.get_by_role('button', name='从原文手选').click()
+                blocked_posts = [0]
+                def count_unreadable_posts(route):
+                    if route.request.method == 'POST':
+                        blocked_posts[0] += 1
+                    route.continue_()
+                tab.route('**/api/local/projects', count_unreadable_posts)
                 tab.get_by_role('button', name='创建本地项目').click()
-                tab.get_by_text('本地项目已创建', exact=False).wait_for(timeout=15000)
+                tab.get_by_text('本次项目操作未提交', exact=False).first.wait_for(timeout=15000)
+                assert blocked_posts[0] == 0
                 assert tab.evaluate('(key) => window.__nativeStorageGet.call(sessionStorage, key)', storage_key) == old_record
                 preserved.close()
+
+                # Quota/security failures must stop the project request before
+                # it reaches the API, without writing an in-memory-only clue.
+                denied_write = browser.new_context(viewport={'width': 390, 'height': 844})
+                denied_write.add_init_script('''(() => { const original = Storage.prototype.setItem;
+                    Storage.prototype.setItem = function(key, value) {
+                        if (key.startsWith('cutflow.pending-project-requests.v1:')) throw new DOMException('quota', 'QuotaExceededError');
+                        return original.call(this, key, value);
+                    }; })();''')
+                tab = denied_write.new_page()
+                tab.on('pageerror', lambda error: errors.append(str(error)))
+                tab.on('dialog', lambda dialog: dialog.accept())
+                tab.goto(base + '/', wait_until='domcontentloaded')
+                login(tab, owner_a)
+                tab.locator('#topic').fill('恢复写入拒绝测试')
+                tab.locator('#transcript').fill('0-45 恢复线索写入拒绝的原文。')
+                tab.get_by_role('button', name='查找候选片段').click()
+                tab.get_by_role('button', name='从原文手选').click()
+                post_count = [0]
+                def count_project_posts(route):
+                    if route.request.method == 'POST':
+                        post_count[0] += 1
+                    route.continue_()
+                tab.route('**/api/local/projects', count_project_posts)
+                tab.get_by_role('button', name='创建本地项目').click()
+                tab.get_by_text('本次项目操作未提交', exact=False).first.wait_for(timeout=15000)
+                assert post_count[0] == 0
+                denied_write.close()
+
+                # At the recovery-record limit, preserve every prior clue and
+                # refuse a new create; failed dismissal must also stay visible.
+                at_limit = browser.new_context(viewport={'width': 390, 'height': 844})
+                limit_records = [{'kind': 'save', 'key': f'limit-{i}', 'projectId': f'{i + 1:032x}'} for i in range(50)]
+                limit_json = json.dumps(limit_records)
+                storage_key = 'cutflow.pending-project-requests.v1:' + owner_a
+                at_limit.add_init_script(f'sessionStorage.setItem({json.dumps(storage_key)}, {json.dumps(limit_json)})')
+                tab = at_limit.new_page()
+                tab.on('pageerror', lambda error: errors.append(str(error)))
+                tab.on('dialog', lambda dialog: dialog.accept())
+                tab.goto(base + '/', wait_until='domcontentloaded')
+                login(tab, owner_a)
+                assert len(records_for(tab, owner_a)) == 50
+                tab.locator('#topic').fill('恢复线索上限测试')
+                tab.locator('#transcript').fill('0-45 恢复线索上限的原文。')
+                tab.get_by_role('button', name='查找候选片段').click()
+                tab.get_by_role('button', name='从原文手选').click()
+                post_count = [0]
+                tab.route('**/api/local/projects', count_project_posts)
+                tab.get_by_role('button', name='创建本地项目').click()
+                tab.get_by_text('本次项目操作未提交', exact=False).first.wait_for(timeout=15000)
+                assert post_count[0] == 0 and len(records_for(tab, owner_a)) == 50
+                tab.evaluate('''(() => { const original = Storage.prototype.setItem;
+                    Storage.prototype.setItem = function(key, value) {
+                        if (key.startsWith('cutflow.pending-project-requests.v1:')) throw new DOMException('quota', 'QuotaExceededError');
+                        return original.call(this, key, value);
+                    }; })();''')
+                row = tab.locator('section').filter(has=tab.get_by_role('heading', name='项目操作结果核对')).locator('li').first
+                row.get_by_role('button', name='移除线索').click()
+                assert row.is_visible() and len(records_for(tab, owner_a)) == 50
+                at_limit.close()
+
+                # A write that reads back changed must roll back and stop all
+                # project mutations, not just creation.
+                mismatched = browser.new_context(viewport={'width': 390, 'height': 844})
+                tab = mismatched.new_page()
+                tab.on('pageerror', lambda error: errors.append(str(error)))
+                tab.on('dialog', lambda dialog: dialog.accept())
+                tab.goto(base + '/', wait_until='domcontentloaded')
+                login(tab, owner_a)
+                operator_id = ops_project['id']
+                blocked_posts = []
+                def record_blocked_post(route):
+                    if route.request.method == 'POST':
+                        blocked_posts.append(route.request.url)
+                    route.continue_()
+                tab.route(f'**/api/local/projects/{operator_id}/**', record_blocked_post)
+                def open_operator():
+                    tab.goto(base + '/?project=' + operator_id, wait_until='domcontentloaded')
+                    tab.get_by_text('已恢复第 2 版', exact=False).wait_for(timeout=15000)
+                    tab.locator('#history-revision option[value="1"]').wait_for(state='attached', timeout=15000)
+                def enable_readback_mismatch():
+                    tab.evaluate('''() => {
+                      const original = Storage.prototype.setItem;
+                      Storage.prototype.setItem = function(key, value) {
+                        if (key.startsWith('cutflow.pending-project-requests.v1:')) {
+                          return original.call(this, key, String(value) + 'tampered');
+                        }
+                        return original.call(this, key, value);
+                      };
+                    }''')
+                def local_versions():
+                    return tab.locator('section.editor').filter(has=tab.get_by_role('heading', name='本地版本'))
+
+                open_operator()
+                enable_readback_mismatch()
+                tab.get_by_role('button', name='保存片段', exact=True).click()
+                local_versions().get_by_text('本次项目操作未提交', exact=False).wait_for(timeout=15000)
+                tab.wait_for_timeout(150)
+                assert not blocked_posts and not records_for(tab, owner_a)
+                current_ops = projects.get_project(operator_id, owner_a)
+                assert current_ops['revision'] == 2
+
+                open_operator()
+                enable_readback_mismatch()
+                tab.get_by_text('版本历史', exact=True).click()
+                tab.locator('#history-revision').select_option('1')
+                tab.get_by_role('button', name='还原为新版本').click()
+                local_versions().get_by_text('本次项目操作未提交', exact=False).wait_for(timeout=15000)
+                tab.wait_for_timeout(150)
+                assert not blocked_posts and not records_for(tab, owner_a)
+                current_ops = projects.get_project(operator_id, owner_a)
+                assert current_ops['revision'] == 2
+
+                open_operator()
+                tab.get_by_role('button', name='更改项目目标').click()
+                tab.locator('#intent-topic').fill('未提交的持久化屏障目标')
+                enable_readback_mismatch()
+                tab.get_by_role('button', name='确认更新目标').click()
+                tab.locator('.intent-editor').get_by_text('本次项目操作未提交', exact=False).wait_for(timeout=15000)
+                tab.wait_for_timeout(150)
+                assert not blocked_posts and not records_for(tab, owner_a)
+                assert tab.locator('#intent-topic').input_value() == '未提交的持久化屏障目标'
+                assert projects.get_project(operator_id, owner_a)['intentId'] == ops_project['intentId']
+                mismatched.close()
+                assert not errors, errors
                 browser.close()
         finally:
             for process in (vite, api):
@@ -330,8 +482,10 @@ def main() -> int:
             for stream in logs:
                 stream.close()
     print(json.dumps({'ok': True, 'checks': ['keyboard_selection_and_status', 'create', 'save', 'restore', 'intent_edit_safety', 'intent', 'unknown_not_replayed',
-                                              'same_account_relogin', 'logout_isolation', 'storage_denied',
-                                              'unreadable_record_not_overwritten']}, ensure_ascii=False))
+                                               'same_account_relogin', 'logout_isolation', 'storage_denied_blocks_request',
+                                               'unreadable_record_not_overwritten', 'quota_blocks_request',
+                                               'recovery_limit_blocks_request', 'failed_dismissal_preserves_record',
+                                               'readback_mismatch_blocks_save_restore_intent']}, ensure_ascii=False))
     return 0
 
 
