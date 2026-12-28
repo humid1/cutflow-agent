@@ -18,7 +18,7 @@ from instance_identity import bind, components
 from local_jobs import LocalJobs
 from local_revisions import LocalRevisions
 from local_uploads import LocalUploads
-from h5_deep_link_smoke import free_port, port_free, wait_http
+from h5_deep_link_smoke import free_port, port_free, stop_test_process, wait_http
 from workers.media.probe import probe
 
 
@@ -269,6 +269,42 @@ def main() -> int:
                     submit()
                 assert finish_info.value.status == 200
                 assert uploads.status(legacy_id, account_a)['state'] == 'COMPLETE'
+
+                # A corrupt committed prefix must stay available for operator
+                # review, both during append and at final whole-file validation.
+                assert 70000 < len(original) < 8 * 1024 * 1024
+                bad_key = 'corrupt-prefix-test'
+                bad_id = uploads.create(len(original), hashlib.sha256(original).hexdigest(), bad_key, account_a)
+                offset = len(original) - 2048
+                uploads.append(bad_id, 0, original[:offset - 1024], account_a)
+                uploads.append(bad_id, offset - 1024, original[offset - 1024:offset], account_a)
+                bad_path = uploads._path(bad_id)
+                corrupt = bytearray(original[:offset])
+                corrupt[-1] ^= 1
+                bad_path.write_bytes(corrupt)
+                page.evaluate('([key, value]) => localStorage.setItem(key, value)',
+                              [scoped(account_a, variants[0]), json.dumps({'key': bad_key, 'id': bad_id})])
+                choose(variants[0])
+                with page.expect_response(lambda response: response.url.endswith('/' + bad_id) and
+                                          response.request.method == 'PATCH', timeout=30000) as blocked:
+                    submit()
+                assert blocked.value.status == 409 and blocked.value.json()['detail']['code'] == 'PREFIX_CORRUPT'
+                page.get_by_text('上传前缀或校验记录异常，请停止续传并联系本机管理员核查。', exact=False).wait_for(timeout=30000)
+                assert bad_path.read_bytes() == corrupt and record(scoped(account_a, variants[0]))['id'] == bad_id
+                corrupt = bytearray(original[:offset])
+                corrupt[0] ^= 1
+                bad_path.write_bytes(corrupt)
+                with page.expect_response(lambda response: response.url.endswith('/' + bad_id + '/finish') and
+                                          response.request.method == 'POST', timeout=30000) as failed_finish:
+                    submit()
+                assert failed_finish.value.status == 422 and failed_finish.value.json()['detail']['code'] == 'DIGEST_MISMATCH'
+                page.get_by_text('上传内容校验不一致，请停止续传并联系本机管理员核查。', exact=False).wait_for(timeout=30000)
+                assert bad_path.exists() and uploads.status(bad_id, account_a)['state'] == 'OPEN'
+                assert record(scoped(account_a, variants[0]))['id'] == bad_id
+                bad_path.write_bytes(original)
+                submit()
+                page.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
+                assert uploads.status(bad_id, account_a)['state'] == 'COMPLETE'
                 assert not errors, errors
                 context.close()
 
@@ -466,15 +502,10 @@ def main() -> int:
                 browser.close()
         finally:
             for process in (vite, api):
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                stop_test_process(process)
             for stream in logs:
                 stream.close()
-        print(json.dumps({'ok': True, 'checks': ['two_accounts_resume', 'same_name_different_bytes',
+    print(json.dumps({'ok': True, 'checks': ['prefix_integrity_preserves_data', 'two_accounts_resume', 'same_name_different_bytes',
             'cross_tab_record_update', 'shared_record_removed_after_completion', 'legacy_owned_id', 'legacy_key_only',
             'old_api_digest_missing', 'storage_denied', 'deep_link_without_storage',
             'quota_failure', 'storage_read_failure', 'storage_read_fails_after_write', 'malformed_create_and_offset',

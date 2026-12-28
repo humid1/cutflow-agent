@@ -37,7 +37,7 @@
 
 后续完成备份与恢复命令链路实操，补充回执丢失重试和恢复后双账号检查；新恢复批次记录认证要求，旧批次缺失策略时保守拒绝无认证启动。见 [备份恢复实操审计](audits/17-backup-recovery-drill.md)。
 
-最新一批进一步检查未关联项目的上传文件和可续传偏移，并演练写入后、数据库提交前中断的恢复；过期和回收中的部分清理状态继续允许恢复。实施计划与边界见 [上传备份完整性计划](upload-backup-integrity-plan.md) 和 [三轮审计](audits/19-upload-backup-integrity.md)。未完成文件的前缀仍缺少独立摘要，不能单凭长度证明内容完整。
+此前已检查未关联项目的上传文件和可续传偏移，并演练写入后、数据库提交前中断的恢复；过期和回收中的部分清理状态继续允许恢复。实施计划与当时边界见 [上传备份完整性计划](upload-backup-integrity-plan.md) 和 [三轮审计](audits/19-upload-backup-integrity.md)；后续新写入前缀的分段证据见下方进展。
 
 主动放弃上传时现先持久化清理意图，再删除文件；进程中断或文件被占用后由客户端或执行器重试，并与备份恢复衔接。迁移要求及旧版遗留状态的限制见 [放弃上传恢复计划](upload-discard-recovery-plan.md) 和 [三轮审计](audits/20-upload-discard-recovery.md)。
 
@@ -60,6 +60,8 @@ H5 的 API 请求现绑定页面预期账号，服务端在执行处理器前拒
 对已有独立恢复回执且仍在待核验锁定状态的目录，可只读诊断任务关联而不解除锁；需校验完整清单和批次。条件与异常处理见 [锁定恢复诊断计划](locked-restore-job-diagnostics-plan.md) 和 [三轮审计](audits/29-locked-restore-job-diagnostics.md)。
 
 对持有独立备份锚点但因任务归属冲突而无法恢复的旧备份，可直接只读诊断任务关联；普通备份核验及恢复仍会拒绝冲突。见 [已有备份诊断计划](archived-backup-job-diagnostics-plan.md) 和 [三轮审计](audits/30-archived-backup-job-diagnostics.md)。
+
+新上传的已提交前缀现记录分段证据，备份和恢复核验可发现同长度损坏；旧前缀仍单独计为未知。迁移、中断和旧版混跑限制见 [前缀完整性计划](upload-prefix-integrity-plan.md) 和 [三轮审计](audits/31-upload-prefix-integrity.md)。
 
 ## 建议先做的一个完整功能批次
 

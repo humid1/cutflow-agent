@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -94,6 +95,36 @@ class StorageAdminTest(unittest.TestCase):
         missing = self.cli('verify-project', str(self.root / 'missing.sqlite'), project['id'])
         self.assertEqual(missing.returncode, 1)
         self.assertEqual(json.loads(missing.stdout)['error'], 'DATABASE_NOT_FOUND')
+
+    def test_orphaned_upload_integrity_records_prevent_clearance(self):
+        data = b'private original video'
+        upload = self.uploads.create(len(data), __import__('hashlib').sha256(data).hexdigest())
+        self.uploads.append(upload, 0, data)
+        self.uploads.finish(upload)
+        project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}],
+                                        [], 45000, '', upload_id=upload)
+        self.revisions.begin_deletion(project['id'])
+        local_worker.cleanup_once(self.uploads, self.jobs, self.artifacts, self.revisions)
+        # Simulate an older writer deleting the upload while foreign keys were disabled.
+        with closing(sqlite3.connect(self.uploads_db)) as db:
+            db.execute('INSERT INTO upload_integrity VALUES (?,0)', (upload,))
+            db.execute('INSERT INTO upload_integrity_segments VALUES (?,?,?,?)', (upload, 0, 1, 'a' * 64))
+            db.commit()
+        report = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db,
+                                               self.uploads_db, None, self.artifacts)
+        self.assertFalse(report['knownDataCleared'])
+        self.assertIn('upload_data', report['knownResiduals'])
+        self.assertEqual(report['upload']['integrityRows'], 1)
+        self.assertEqual(report['upload']['integritySegments'], 1)
+        self.assertFalse(self.uploads.erase_retired(upload))
+        with closing(sqlite3.connect(self.uploads_db)) as db:
+            db.execute('DROP TABLE upload_integrity_segments')
+            db.execute('DELETE FROM upload_integrity WHERE upload_id=?', (upload,))
+            db.commit()
+        incomplete = storage_admin.verify_project(self.projects_db, project['id'], self.jobs_db,
+                                                   self.uploads_db, None, self.artifacts)
+        self.assertIsNone(incomplete['knownDataCleared'])
+        self.assertIn('upload_integrity_schema_incomplete', incomplete['unverifiedChecks'])
 
     def test_incomplete_checks_unknown_projects_and_orphan_artifacts_never_report_cleared(self):
         project = self.revisions.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原话'}], [], 45000, '')

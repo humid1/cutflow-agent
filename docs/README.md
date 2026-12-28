@@ -66,6 +66,8 @@ H5 上传续传与存储故障：[实施计划](upload-resume-browser-plan.md) �
 
 已有备份任务诊断：[实施计划](archived-backup-job-diagnostics-plan.md) · [三轮审计](audits/30-archived-backup-job-diagnostics.md)。
 
+未完成上传前缀完整性：[实施计划](upload-prefix-integrity-plan.md) · [三轮审计](audits/31-upload-prefix-integrity.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

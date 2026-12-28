@@ -100,6 +100,27 @@ class OwnedApiTest(unittest.TestCase):
         self.assertEqual(created.status_code, 201, created.text)
         self.assertNotEqual(created.json()['id'], upload)
 
+    def test_prefix_corruption_is_reported_without_cross_account_access_or_data_loss(self):
+        data = b'private-upload-bytes'
+        body = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+        upload = self.client_a.post('/api/local/uploads', headers={'Idempotency-Key': 'prefix-test'}, json=body).json()['id']
+        url = f'/api/local/uploads/{upload}'
+        first = {'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}
+        self.assertEqual(self.client_a.patch(url, headers=first, content=data[:5]).status_code, 200)
+        path = api.app.state.uploads._path(upload)
+        path.write_bytes(b'X' + data[1:5])
+        next_headers = {'Upload-Offset': '5', 'Content-Type': 'application/octet-stream'}
+        blocked = self.client_a.patch(url, headers=next_headers, content=data[5:])
+        self.assertEqual(blocked.status_code, 409)
+        self.assertEqual(blocked.json()['detail']['code'], 'PREFIX_CORRUPT')
+        self.assertEqual(self.client_a.get(url).json()['offset'], 5)
+        self.assertEqual(path.read_bytes(), b'X' + data[1:5])
+        self.assertEqual(self.client_b.patch(url, headers=next_headers, content=data[5:]).status_code, 404)
+        self.assertEqual(self.client_a.delete(url).status_code, 204)
+        with api.app.state.uploads.connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM upload_integrity WHERE upload_id=?', (upload,)).fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM upload_integrity_segments WHERE upload_id=?', (upload,)).fetchone())
+
     def test_opt_in_upload_coordination_is_account_scoped_and_preserves_legacy(self):
         data = b'shared-progress'
         body = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'joinExisting': True}

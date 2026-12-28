@@ -56,6 +56,8 @@ Backup and recovery verification reject jobs whose identifiable, existing projec
 
 After stopping writers, `backup_admin.py diagnose-job-ownership` provides a paginated, read-only report of conflicting or unverifiable job references. It omits account IDs and transcripts but includes job and target IDs. See the recovery guide for commands and limitations.
 
+Newly committed upload prefixes have segment integrity evidence checked during backup and recovery. Prefixes already present before migration remain unverified, with counts and bytes reported by the commands. The page retains temporary files for investigation if upload integrity fails, but normal session expiry cleanup still applies. Stop older API and worker processes before upgrading; mixed-version writers are unsupported.
+
 For a recovery directory still locked pending verification, `diagnose-restored-job-ownership` uses independently recorded recovery receipt values to inspect job references without unlocking it. Keep writers stopped and protect the identifiers in its report.
 
 For an older backup refused due to job ownership conflicts, `diagnose-backup-job-ownership` uses independently recorded backup anchors to inspect references without modifying or restoring the archive.

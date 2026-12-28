@@ -42,6 +42,47 @@ class LocalUploadsTest(unittest.TestCase):
         self.store.append(self.upload, 5, self.data[5:])
         self.assertEqual(self.store.finish(self.upload).read_bytes(), self.data)
 
+    def test_prefix_evidence_merges_safely_and_is_removed_on_finish(self):
+        self.store.append(self.upload, 0, self.data[:3])
+        self.store.append(self.upload, 3, self.data[3:5])
+        with self.store.connect() as db:
+            segments = db.execute('SELECT start_offset, end_offset, sha256 FROM upload_integrity_segments WHERE upload_id=?',
+                                  (self.upload,)).fetchall()
+        self.assertEqual(len(segments), 1)
+        self.assertEqual((segments[0]['start_offset'], segments[0]['end_offset'], segments[0]['sha256']),
+                         (0, 5, hashlib.sha256(self.data[:5]).hexdigest()))
+        path = self.store._path(self.upload)
+        path.write_bytes(b'X' + self.data[1:5])
+        with self.assertRaisesRegex(module.UploadError, 'PREFIX_CORRUPT'):
+            self.store.append(self.upload, 5, self.data[5:])
+        self.assertEqual(self.store.status(self.upload)['offset'], 5)
+        self.assertEqual(path.read_bytes(), b'X' + self.data[1:5])
+        path.write_bytes(self.data[:5])
+        self.store.append(self.upload, 5, self.data[5:])
+        self.store.finish(self.upload)
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM upload_integrity WHERE upload_id=?', (self.upload,)).fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM upload_integrity_segments WHERE upload_id=?', (self.upload,)).fetchone())
+
+    def test_missing_integrity_metadata_never_silently_rebaselines(self):
+        self.store.append(self.upload, 0, self.data[:5])
+        with self.store.connect() as db:
+            db.execute('DELETE FROM upload_integrity WHERE upload_id=?', (self.upload,))
+        reopened = module.LocalUploads(Path(self.tmp.name))
+        with self.assertRaisesRegex(module.UploadError, 'INTEGRITY_STATE_INVALID'):
+            reopened.append(self.upload, 5, self.data[5:])
+        self.assertEqual(reopened.status(self.upload)['offset'], 5)
+
+    def test_corrupt_large_last_segment_is_checked_before_a_large_append(self):
+        data = b'a' * 80000 + b'b' * 80000
+        upload = self.store.create(len(data), hashlib.sha256(data).hexdigest())
+        self.store.append(upload, 0, data[:80000])
+        path = self.store._path(upload)
+        path.write_bytes(b'X' + data[1:80000])
+        with self.assertRaisesRegex(module.UploadError, 'PREFIX_CORRUPT'):
+            self.store.append(upload, 80000, data[80000:])
+        self.assertEqual(self.store.status(upload)['offset'], 80000)
+
     def test_digest_mismatch_and_concurrent_offset(self):
         def append():
             try:
@@ -70,6 +111,9 @@ class LocalUploadsTest(unittest.TestCase):
                 method()
         self.assertEqual(self.store.cleanup_expired(), 1)
         self.assertEqual(self.store.cleanup_expired(), 0)
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM upload_integrity WHERE upload_id=?', (self.upload,)).fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM upload_integrity_segments WHERE upload_id=?', (self.upload,)).fetchone())
         self.assertEqual(completed_path.read_bytes(), self.data)
         self.assertEqual(self.store.status(complete)['state'], 'COMPLETE')
 

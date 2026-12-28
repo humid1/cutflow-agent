@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
 from instance_identity import (InstanceError, MARKER, RECOVERY_MARKER, RESTORE_SENTINEL,
                                _check_incomplete, _verify_details, _verify_values, components, verify_expected)
 from local_jobs import LocalJobs
+from local_uploads import MAX_CHUNK
 
 FORMAT = 'cutflow-offline-backup-v1'
 BACKUP_SENTINEL = '.cutflow-backup-incomplete'
@@ -198,7 +199,43 @@ def diagnose_job_ownership(projects: Path, jobs: Path, uploads: Path, artifacts:
     return report
 
 
-def _validate_relationships(data: Path, has_auth: bool) -> int:
+def _verify_upload_prefix(db, path: Path, upload_id: str, offset: int, has_integrity: bool) -> int:
+    if not has_integrity:
+        return offset
+    metadata = db.execute('SELECT legacy_prefix FROM upload_integrity WHERE upload_id=?', (upload_id,)).fetchone()
+    if metadata is None or type(metadata['legacy_prefix']) is not int or not 0 <= metadata['legacy_prefix'] <= offset:
+        raise BackupError('BACKUP_UPLOAD_INVALID')
+    cursor = metadata['legacy_prefix']
+    segments = db.execute('SELECT start_offset, end_offset, sha256 FROM upload_integrity_segments '
+                          'WHERE upload_id=? ORDER BY start_offset', (upload_id,))
+    with ExitStack() as stack:
+        stream = None
+        for segment in segments:
+            start, end, digest = segment['start_offset'], segment['end_offset'], segment['sha256']
+            if (type(start) is not int or type(end) is not int or start != cursor or not start < end <= offset
+                    or end - start > MAX_CHUNK or not isinstance(digest, str) or not HEX64.fullmatch(digest)):
+                raise BackupError('BACKUP_UPLOAD_INVALID')
+            if stream is None:
+                if not path.is_file():
+                    raise BackupError('BACKUP_UPLOAD_INVALID')
+                stream = stack.enter_context(path.open('rb'))
+            stream.seek(start)
+            remaining, hasher = end - start, hashlib.sha256()
+            while remaining:
+                block = stream.read(min(1024 * 1024, remaining))
+                if not block:
+                    raise BackupError('BACKUP_UPLOAD_INVALID')
+                hasher.update(block)
+                remaining -= len(block)
+            if hasher.hexdigest() != digest:
+                raise BackupError('BACKUP_UPLOAD_INVALID')
+            cursor = end
+    if cursor != offset:
+        raise BackupError('BACKUP_UPLOAD_INVALID')
+    return metadata['legacy_prefix']
+
+
+def _validate_relationships(data: Path, has_auth: bool, prefix_stats: dict | None = None) -> int:
     """Check usable uploads and account owners; pending cleanup may be partial."""
     with ExitStack() as stack:
         def open_db(path):
@@ -209,6 +246,13 @@ def _validate_relationships(data: Path, has_auth: bool) -> int:
         uploads = open_db(data / 'uploads' / 'uploads.sqlite')
         jobs = open_db(data / 'jobs.sqlite')
         auth = open_db(data / 'auth.sqlite') if has_auth else None
+        if prefix_stats is not None:
+            prefix_stats.update(unverifiedPrefixUploads=0, unverifiedPrefixBytes=0)
+        tables = {row[0] for row in uploads.execute("SELECT name FROM sqlite_master WHERE type='table' AND "
+                                                    "name IN ('upload_integrity','upload_integrity_segments')")}
+        if len(tables) == 1:
+            raise BackupError('BACKUP_UPLOAD_INVALID')
+        has_integrity = len(tables) == 2
         if jobs.execute("SELECT 1 FROM jobs j WHERE j.state='RUNNING' AND (j.token IS NULL OR NOT EXISTS "
                         "(SELECT 1 FROM job_executions e WHERE e.job_id=j.id AND e.token=j.token AND e.stopped_at IS NULL)) LIMIT 1").fetchone():
             raise BackupError('BACKUP_EXECUTION_UNVERIFIABLE')
@@ -268,16 +312,23 @@ def _validate_relationships(data: Path, has_auth: bool) -> int:
                 if not path.exists():
                     if offset != 0:
                         raise BackupError('BACKUP_UPLOAD_INVALID')
-                    continue
-                if not path.is_file():
+                elif not path.is_file():
                     raise BackupError('BACKUP_UPLOAD_INVALID')
-                length = path.stat().st_size
+                length = path.stat().st_size if path.exists() else 0
                 # A process can die after fsync and before committing the new
                 # offset. The next append truncates this uncommitted suffix.
                 if length < offset or length > size or (offset == size and length != size):
                     raise BackupError('BACKUP_UPLOAD_INVALID')
                 if offset == size and _digest(path) != (size, digest):
                     raise BackupError('BACKUP_UPLOAD_INVALID')
+                unknown = _verify_upload_prefix(uploads, path, upload_id, offset, has_integrity)
+                # A complete, still-open upload is independently verified by
+                # its full-file digest above, including any legacy prefix.
+                if offset == size:
+                    unknown = 0
+                if prefix_stats is not None and unknown:
+                    prefix_stats['unverifiedPrefixUploads'] += 1
+                    prefix_stats['unverifiedPrefixBytes'] += unknown
         for db, table in ((projects, 'projects'), (jobs, 'jobs'), (uploads, 'uploads')):
             for row in db.execute(f'SELECT DISTINCT owner_id FROM {table} WHERE owner_id IS NOT NULL'):
                 if auth is None or auth.execute('SELECT 1 FROM accounts WHERE id=?', (row['owner_id'],)).fetchone() is None:
@@ -373,7 +424,8 @@ def create_backup(target: Path, projects: Path, jobs: Path, uploads: Path, artif
         verify_expected(components(data / 'projects.sqlite', data / 'jobs.sqlite', data / 'uploads', data / 'artifacts',
                                    data / 'auth.sqlite' if auth is not None else None), instance_id, recovery_id,
                         auth is not None, auth is None and confirm_no_auth)
-        unconfirmed = _validate_relationships(data, auth is not None)
+        prefix_stats = {}
+        unconfirmed = _validate_relationships(data, auth is not None, prefix_stats)
         all_dirs, all_files = _tree(data, 'data')
         # Manifest paths are relative to the data directory.
         directories = sorted(name.removeprefix('data/') for name in all_dirs if name != 'data')
@@ -395,7 +447,7 @@ def create_backup(target: Path, projects: Path, jobs: Path, uploads: Path, artif
     return {'backupId': manifest['backupId'], 'instanceId': instance_id,
             'manifestSha256': hashlib.sha256(encoded).hexdigest(), 'fileCount': len(files),
             'hasAuth': manifest['hasAuth'], 'sourceRecoveryId': manifest['sourceRecoveryId'],
-            'unconfirmedExecutions': unconfirmed}
+            'unconfirmedExecutions': unconfirmed, **prefix_stats}
 
 
 def _inspect_backup_integrity(target: Path, backup_id: str, manifest_sha256: str, instance_id: str) -> dict:
@@ -484,10 +536,11 @@ def _inspect_backup_integrity(target: Path, backup_id: str, manifest_sha256: str
     return manifest
 
 
-def inspect_backup(target: Path, backup_id: str, manifest_sha256: str, instance_id: str) -> dict:
+def inspect_backup(target: Path, backup_id: str, manifest_sha256: str, instance_id: str,
+                   prefix_stats: dict | None = None) -> dict:
     manifest = _inspect_backup_integrity(target, backup_id, manifest_sha256, instance_id)
     data = target / 'data'
-    if _validate_relationships(data, manifest['hasAuth']) != manifest['unconfirmedExecutions']:
+    if _validate_relationships(data, manifest['hasAuth'], prefix_stats) != manifest['unconfirmedExecutions']:
         raise BackupError('BACKUP_CONTENT_MISMATCH')
     return manifest
 
@@ -606,7 +659,8 @@ def restore_backup(backup: Path, destination: Path, backup_id: str, manifest_sha
     for _, kind, path in items:
         if kind == 'db':
             _check_database(path)
-    if _validate_relationships(destination, manifest['hasAuth']) != manifest['unconfirmedExecutions']:
+    prefix_stats = {}
+    if _validate_relationships(destination, manifest['hasAuth'], prefix_stats) != manifest['unconfirmedExecutions']:
         raise BackupError('RESTORE_CONTENT_MISMATCH')
     dirs, records = _tree(destination, 'data', {RESTORE_SENTINEL})
     allowed_root_files = {'data/projects.sqlite', 'data/jobs.sqlite'} | ({'data/auth.sqlite'} if manifest['hasAuth'] else set())
@@ -634,7 +688,7 @@ def restore_backup(backup: Path, destination: Path, backup_id: str, manifest_sha
             'cancelledPendingJobs': cancelled, 'revokedSessions': revoked_sessions,
             'invalidatedInvitations': invalidated_invitations, 'hasAuth': manifest['hasAuth'],
             'unconfirmedExecutions': manifest['unconfirmedExecutions'],
-            'restoredManifestSha256': hashlib.sha256(encoded).hexdigest(), 'status': 'awaiting_verification'}
+            'restoredManifestSha256': hashlib.sha256(encoded).hexdigest(), 'status': 'awaiting_verification', **prefix_stats}
 
 
 def _inspect_restored_integrity(destination: Path, backup_id: str, instance_id: str, recovery_id: str,
@@ -726,12 +780,13 @@ def verify_restored(destination: Path, backup_id: str, instance_id: str, recover
                     confirm_offline: bool) -> dict:
     manifest, pending = _inspect_restored_integrity(destination, backup_id, instance_id, recovery_id,
                                                      restored_sha256, confirm_offline)
-    _validate_relationships(destination, manifest['hasAuth'])
+    prefix_stats = {}
+    _validate_relationships(destination, manifest['hasAuth'], prefix_stats)
     _validate_restore_barriers(destination, manifest['hasAuth'])
     if pending:
         (destination / RESTORE_SENTINEL).unlink()
     return {'status': 'verified', 'backupId': backup_id, 'instanceId': instance_id,
-            'recoveryId': recovery_id, 'hasAuth': manifest['hasAuth'], 'fileCount': len(manifest['files'])}
+            'recoveryId': recovery_id, 'hasAuth': manifest['hasAuth'], 'fileCount': len(manifest['files']), **prefix_stats}
 
 
 def diagnose_restored_job_ownership(destination: Path, backup_id: str, instance_id: str, recovery_id: str,
@@ -829,11 +884,12 @@ def main() -> int:
             result = diagnose_backup_job_ownership(args.backup, args.backup_id, args.manifest_sha256,
                                                    args.instance_id, args.confirm_offline, args.limit, args.after)
         elif args.action == 'verify':
-            manifest = inspect_backup(args.backup, args.backup_id, args.manifest_sha256, args.instance_id)
+            prefix_stats = {}
+            manifest = inspect_backup(args.backup, args.backup_id, args.manifest_sha256, args.instance_id, prefix_stats)
             result = {'status': 'verified', 'backupId': manifest['backupId'], 'instanceId': manifest['instanceId'],
                       'fileCount': len(manifest['files']), 'hasAuth': manifest['hasAuth'],
                       'sourceRecoveryId': manifest['sourceRecoveryId'],
-                      'unconfirmedExecutions': manifest['unconfirmedExecutions']}
+                      'unconfirmedExecutions': manifest['unconfirmedExecutions'], **prefix_stats}
         elif args.action == 'restore':
             result = restore_backup(args.backup, args.destination, args.backup_id, args.manifest_sha256,
                                     args.instance_id, args.confirm, args.confirm_no_auth)

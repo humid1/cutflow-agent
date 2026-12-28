@@ -857,6 +857,99 @@ backup_admin.diagnose_backup_job_ownership(Path(sys.argv[2]), *sys.argv[3:6], Tr
                 self.assertTrue((self.root / target / BACKUP_SENTINEL).exists())
                 path.write_bytes(data[:4])
 
+    def test_tracked_partial_prefix_corruption_and_missing_segments_block_backup(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        data = bytes(range(256)) * 400
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner_a)
+        self.uploads.append(upload, 0, data[:70000], owner_id=owner_a)
+        self.uploads.append(upload, 70000, data[70000:80000], owner_id=owner_a)
+        self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner_b)
+        path = self.uploads.root / (upload + '.bin')
+        original = path.read_bytes()
+        altered = bytearray(original)
+        altered[100] ^= 1
+        path.write_bytes(altered)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+            self.create('prefix-corrupt')
+        self.assertTrue((self.root / 'prefix-corrupt' / BACKUP_SENTINEL).exists())
+        path.write_bytes(original)
+        with self.uploads.connect() as db:
+            segments = [tuple(row) for row in db.execute('SELECT upload_id, start_offset, end_offset, sha256 '
+                                                        'FROM upload_integrity_segments WHERE upload_id=? ORDER BY start_offset',
+                                                        (upload,))]
+            self.assertEqual(len(segments), 2)
+            db.execute('DELETE FROM upload_integrity_segments WHERE upload_id=? AND start_offset=?', (upload, segments[0][1]))
+        with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+            self.create('prefix-missing-segment')
+        with self.uploads.connect() as db:
+            db.execute('INSERT INTO upload_integrity_segments VALUES (?,?,?,?)', segments[0])
+            db.execute('UPDATE upload_integrity_segments SET sha256=? WHERE upload_id=? AND start_offset=?',
+                       ('f' * 64, upload, segments[1][1]))
+        with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+            self.create('prefix-wrong-evidence')
+        with self.uploads.connect() as db:
+            db.execute('UPDATE upload_integrity_segments SET sha256=? WHERE upload_id=? AND start_offset=?',
+                       (segments[1][3], upload, segments[1][1]))
+            db.execute('UPDATE upload_integrity_segments SET start_offset=1 WHERE upload_id=? AND start_offset=0', (upload,))
+        with self.assertRaisesRegex(BackupError, 'BACKUP_UPLOAD_INVALID'):
+            self.create('prefix-discontinuous')
+        with self.uploads.connect() as db:
+            db.execute('UPDATE upload_integrity_segments SET start_offset=0 WHERE upload_id=? AND start_offset=1', (upload,))
+        anchor = self.create('prefix-good')
+        self.assertEqual(anchor['unverifiedPrefixUploads'], 0)
+        target = self.root / 'prefix-restored'
+        restored = restore_backup(self.root / 'prefix-good', target, anchor['backupId'], anchor['manifestSha256'],
+                                  self.instance_id, True)
+        verified = verify_restored(target, anchor['backupId'], self.instance_id, restored['recoveryId'],
+                                   restored['restoredManifestSha256'], True)
+        self.assertEqual(verified['unverifiedPrefixBytes'], 0)
+        recovered = LocalUploads(target / 'uploads')
+        with self.assertRaisesRegex(UploadError, 'NOT_FOUND'):
+            recovered.status(upload, owner_b)
+        self.assertEqual(recovered.append(upload, 80000, data[80000:], owner_id=owner_a), len(data))
+        self.assertEqual(recovered.finish(upload, owner_id=owner_a).read_bytes(), data)
+
+    def test_legacy_partial_prefix_remains_unverified_across_backup_and_migration(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        data = b'old-prefix-and-new-bytes'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner_a)
+        self.uploads.append(upload, 0, data[:4], owner_id=owner_a)
+        with self.uploads.connect() as db:
+            db.execute('DROP TABLE upload_integrity_segments')
+            db.execute('DROP TABLE upload_integrity')
+        old = self.create('legacy-prefix-backup')
+        self.assertEqual((old['unverifiedPrefixUploads'], old['unverifiedPrefixBytes']), (1, 4))
+        old_stats = {}
+        inspect_backup(self.root / 'legacy-prefix-backup', old['backupId'], old['manifestSha256'], self.instance_id, old_stats)
+        self.assertEqual(old_stats['unverifiedPrefixBytes'], 4)
+        proc = subprocess.run([sys.executable, str(ROOT / 'workers/media/backup_admin.py'), 'verify',
+                               str(self.root / 'legacy-prefix-backup'), '--backup-id', old['backupId'],
+                               '--manifest-sha256', old['manifestSha256'], '--instance-id', self.instance_id],
+                              cwd=ROOT, capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout.decode('utf-8'))['unverifiedPrefixBytes'], 4)
+        self.uploads = LocalUploads(self.live / 'uploads')
+        self.uploads.append(upload, 4, data[4:8], owner_id=owner_a)
+        migrated = self.create('migrated-prefix-backup')
+        self.assertEqual((migrated['unverifiedPrefixUploads'], migrated['unverifiedPrefixBytes']), (1, 4))
+        target = self.root / 'migrated-prefix-restore'
+        result = restore_backup(self.root / 'migrated-prefix-backup', target, migrated['backupId'],
+                                migrated['manifestSha256'], self.instance_id, True)
+        self.assertEqual(result['unverifiedPrefixBytes'], 4)
+        checked = verify_restored(target, migrated['backupId'], self.instance_id, result['recoveryId'],
+                                  result['restoredManifestSha256'], True)
+        self.assertEqual(checked['unverifiedPrefixBytes'], 4)
+        recovered = LocalUploads(target / 'uploads')
+        with self.assertRaisesRegex(UploadError, 'NOT_FOUND'):
+            recovered.append(upload, 8, data[8:], owner_id=owner_b)
+        recovered.append(upload, 8, data[8:], owner_id=owner_a)
+        file = recovered.root / (upload + '.bin')
+        file.write_bytes(b'X' + data[1:])
+        with self.assertRaisesRegex(UploadError, 'DIGEST_MISMATCH'):
+            recovered.finish(upload, owner_id=owner_a)
+        file.write_bytes(data)
+        self.assertEqual(recovered.finish(upload, owner_id=owner_a).read_bytes(), data)
+
     def test_preexisting_backup_with_broken_unattached_upload_cannot_be_restored(self):
         data = b'unattached-old-backup'
         upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
@@ -927,6 +1020,43 @@ LocalUploads(Path(sys.argv[1])).append(sys.argv[2], 4, b'partial-', owner_id=sys
             restored.completed_path(other, owner_a)
         restored.append(upload, 4, data[4:], owner_id=owner_a)
         self.assertEqual(restored.finish(upload, owner_id=owner_a).read_bytes(), data)
+
+    def test_crash_after_offset_and_segment_updates_rolls_back_both(self):
+        owner = self.auth.create_account()
+        data = b'atomic-prefix-transaction'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest(), owner_id=owner)
+        self.uploads.append(upload, 0, data[:4], owner_id=owner)
+        script = '''import os, sqlite3, sys
+from pathlib import Path
+from local_uploads import LocalUploads
+store = LocalUploads(Path(sys.argv[1]))
+connect = sqlite3.connect
+class CrashConnection(sqlite3.Connection):
+    def execute(self, sql, *args):
+        result = super().execute(sql, *args)
+        if sql.startswith('UPDATE uploads SET offset='):
+            os._exit(74)
+        return result
+sqlite3.connect = lambda *a, **kw: connect(*a, factory=CrashConnection, **kw)
+store.append(sys.argv[2], 4, b'ic-pr', owner_id=sys.argv[3])
+'''
+        env = {**os.environ, 'PYTHONPATH': str(ROOT / 'apps/api')}
+        proc = subprocess.run([sys.executable, '-c', script, str(self.uploads.root), upload, owner],
+                              cwd=ROOT, env=env, capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 74, proc.stderr)
+        self.assertEqual(self.uploads.status(upload, owner)['offset'], 4)
+        with self.uploads.connect() as db:
+            segments = db.execute('SELECT start_offset, end_offset, sha256 FROM upload_integrity_segments '
+                                  'WHERE upload_id=?', (upload,)).fetchall()
+        self.assertEqual([(s['start_offset'], s['end_offset'], s['sha256']) for s in segments],
+                         [(0, 4, hashlib.sha256(data[:4]).hexdigest())])
+        self.assertGreater(self.uploads._path(upload).stat().st_size, 4)
+        anchor = self.create('after-integrity-crash')
+        self.assertEqual(anchor['unverifiedPrefixBytes'], 0)
+        self.restore('after-integrity-crash', 'integrity-crash-restored', anchor)
+        restored = LocalUploads(self.root / 'integrity-crash-restored' / 'uploads')
+        restored.append(upload, 4, data[4:], owner_id=owner)
+        self.assertEqual(restored.finish(upload, owner_id=owner).read_bytes(), data)
 
     def test_expired_and_retiring_uploads_can_have_partial_cleanup(self):
         data = b'expired-upload'

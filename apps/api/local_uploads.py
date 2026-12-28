@@ -17,6 +17,7 @@ else:
 
 MAX_SIZE = 1024 ** 3
 MAX_CHUNK = 8 * 1024 * 1024
+INTEGRITY_MERGE_BYTES = 64 * 1024
 UPLOAD_TTL_SECONDS = 24 * 60 * 60
 REQUEST_KEY_RETENTION_SECONDS = 30 * 24 * 60 * 60
 _OWNER_UNCHECKED = object()
@@ -45,6 +46,21 @@ class LocalUploads:
                 db.execute('UPDATE uploads SET expires_at=unixepoch()+? WHERE expires_at=0', (UPLOAD_TTL_SECONDS,))
             if 'owner_id' not in {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}:
                 db.execute('ALTER TABLE uploads ADD COLUMN owner_id TEXT')
+            integrity_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upload_integrity'").fetchone()
+            segments_exist = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upload_integrity_segments'").fetchone()
+            if bool(integrity_exists) != bool(segments_exist):
+                raise UploadError('INTEGRITY_STATE_INVALID')
+            if not integrity_exists:
+                db.execute('''CREATE TABLE upload_integrity (
+                    upload_id TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
+                    legacy_prefix INTEGER NOT NULL)''')
+                db.execute('''CREATE TABLE upload_integrity_segments (
+                    upload_id TEXT NOT NULL REFERENCES upload_integrity(upload_id) ON DELETE CASCADE,
+                    start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, sha256 TEXT NOT NULL,
+                    PRIMARY KEY(upload_id, start_offset))''')
+                # Existing bytes were committed before evidence existed; never
+                # infer their correctness from the current file.
+                db.execute("INSERT INTO upload_integrity SELECT id, offset FROM uploads WHERE state='OPEN'")
             db.execute('CREATE INDEX IF NOT EXISTS uploads_owner_idx ON uploads(owner_id, id)')
             db.execute('CREATE INDEX IF NOT EXISTS uploads_resume_idx ON uploads(owner_id, state, digest, size, expires_at)')
             # Older API processes do not recognize DISCARDING and could try to
@@ -58,6 +74,7 @@ class LocalUploads:
     def connect(self):
         db = sqlite3.connect(self.db, timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA secure_delete=ON')
         try:
             with db:
@@ -125,6 +142,7 @@ class LocalUploads:
                     return existing_id
             db.execute('INSERT INTO uploads (id,size,digest,expires_at,owner_id) VALUES (?,?,?,unixepoch()+?,?)',
                        (upload_id, size, digest, UPLOAD_TTL_SECONDS, owner_id))
+            db.execute('INSERT INTO upload_integrity (upload_id, legacy_prefix) VALUES (?,0)', (upload_id,))
             if request_key is not None:
                 db.execute('INSERT INTO upload_requests VALUES (?,?,?,?)', (request_key, size, digest, upload_id))
         return upload_id
@@ -166,17 +184,43 @@ class LocalUploads:
                 raise UploadError('OFFSET_CONFLICT')
             if offset + len(chunk) > row['size']:
                 raise UploadError('SIZE_EXCEEDED')
+            integrity = db.execute('SELECT legacy_prefix FROM upload_integrity WHERE upload_id=?', (upload_id,)).fetchone()
+            last = db.execute('SELECT start_offset, end_offset, sha256 FROM upload_integrity_segments '
+                              'WHERE upload_id=? ORDER BY start_offset DESC LIMIT 1', (upload_id,)).fetchone()
+            if (integrity is None or type(integrity['legacy_prefix']) is not int
+                    or not 0 <= integrity['legacy_prefix'] <= offset
+                    or (last is None and integrity['legacy_prefix'] != offset)
+                    or (last is not None and (type(last['start_offset']) is not int or type(last['end_offset']) is not int
+                        or not integrity['legacy_prefix'] <= last['start_offset'] < last['end_offset'] == offset
+                        or last['end_offset'] - last['start_offset'] > MAX_CHUNK
+                        or not isinstance(last['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', last['sha256'])))):
+                raise UploadError('INTEGRITY_STATE_INVALID')
+            merge = bool(last and offset - last['start_offset'] + len(chunk) <= INTEGRITY_MERGE_BYTES)
             # A crash may leave uncommitted bytes on disk; discard them before retry.
             with path.open('r+b' if path.exists() else 'w+b') as file:
                 file.seek(0, os.SEEK_END)
                 if file.tell() < offset:
                     raise UploadError('DATA_MISSING')
+                prefix = b''
+                if last:
+                    file.seek(last['start_offset'])
+                    prior = file.read(offset - last['start_offset'])
+                    if len(prior) != offset - last['start_offset'] or hashlib.sha256(prior).hexdigest() != last['sha256']:
+                        raise UploadError('PREFIX_CORRUPT')
+                    if merge:
+                        prefix = prior
                 file.truncate(offset)
                 file.seek(offset)
                 file.write(chunk)
                 file.flush()
                 os.fsync(file.fileno())
             new_offset = offset + len(chunk)
+            if merge:
+                db.execute('UPDATE upload_integrity_segments SET end_offset=?, sha256=? WHERE upload_id=? AND start_offset=?',
+                           (new_offset, hashlib.sha256(prefix + chunk).hexdigest(), upload_id, last['start_offset']))
+            else:
+                db.execute('INSERT INTO upload_integrity_segments VALUES (?,?,?,?)',
+                           (upload_id, offset, new_offset, hashlib.sha256(chunk).hexdigest()))
             db.execute('UPDATE uploads SET offset=? WHERE id=?', (new_offset, upload_id))
             return new_offset
 
@@ -209,6 +253,7 @@ class LocalUploads:
             if db.execute('SELECT unixepoch()').fetchone()[0] >= row['expires_at']:
                 raise UploadError('EXPIRED')
             db.execute("UPDATE uploads SET state='COMPLETE' WHERE id=?", (upload_id,))
+            db.execute('DELETE FROM upload_integrity WHERE upload_id=?', (upload_id,))
             return path
 
     def discard(self, upload_id: str, owner_id: str | None = None) -> bool:
@@ -261,7 +306,9 @@ class LocalUploads:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT state, owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
             if row is None:
-                if db.execute('SELECT 1 FROM upload_requests WHERE upload_id=?', (upload_id,)).fetchone():
+                if (db.execute('SELECT 1 FROM upload_requests WHERE upload_id=?', (upload_id,)).fetchone()
+                        or db.execute('SELECT 1 FROM upload_integrity WHERE upload_id=?', (upload_id,)).fetchone()
+                        or db.execute('SELECT 1 FROM upload_integrity_segments WHERE upload_id=?', (upload_id,)).fetchone()):
                     return False
                 return not path.exists() and not path.is_symlink() and not getattr(os.path, 'isjunction', lambda _: False)(path)
             if row['state'] != 'COMPLETE':

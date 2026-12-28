@@ -1491,6 +1491,8 @@ async function uploadVideo() {
       if (!response.ok) {
         if (response.status === 409) {
           const detail = await response.json().catch(() => null)
+          if (detail?.detail?.code === 'PREFIX_CORRUPT' || detail?.detail?.code === 'INTEGRITY_STATE_INVALID')
+            throw new Error('上传前缀或校验记录异常，请停止续传并联系本机管理员核查。会话到期后仍会清理。')
           if (detail?.detail?.code === 'OFFSET_CONFLICT' || detail?.detail?.code === 'UPLOAD_CLOSED') {
             if (++conflicts > 8) throw new Error('多个标签页正在上传，请稍后重试以恢复进度。')
             const status = await apiFetch(`/api/local/uploads/${id}`)
@@ -1524,6 +1526,8 @@ async function uploadVideo() {
     if (!finish.ok) {
       const result = await finish.json()
       const detail = result?.detail
+      if (detail?.code === 'DIGEST_MISMATCH')
+        throw new Error('上传内容校验不一致，请停止续传并联系本机管理员核查。会话到期后仍会清理。')
       if (finish.status === 422 && detail && typeof detail.ffmpegCommand === 'string' && detail.ffmpegCommand) {
         uploadTranscode.value = {
           hint: typeof detail.transcodeHint === 'string' ? detail.transcodeHint : '',

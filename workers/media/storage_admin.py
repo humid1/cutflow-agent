@@ -281,7 +281,7 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
 
     no_upload = association['hasUpload'] is False and association_problem is None
     upload_report = {'checked': no_upload, 'notApplicable': no_upload, 'uploadId': upload_id,
-                     'rowExists': False, 'fileExists': False, 'requestRows': 0,
+                     'rowExists': False, 'fileExists': False, 'requestRows': 0, 'integrityRows': 0, 'integritySegments': 0,
                      'activeProjectReferences': active_upload_references}
     if uploads_db is None and not no_upload:
         unverified.append('uploads_db_not_provided')
@@ -302,13 +302,24 @@ def verify_project(projects_db: Path, project_id: str, jobs_db: Path | None = No
             upload_report['rowExists'] = upload_row is not None
             upload_report['requestRows'] = db.execute('SELECT count(*) FROM upload_requests WHERE upload_id=?',
                                                        (upload_id,)).fetchone()[0]
+            tables = {row['name'] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND "
+                                                         "name IN ('upload_integrity','upload_integrity_segments')")}
+            if len(tables) == 1:
+                unverified.append('upload_integrity_schema_incomplete')
+            if 'upload_integrity' in tables:
+                upload_report['integrityRows'] = db.execute('SELECT count(*) FROM upload_integrity WHERE upload_id=?',
+                                                            (upload_id,)).fetchone()[0]
+            if 'upload_integrity_segments' in tables:
+                upload_report['integritySegments'] = db.execute('SELECT count(*) FROM upload_integrity_segments WHERE upload_id=?',
+                                                                (upload_id,)).fetchone()[0]
         upload_path = uploads_db.parent / (upload_id + '.bin')
         try:
             upload_path.lstat()
             upload_report['fileExists'] = True
         except FileNotFoundError:
             pass
-    if upload_report['rowExists'] or upload_report['fileExists'] or upload_report['requestRows']:
+    if (upload_report['rowExists'] or upload_report['fileExists'] or upload_report['requestRows']
+            or upload_report['integrityRows'] or upload_report['integritySegments']):
         residuals.append('upload_data')
 
     databases = [projects_db]
