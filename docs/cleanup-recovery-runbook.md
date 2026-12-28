@@ -25,6 +25,16 @@
 
 4. 再次运行报表。进入 `RESIDUAL_REVIEW` 后，可在确认写入已停止、路径完整且匹配的前提下，按 README 使用 `storage_admin.py verify-project` 检查已知残留。结果只覆盖指定范围；备份、未知文件、SQLite 日志或物理介质需另行处理。
 
+遇到 `CONSISTENCY_REVIEW` 或无法归属的任务元数据时，管理员可在核对实例来源并停止相关写入后，运行项目范围的只读诊断：
+
+```powershell
+.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') diagnose-project (Join-Path $work 'projects.sqlite') '项目编号' --uploads-db (Join-Path $work 'uploads/uploads.sqlite') --limit 100
+```
+
+命令只接受尚未完成清理的项目，检查已配置组件与独立实例编号；恢复实例还须设置独立记录的 `CUTFLOW_RECOVERY_ID`。`projectIssues` 和 `jobs[].issues` 给出固定类别，例如 `UPLOAD_ACTIVE_RETIREMENT_CONFLICT`、`UPLOAD_REFERENCE_OWNER_MISMATCH`、`JOB_OWNER_MISMATCH`、`JOB_PROJECT_REFERENCE_CONFLICT` 或 `JOB_ARTIFACT_INVALID`；`jobs` 还会列出存在未确认执行的相关任务，`scope` 区分项目、待回收素材或两者。素材仍被活动项目引用时，不将素材分析任务作为回收任务列出。`unattributedMalformedJobs` 是无法确定关联的损坏任务数量，`unconfirmedOrphanExecutions` 是未确认的孤儿执行数量；它们不代表与当前项目无关。`truncated=true` 表示结果超过所选上限，可提高 `--limit` 到最多 1000；更大的结果需进一步人工排查。报告包含项目和任务编号，应按敏感本机数据保护，但不包含账号、令牌、原文、产物名或路径。
+
+此报告是跨库非原子观察，不确认进程退出、不自动修复、不授权删除；空问题列表不代表清理或物理擦除已完成。根据可信记录核实来源后处理原因，再让执行器重试。不要为使报告通过而改写归属或删除异常记录。
+
 ## 未确认退出的特殊处理
 
 `execution_admin.py list-project` 只读列出待清理项目的候选未确认执行，以及原素材已进入回收时相关的分析执行；素材仍被活动项目共享时不会列出分析执行。输出的任务编号和内部令牌属于敏感运维数据，仅在可信本机查看和保存；旧版位置参数方式还可能将令牌留在本机进程列表或终端历史中，应控制访问并按本机策略处理历史记录。遇到损坏、无法归属或跨账号元数据时命令拒绝给出候选；旧执行器产生的异常数据也可能需要人工排查。

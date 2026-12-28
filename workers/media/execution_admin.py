@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'apps' / 'api'))
@@ -90,6 +90,108 @@ def project_executions(database: Path, projects_database: Path, project_id: str,
             'note': '仅为非原子本机快照；不能证明进程或后代已退出，也不能验证数据库属于同一实例。'}
 
 
+def diagnose_project_consistency(database: Path, projects_database: Path, uploads_database: Path,
+                                 project_id: str, instance_id: str | None, limit: int = 100) -> dict:
+    """Report identifiable cleanup conflicts without exposing contents or changing state."""
+    if not isinstance(project_id, str) or not re.fullmatch(r'[0-9a-f]{32}', project_id):
+        raise ValueError('INVALID_PROJECT')
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError('INVALID_LIMIT')
+    if uploads_database.resolve() != (uploads_database.parent / 'uploads.sqlite').resolve():
+        raise ValueError('INVALID_UPLOAD_DATABASE')
+    items = instance_components(projects=projects_database, jobs=database, uploads=uploads_database.parent)
+    verify_expected(items, instance_id)
+    with ExitStack() as stack:
+        def open_db(path):
+            if not path.is_file():
+                raise ValueError('DATABASE_NOT_FOUND')
+            db = stack.enter_context(closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)))
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            return db
+        projects, jobs, uploads = open_db(projects_database), open_db(database), open_db(uploads_database)
+        project = projects.execute('SELECT lifecycle_state, scrubbed_at, upload_id, owner_id FROM projects WHERE id=?',
+                                   (project_id,)).fetchone()
+        if project is None or project['lifecycle_state'] != 'DELETING' or project['scrubbed_at'] is not None:
+            raise ValueError('PROJECT_NOT_PENDING')
+        owner, upload_id = project['owner_id'], project['upload_id']
+        project_issues, active_references, retired_pending = [], None, False
+        if upload_id is not None:
+            if not isinstance(upload_id, str) or not re.fullmatch(r'[0-9a-f]{32}', upload_id):
+                project_issues.append('UPLOAD_REFERENCE_INVALID')
+            else:
+                retired = projects.execute('SELECT cleaned_at FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone()
+                active_references = projects.execute("SELECT count(*) FROM projects WHERE upload_id=? AND lifecycle_state='ACTIVE'",
+                                                     (upload_id,)).fetchone()[0]
+                if retired and active_references:
+                    project_issues.append('UPLOAD_ACTIVE_RETIREMENT_CONFLICT')
+                elif not retired and not active_references:
+                    project_issues.append('UPLOAD_RETIREMENT_MISSING')
+                retired_pending = bool(retired and retired['cleaned_at'] is None and not active_references)
+                if retired_pending:
+                    owners = projects.execute('SELECT DISTINCT owner_id FROM projects WHERE upload_id=?', (upload_id,)).fetchall()
+                    if len(owners) != 1 or owners[0]['owner_id'] != owner:
+                        project_issues.append('UPLOAD_REFERENCE_OWNER_MISMATCH')
+                    upload = uploads.execute('SELECT owner_id, state FROM uploads WHERE id=?', (upload_id,)).fetchone()
+                    if upload is not None and upload['owner_id'] != owner:
+                        project_issues.append('UPLOAD_OWNER_MISMATCH')
+                    if upload is not None and upload['state'] != 'COMPLETE':
+                        project_issues.append('UPLOAD_STATE_UNEXPECTED')
+        orphan = jobs.execute('SELECT count(*) FROM job_executions e LEFT JOIN jobs j ON j.id=e.job_id '
+                              'WHERE e.stopped_at IS NULL AND j.id IS NULL').fetchone()[0]
+        entries, issue_count, malformed_unattributed = [], 0, 0
+        for row in jobs.execute('SELECT id, kind, payload, result, owner_id FROM jobs ORDER BY id'):
+            def parse(value, optional=False):
+                if optional and value is None:
+                    return None, True
+                try:
+                    decoded = json.loads(value)
+                except (TypeError, ValueError, RecursionError):
+                    return None, False
+                return (decoded, True) if isinstance(decoded, dict) else (None, False)
+            payload, payload_ok = parse(row['payload'])
+            result, result_ok = parse(row['result'], True)
+            subjects = [doc.get('projectId') for doc in (payload, result) if doc and doc.get('projectId') is not None]
+            project_match = project_id in subjects
+            upload_match = bool(retired_pending and payload and payload.get('uploadId') == upload_id)
+            if not project_match and not upload_match:
+                if not payload_ok or not result_ok:
+                    malformed_unattributed += 1
+                continue
+            issues = []
+            if not payload_ok or not result_ok:
+                issues.append('JOB_DOCUMENT_INVALID')
+            if row['owner_id'] != owner:
+                issues.append('JOB_OWNER_MISMATCH')
+            if project_match and (not subjects or any(subject != project_id for subject in subjects)):
+                issues.append('JOB_PROJECT_REFERENCE_CONFLICT')
+            if upload_match and (row['kind'] != 'analyze' or (payload and payload.get('projectId') is not None)):
+                issues.append('UPLOAD_JOB_SCOPE_INVALID')
+            job_id = row['id']
+            valid_id = isinstance(job_id, str) and bool(re.fullmatch(r'[0-9a-f]{32}', job_id))
+            if not valid_id:
+                issues.append('JOB_ID_INVALID')
+            artifact = result.get('artifact') if result else None
+            if project_match and artifact is not None and (not valid_id or not isinstance(artifact, str) or
+                    not re.fullmatch(re.escape(job_id) + r'-[0-9a-f]{32}\.mp4', artifact)):
+                issues.append('JOB_ARTIFACT_INVALID')
+            unconfirmed = jobs.execute('SELECT count(*) FROM job_executions WHERE job_id=? AND stopped_at IS NULL',
+                                       (job_id,)).fetchone()[0]
+            if issues or unconfirmed:
+                issue_count += 1
+                if len(entries) < limit:
+                    scope = ('project_and_retired_upload' if project_match and upload_match else
+                             'project' if project_match else 'retired_upload')
+                    entries.append({'jobId': job_id if valid_id else None, 'scope': scope, 'issues': issues,
+                                    'unconfirmedExecutions': unconfirmed})
+        verify_expected(items, instance_id)
+    return {'status': 'review', 'projectId': project_id, 'projectIssues': project_issues,
+            'activeUploadReferences': active_references, 'retiredUploadPending': retired_pending,
+            'jobs': entries, 'affectedJobCount': issue_count, 'truncated': issue_count > len(entries),
+            'unattributedMalformedJobs': malformed_unattributed, 'unconfirmedOrphanExecutions': orphan,
+            'note': '只读跨库观察；空结果不证明任务安全、进程已退出或清理完成。'}
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if not stream.isatty() and hasattr(stream, 'reconfigure'):
@@ -102,6 +204,11 @@ def main() -> int:
     scoped = commands.add_parser('list-project', help='List candidate unconfirmed executions for a pending project')
     scoped.add_argument('projects_database', type=Path)
     scoped.add_argument('project_id')
+    diagnostic = commands.add_parser('diagnose-project', help='Inspect identifiable cleanup consistency issues without changing data')
+    diagnostic.add_argument('projects_database', type=Path)
+    diagnostic.add_argument('project_id')
+    diagnostic.add_argument('--uploads-db', type=Path, required=True)
+    diagnostic.add_argument('--limit', type=int, default=100)
     confirm = commands.add_parser('confirm-stopped', help='Record operator confirmation that an execution exited')
     confirm.add_argument('job_id')
     confirm.add_argument('token', nargs='?')
@@ -136,6 +243,16 @@ def main() -> int:
     if args.command == 'list-project':
         try:
             print(json.dumps(project_executions(args.database, args.projects_database, args.project_id, args.instance_id), ensure_ascii=False))
+            return 0
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            error = str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else 'OPERATION_FAILED'
+            print(json.dumps({'error': error}, ensure_ascii=False))
+            return 1
+    if args.command == 'diagnose-project':
+        try:
+            result = diagnose_project_consistency(args.database, args.projects_database, args.uploads_db,
+                                                  args.project_id, args.instance_id, args.limit)
+            print(json.dumps(result, ensure_ascii=False))
             return 0
         except (ValueError, sqlite3.Error, OSError) as exc:
             error = str(exc) if isinstance(exc, ValueError) and str(exc).isupper() else 'OPERATION_FAILED'

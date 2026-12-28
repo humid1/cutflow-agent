@@ -4,6 +4,8 @@
 
 For blocked local cleanup, the [recovery runbook](docs/cleanup-recovery-runbook.md) (Chinese) describes how to inspect unconfirmed executions and provide the confirmation token through standard input instead of command arguments.
 
+A project-scoped, read-only diagnostic can identify known cleanup consistency conflicts. It neither confirms process termination nor repairs or deletes data automatically.
+
 CutFlow helps creators find a continuous clip in a Chinese spoken video, review its transcript, edit captions and framing, and export a vertical video after previewing it. This is a **local development prototype**, not a production service. The [planning index](docs/README.md) links to the product documents and three review rounds (in Chinese).
 
 ## What works today
