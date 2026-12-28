@@ -398,7 +398,7 @@ def create_backup(target: Path, projects: Path, jobs: Path, uploads: Path, artif
             'unconfirmedExecutions': unconfirmed}
 
 
-def inspect_backup(target: Path, backup_id: str, manifest_sha256: str, instance_id: str) -> dict:
+def _inspect_backup_integrity(target: Path, backup_id: str, manifest_sha256: str, instance_id: str) -> dict:
     if not isinstance(backup_id, str) or not HEX32.fullmatch(backup_id):
         raise BackupError('BACKUP_EXPECTED_ID_REQUIRED')
     if not isinstance(instance_id, str) or not HEX32.fullmatch(instance_id):
@@ -481,9 +481,27 @@ def inspect_backup(target: Path, backup_id: str, manifest_sha256: str, instance_
     for path in (data / 'projects.sqlite', data / 'jobs.sqlite', data / 'uploads' / 'uploads.sqlite',
                  *([data / 'auth.sqlite'] if manifest['hasAuth'] else [])):
         _check_database(path)
+    return manifest
+
+
+def inspect_backup(target: Path, backup_id: str, manifest_sha256: str, instance_id: str) -> dict:
+    manifest = _inspect_backup_integrity(target, backup_id, manifest_sha256, instance_id)
+    data = target / 'data'
     if _validate_relationships(data, manifest['hasAuth']) != manifest['unconfirmedExecutions']:
         raise BackupError('BACKUP_CONTENT_MISMATCH')
     return manifest
+
+
+def diagnose_backup_job_ownership(target: Path, backup_id: str, manifest_sha256: str, instance_id: str,
+                                  confirm_offline: bool, limit: int = 50, after: str | None = None) -> dict:
+    if not confirm_offline:
+        raise BackupError('OFFLINE_CONFIRMATION_REQUIRED')
+    _inspect_backup_integrity(target, backup_id, manifest_sha256, instance_id)
+    data = target / 'data'
+    report = _diagnostic_page(data / 'projects.sqlite', data / 'jobs.sqlite', data / 'uploads', limit, after)
+    _inspect_backup_integrity(target, backup_id, manifest_sha256, instance_id)
+    report['note'] = '只读观察，不代表备份关系核验通过、可安全恢复或任务可用。'
+    return report
 
 
 def _stamp_recovery(items: list[tuple[str, str, Path]], backup_id: str, has_auth: bool) -> None:
@@ -762,6 +780,15 @@ def main() -> int:
     diagnose.add_argument('--confirm-no-auth', action='store_true')
     diagnose.add_argument('--limit', type=int, default=50)
     diagnose.add_argument('--after')
+    archived_diagnose = commands.add_parser('diagnose-backup-job-ownership',
+                                            help='Inspect job references in an existing backup without restoring it')
+    archived_diagnose.add_argument('backup', type=Path)
+    archived_diagnose.add_argument('--backup-id', required=True)
+    archived_diagnose.add_argument('--manifest-sha256', required=True)
+    archived_diagnose.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
+    archived_diagnose.add_argument('--confirm-offline', action='store_true')
+    archived_diagnose.add_argument('--limit', type=int, default=50)
+    archived_diagnose.add_argument('--after')
     for action in ('verify', 'restore'):
         sub = commands.add_parser(action, help='Verify a backup or restore it to a new directory')
         sub.add_argument('backup', type=Path)
@@ -798,6 +825,9 @@ def main() -> int:
             result = diagnose_job_ownership(args.projects, args.jobs, args.uploads, args.artifacts, args.auth,
                                             args.instance_id, args.recovery_id, args.confirm_offline,
                                             args.confirm_no_auth, args.limit, args.after)
+        elif args.action == 'diagnose-backup-job-ownership':
+            result = diagnose_backup_job_ownership(args.backup, args.backup_id, args.manifest_sha256,
+                                                   args.instance_id, args.confirm_offline, args.limit, args.after)
         elif args.action == 'verify':
             manifest = inspect_backup(args.backup, args.backup_id, args.manifest_sha256, args.instance_id)
             result = {'status': 'verified', 'backupId': manifest['backupId'], 'instanceId': manifest['instanceId'],

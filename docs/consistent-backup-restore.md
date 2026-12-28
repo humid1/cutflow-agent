@@ -49,6 +49,14 @@ SQLite 快照持续因锁而无法推进时会返回 `BACKUP_DATABASE_BUSY`，�
    .venv/Scripts/python workers/media/backup_admin.py verify $backup --backup-id $backupId --manifest-sha256 $manifestHash --instance-id $env:CUTFLOW_INSTANCE_ID
    ```
 
+   如果旧备份因 `BACKUP_JOB_OWNERSHIP_MISMATCH` 被拒绝，而原实例已不可用，可在持续停止所有可能改写该备份的程序后，只读定位备份内的问题：
+
+   ```powershell
+   .venv/Scripts/python workers/media/backup_admin.py diagnose-backup-job-ownership $backup --backup-id $backupId --manifest-sha256 $manifestHash --instance-id $env:CUTFLOW_INSTANCE_ID --confirm-offline --limit 50
+   ```
+
+   编号和摘要仍须来自独立可信记录。命令读取前后检查清单、文件、组件身份及数据库完整性，分页结果包含任务及目标编号，须保护报告；`nextAfter` 非空时用 `--after <nextAfter>` 继续。`OWNER_MISMATCH` 表示现存目标归属冲突，缺失或无法识别的引用需要人工判断。诊断不验证全部业务关系、不修改备份，也不允许恢复冲突备份；请从可信记录调查并寻找一致来源。没有独立锚点、备份未完成或文件不匹配时应保留现场，不要自行推导锚点。前后检查不能替代持续停写，也不能防御恶意并发修改。
+
 2. 恢复到尚不存在、且不在原实例数据目录中的新目录；工具拒绝覆盖现有目录及与备份目录重叠的目标，但无法自动知道所有原实例路径，需由操作者核对：
 
    ```powershell

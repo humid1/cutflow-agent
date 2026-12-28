@@ -378,6 +378,130 @@ backup_admin.diagnose_restored_job_ownership(Path(sys.argv[2]), *sys.argv[3:7], 
         self.assertIsNotNone(recovered_jobs.get(jobs[0], owner_a))
         self.assertIsNone(recovered_jobs.get(jobs[0], owner_b))
 
+    def test_archived_backup_job_diagnostics_keeps_restore_blocked(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        media = b'shared-media'
+        upload = self.uploads.create(len(media), hashlib.sha256(media).hexdigest(), owner_id=owner_a)
+        self.uploads.append(upload, 0, media, owner_id=owner_a)
+        self.uploads.finish(upload, owner_id=owner_a)
+        projects = [self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '隐私原话'}],
+                                         [], 45000, '', upload_id=upload, owner_id=owner_a) for _ in range(2)]
+        valid = [self.jobs.create('preview', {'projectId': project['id']}, owner_id=owner_a)
+                 for project in projects]
+        bad_project = self.jobs.create('preview', {'projectId': projects[0]['id'], 'secret': '私密字段'}, owner_id=owner_b)
+        bad_upload = self.jobs.create('analyze', {'uploadId': upload}, owner_id=owner_b)
+        with patch.object(backup_admin, '_validate_job_ownership'):
+            anchor = self.create('legacy-archive')
+        target = self.root / 'legacy-archive'
+        def source_snapshot():
+            result = []
+            for path in (self.projects.database, self.jobs.database, self.uploads.root / 'uploads.sqlite', self.auth.database):
+                with closing(sqlite3.connect(path)) as db:
+                    result.append(tuple(db.iterdump()))
+            return result
+        source_before = source_snapshot()
+        before = {p.relative_to(target).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                  for p in target.rglob('*') if p.is_file()}
+        command = [sys.executable, str(ROOT / 'workers/media/backup_admin.py'), 'diagnose-backup-job-ownership',
+                   str(target), '--backup-id', anchor['backupId'], '--manifest-sha256', anchor['manifestSha256'],
+                   '--instance-id', self.instance_id, '--confirm-offline', '--limit', '1']
+        def run(*extra):
+            proc = subprocess.run([*command, *extra], cwd=ROOT, capture_output=True, timeout=30)
+            return proc.returncode, json.loads(proc.stdout.decode('utf-8'))
+        code, first = run()
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first['status'], 'review')
+        self.assertEqual(first['items'][0]['issues'][0]['reason'], 'OWNER_MISMATCH')
+        self.assertIsNotNone(first['nextAfter'])
+        code, second = run('--after', first['nextAfter'])
+        self.assertEqual(code, 0, second)
+        self.assertIsNone(second['nextAfter'])
+        self.assertEqual(sorted([first['items'][0]['jobId'], second['items'][0]['jobId']]),
+                         sorted([bad_project, bad_upload]))
+        rendered = json.dumps([first, second], ensure_ascii=False)
+        for secret in (owner_a, owner_b, '私密字段', '隐私原话', str(target), *valid):
+            self.assertNotIn(secret, rendered)
+        self.assertEqual(before, {p.relative_to(target).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                                  for p in target.rglob('*') if p.is_file()})
+        with self.assertRaisesRegex(BackupError, 'BACKUP_JOB_OWNERSHIP_MISMATCH'):
+            self.inspect('legacy-archive', anchor)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_JOB_OWNERSHIP_MISMATCH'):
+            restore_backup(target, self.root / 'blocked-archive-restore', anchor['backupId'],
+                           anchor['manifestSha256'], self.instance_id, True)
+        self.assertFalse((self.root / 'blocked-archive-restore').exists())
+        for option, value in (('--backup-id', 'a' * 32), ('--instance-id', 'b' * 32),
+                              ('--manifest-sha256', 'c' * 64)):
+            self.assertNotEqual(run(option, value)[0], 0)
+        no_confirmation = subprocess.run([x for x in command if x != '--confirm-offline'], cwd=ROOT,
+                                         capture_output=True, timeout=30)
+        self.assertEqual(json.loads(no_confirmation.stdout.decode('utf-8'))['error'], 'OFFLINE_CONFIRMATION_REQUIRED')
+        sentinel = target / BACKUP_SENTINEL
+        sentinel.write_text('incomplete', encoding='ascii')
+        self.assertEqual(run()[1]['error'], 'BACKUP_INCOMPLETE')
+        sentinel.unlink()
+        file = target / 'data' / 'jobs.sqlite'
+        original = file.read_bytes()
+        file.rename(target / 'jobs.missing')
+        self.assertEqual(run()[1]['error'], 'BACKUP_CONTENT_MISMATCH')
+        (target / 'jobs.missing').rename(file)
+        file.write_bytes(original + b'corrupt')
+        self.assertEqual(run()[1]['error'], 'BACKUP_CONTENT_MISMATCH')
+        file.write_bytes(original)
+        page = backup_admin._diagnostic_page
+        def change_during_read(*args):
+            report = page(*args)
+            (target / 'data' / 'artifacts' / 'late').write_text('changed', encoding='utf-8')
+            return report
+        with patch.object(backup_admin, '_diagnostic_page', side_effect=change_during_read):
+            with self.assertRaisesRegex(BackupError, 'BACKUP_CONTENT_MISMATCH'):
+                backup_admin.diagnose_backup_job_ownership(target, anchor['backupId'], anchor['manifestSha256'],
+                                                           self.instance_id, True)
+        (target / 'data' / 'artifacts' / 'late').unlink()
+        script = '''import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import backup_admin
+backup_admin._diagnostic_page = lambda *args: os._exit(71)
+backup_admin.diagnose_backup_job_ownership(Path(sys.argv[2]), *sys.argv[3:6], True)
+'''
+        crashed = subprocess.run([sys.executable, '-c', script, str(ROOT / 'workers/media'), str(target),
+                                  anchor['backupId'], anchor['manifestSha256'], self.instance_id],
+                                 cwd=ROOT, capture_output=True, timeout=30)
+        self.assertEqual(crashed.returncode, 71, crashed.stderr)
+        self.assertEqual(run()[0], 0)
+        self.assertEqual(before, {p.relative_to(target).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                                  for p in target.rglob('*') if p.is_file()})
+        self.assertEqual(source_snapshot(), source_before)
+        with self.jobs.connect() as db:
+            db.executemany('UPDATE jobs SET owner_id=? WHERE id=?', [(owner_a, bad_project), (owner_a, bad_upload)])
+        corrected = self.create('archive-source-corrected')
+        self.restore('archive-source-corrected', 'archive-recovered', corrected)
+        restored_jobs = LocalJobs(self.root / 'archive-recovered' / 'jobs.sqlite')
+        self.assertIsNotNone(restored_jobs.get(bad_project, owner_a))
+        self.assertIsNone(restored_jobs.get(bad_project, owner_b))
+
+    def test_archived_diagnostics_supports_restored_source_and_no_auth(self):
+        first = self.create('diagnostic-origin')
+        recovery = self.restore('diagnostic-origin', 'diagnostic-origin-restored', first)
+        source = self.root / 'diagnostic-origin-restored'
+        later = create_backup(self.root / 'diagnostic-from-restored', source / 'projects.sqlite', source / 'jobs.sqlite',
+                              source / 'uploads', source / 'artifacts', source / 'auth.sqlite', self.instance_id,
+                              recovery['recoveryId'], True)
+        report = backup_admin.diagnose_backup_job_ownership(self.root / 'diagnostic-from-restored', later['backupId'],
+                                                            later['manifestSha256'], self.instance_id, True)
+        self.assertEqual(report['items'], [])
+        root = self.root / 'diagnostic-archive-no-auth'
+        root.mkdir()
+        artifacts = root / 'artifacts'
+        artifacts.mkdir()
+        projects, jobs, uploads = LocalRevisions(root / 'projects.sqlite'), LocalJobs(root / 'jobs.sqlite'), LocalUploads(root / 'uploads')
+        instance = bind(components(projects.database, jobs.database, uploads.root, artifacts))
+        snapshot = create_backup(self.root / 'diagnostic-no-auth-archive', projects.database, jobs.database,
+                                 uploads.root, artifacts, None, instance, None, True, confirm_no_auth=True)
+        result = backup_admin.diagnose_backup_job_ownership(self.root / 'diagnostic-no-auth-archive', snapshot['backupId'],
+                                                            snapshot['manifestSha256'], instance, True)
+        self.assertEqual(result['items'], [])
+
     def test_two_backups_detect_mixed_files_and_restored_generations(self):
         (self.artifacts / 'context.txt').write_text('version one', encoding='utf-8')
         first = self.create('first')
