@@ -533,11 +533,16 @@ function rememberUnsavedInput() {
   try { localStorage.setItem(recentActivityKey, JSON.stringify({ type: hasInput ? 'draft' : 'empty' })) } catch { /* Storage may be disabled. */ }
 }
 
+function hasUnsavedIntent() {
+  return !!localProject.value && editingIntent.value &&
+    (intentTopic.value !== topic.value || intentKeyword.value !== keyword.value || intentDuration.value !== duration.value)
+}
+
 function warnBeforeUnload(event: BeforeUnloadEvent) {
   const unsaved = localProject.value
     ? (!!firstId.value && (!localProject.value.hasCurrentRevision || savedEditVersion !== editVersion || selectedRange.value.outsideEdits > 0))
     : !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value)
-  if (unsaved || uploadBusy.value || !!pendingCreate || !!pendingSave || !!pendingRestore || !!pendingIntent ||
+  if (unsaved || hasUnsavedIntent() || uploadBusy.value || !!pendingCreate || !!pendingSave || !!pendingRestore || !!pendingIntent ||
       !!pendingAnalysis || !!pendingPreview || !!pendingExport || pendingRetries.size > 0 || projectRequestRecovery.value.length > 0) {
     event.preventDefault()
     event.returnValue = ''
@@ -1077,6 +1082,11 @@ function beginIntentEdit() {
   intentDuration.value = pending?.targetSec ?? duration.value
   intentMessage.value = pending ? '上次更新结果未知，请重试原请求。' : ''
   editingIntent.value = true
+}
+
+function closeIntentEdit() {
+  if (hasUnsavedIntent() && !window.confirm('收起后未提交的目标修改将丢失，继续吗？')) return
+  editingIntent.value = false
 }
 
 async function updateProjectIntent() {
@@ -2230,9 +2240,9 @@ async function submit() {
       <form @submit.prevent="submit"><label for="topic">短片主题</label><input id="topic" v-model="topic" :readonly="!!localProject" maxlength="200" placeholder="例如：窗边布光" required>
       <div class="row"><div><label for="duration">目标时长</label><select id="duration" v-model.number="duration" :disabled="!!localProject"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="keyword">必须保留的原话 <small>选填</small></label><input id="keyword" v-model="keyword" :readonly="!!localProject" maxlength="200" placeholder="例如：阴天"></div></div>
       <label v-if="rerankConfigured" class="consent"><input v-model="useLocalModel" type="checkbox" :disabled="busy || analysisBusy || saving">允许本机模型服务重排候选</label><p v-if="rerankConfigured" class="hint">启用后会向本机模型服务发送候选原文及上下文；请先确认该服务没有转发到外部。后台执行器也须配置同一模型。</p>
-      <button v-if="localProject && !editingIntent" type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="beginIntentEdit">更改项目目标</button><div v-if="localProject && editingIntent" class="intent-editor"><p class="hint">更新后可复用原片与转写，需要重新选择片段并保存。</p><label for="intent-topic">新主题</label><input id="intent-topic" v-model="intentTopic" maxlength="200"><div class="row"><div><label for="intent-duration">新目标时长</label><select id="intent-duration" v-model.number="intentDuration"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="intent-keyword">新必含原话</label><input id="intent-keyword" v-model="intentKeyword" maxlength="200"></div></div><p v-if="intentMessage" class="warning" role="status">{{ intentMessage }}</p><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="updateProjectIntent">确认更新目标</button> <button type="button" class="secondary" :disabled="saving" @click="editingIntent = false">收起</button></div>
+      <button v-if="localProject && !editingIntent" type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="beginIntentEdit">更改项目目标</button><div v-if="localProject && editingIntent" class="intent-editor"><p class="hint">更新后可复用原片与转写，需要重新选择片段并保存。</p><label for="intent-topic">新主题</label><input id="intent-topic" v-model="intentTopic" :disabled="saving" maxlength="200"><div class="row"><div><label for="intent-duration">新目标时长</label><select id="intent-duration" v-model.number="intentDuration" :disabled="saving"><option :value="30">约 30 秒</option><option :value="45">约 45 秒</option><option :value="60">约 60 秒</option></select></div><div><label for="intent-keyword">新必含原话</label><input id="intent-keyword" v-model="intentKeyword" :disabled="saving" maxlength="200"></div></div><p v-if="intentMessage" class="warning" role="status">{{ intentMessage }}</p><button type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="updateProjectIntent">确认更新目标</button> <button type="button" class="secondary" :disabled="saving" @click="closeIntentEdit">收起</button></div>
       <button v-if="uploadedId" type="button" class="secondary" :disabled="analysisBusy || saving" @click="startAnalysis">自动转写并找片段</button><label for="job-id">恢复分析任务 <small>输入任务编号</small></label><div class="row"><input id="job-id" v-model="restoreJobId" placeholder="任务编号"><button type="button" class="secondary" @click="restoreAnalysis">读取任务</button></div><p v-if="analysisJob" class="hint">任务编号 {{ analysisJob }} · 请保留编号以便恢复</p><p v-if="analysisState" class="hint" role="status">{{ analysisState }}</p><div v-if="analysisJob"><button type="button" class="secondary" @click="pollAnalysis(analysisJob, analysisGeneration, analysisInputSnapshot, recoveringJob)">刷新任务状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy" @click="cancelAnalysis">取消任务</button> <button v-if="['FAILED', 'CANCELLED'].includes(analysisJobStatus)" type="button" class="secondary" :disabled="analysisBusy || saving" @click="retryAnalysis">{{ analysisBusy ? '提交中…' : '重试分析' }}</button> <button v-if="recoveredAnalysis" type="button" class="secondary" :disabled="analysisBusy || saving || uploadBusy || previewBusy || exportBusy || previewCancelBusy || exportCancelBusy" @click="applyRecoveredAnalysis">载入任务结果</button></div>
-      <p v-if="analysisWarning" class="warning" role="status">{{ analysisWarning }}</p><label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><textarea id="transcript" v-model="transcript" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
+      <p v-if="analysisWarning" class="warning" role="status">{{ analysisWarning }}</p><label for="transcript">逐句转写</label><p class="hint">每行一句，时间单位为秒。例如 0-15 阴天的窗边布光很柔和。</p><p v-if="hasUnsavedIntent()" class="hint">请先提交或放弃目标修改，再修改转写。</p><textarea id="transcript" v-model="transcript" :readonly="hasUnsavedIntent()" rows="8" placeholder="0-15 阴天的窗边布光很柔和。&#10;15.5-30 让侧光照进来。&#10;30.5-45 最后检查鼻影。" required></textarea>
       <p v-if="error" class="error" role="alert">{{ error }}</p><button class="primary" :disabled="busy">{{ busy ? '正在查找…' : '查找候选片段' }} <span aria-hidden="true">↗</span></button></form>
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p class="hint" role="status" aria-atomic="true">{{ searchStatus }}</p><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>

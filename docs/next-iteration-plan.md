@@ -75,6 +75,8 @@ H5 的 API 请求现绑定页面预期账号，服务端在执行处理器前拒
 
 人工确认已退出且租约已过期的运行任务现可继续列举其他执行并进行一致性备份；异常记录、恢复锁与账号隔离仍有保护。见 [实施计划](confirmed-execution-backup-plan.md) 和 [三轮审计](audits/37-confirmed-execution-backup.md)。
 
+H5 未提交的项目目标编辑现有离开与收起提示，项目操作进行时禁止目标输入；验证和浏览器限制见 [实施计划](h5-intent-edit-safety-plan.md) 和 [三轮审计](audits/38-h5-intent-edit-safety.md)。
+
 ## 建议先做的一个完整功能批次
 
 本批已完成验收 CLI 编码修复与**渲染版本升级和字幕交付一致性**的本机验证，执行内容包括：

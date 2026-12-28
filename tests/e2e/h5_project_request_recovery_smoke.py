@@ -184,6 +184,36 @@ def main() -> int:
                 check_and_dismiss('还原版本', '生成第 3 版')
 
                 page.get_by_role('button', name='更改项目目标').click()
+                def unload_blocked():
+                    return page.evaluate("() => { const event = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(event); return event.defaultPrevented }")
+                assert not unload_blocked(), 'unchanged intent should not block leaving'
+                original_topic = page.locator('#intent-topic').input_value()
+                original_keyword = page.locator('#intent-keyword').input_value()
+                original_duration = page.locator('#intent-duration').input_value()
+                page.locator('#intent-keyword').fill('新的必含词')
+                assert unload_blocked(), 'changed keyword must warn before leaving'
+                page.locator('#intent-keyword').fill(original_keyword)
+                page.locator('#intent-duration').select_option('60' if original_duration != '60' else '30')
+                assert unload_blocked(), 'changed duration must warn before leaving'
+                page.locator('#intent-duration').select_option(original_duration)
+                assert not unload_blocked(), 'reverted intent should not block leaving'
+                page.locator('#intent-topic').fill('尚未提交的目标')
+                assert unload_blocked(), 'changed intent must warn before leaving'
+                expect(page.locator('#transcript')).to_have_attribute('readonly', '')
+                accept_dialog[0] = False
+                with page.expect_event('dialog') as reload_dialog:
+                    page.evaluate('window.location.reload()')
+                assert reload_dialog.value.type == 'beforeunload'
+                expect(page.locator('#intent-topic')).to_have_value('尚未提交的目标')
+                close = page.get_by_role('button', name='收起', exact=True)
+                close.click()
+                expect(close).to_be_focused()
+                expect(page.locator('#intent-topic')).to_have_value('尚未提交的目标')
+                accept_dialog[0] = True
+                close.click()
+                expect(page.locator('#transcript')).not_to_have_attribute('readonly', '')
+                page.get_by_role('button', name='更改项目目标').click()
+                expect(page.locator('#intent-topic')).to_have_value(original_topic)
                 page.locator('#intent-topic').fill('新的恢复目标')
                 intent_pattern = f'**/api/local/projects/{project_id}/intent'
                 captured, handler = lose_after_commit(intent_pattern, 200)
@@ -193,6 +223,28 @@ def main() -> int:
                 assert captured[0]['intentId'] != intent
                 reload_page()
                 check_and_dismiss('更新目标', '该请求已提交')
+
+                # A committed but delayed response must not overwrite a later edit.
+                page.get_by_role('button', name='更改项目目标').click()
+                page.locator('#intent-topic').fill('延迟响应目标')
+                page.evaluate('''() => {
+                  const original = window.fetch;
+                  window.fetch = async (input, init) => {
+                    const response = await original(input, init);
+                    if (String(input).endsWith('/intent') && init?.method === 'POST') {
+                      await new Promise(resolve => { window.__releaseIntentResponse = resolve; });
+                    }
+                    return response;
+                  };
+                }''')
+                page.get_by_role('button', name='确认更新目标').click()
+                page.wait_for_function('typeof window.__releaseIntentResponse === "function"')
+                expect(page.locator('#intent-topic')).to_be_disabled()
+                expect(page.locator('#intent-keyword')).to_be_disabled()
+                expect(page.locator('#intent-duration')).to_be_disabled()
+                page.evaluate('window.__releaseIntentResponse()')
+                page.get_by_text('已读取当前项目目标', exact=False).wait_for(timeout=15000)
+                expect(page.locator('#topic')).to_have_value('延迟响应目标')
 
                 # No server commit: unknown remains unknown and is not replayed.
                 page.get_by_text('当前目标尚无保存版本', exact=False).wait_for(timeout=15000)
@@ -277,7 +329,7 @@ def main() -> int:
                 stop_test_process(process)
             for stream in logs:
                 stream.close()
-    print(json.dumps({'ok': True, 'checks': ['keyboard_selection_and_status', 'create', 'save', 'restore', 'intent', 'unknown_not_replayed',
+    print(json.dumps({'ok': True, 'checks': ['keyboard_selection_and_status', 'create', 'save', 'restore', 'intent_edit_safety', 'intent', 'unknown_not_replayed',
                                               'same_account_relogin', 'logout_isolation', 'storage_denied',
                                               'unreadable_record_not_overwritten']}, ensure_ascii=False))
     return 0
