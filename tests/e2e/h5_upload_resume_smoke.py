@@ -305,6 +305,26 @@ def main() -> int:
                 submit()
                 page.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
                 assert uploads.status(bad_id, account_a)['state'] == 'COMPLETE'
+
+                missing_data = variants[1].read_bytes()
+                missing_key = 'missing-prefix-test'
+                missing_id = uploads.create(len(missing_data), hashlib.sha256(missing_data).hexdigest(), missing_key, account_a)
+                uploads.append(missing_id, 0, missing_data[:1024], account_a)
+                missing_path = uploads._path(missing_id)
+                missing_path.unlink()
+                page.evaluate('([key, value]) => localStorage.setItem(key, value)',
+                              [scoped(account_a, variants[1]), json.dumps({'key': missing_key, 'id': missing_id})])
+                choose(variants[1])
+                with page.expect_response(lambda response: response.url.endswith('/' + missing_id) and
+                                          response.request.method == 'PATCH', timeout=30000) as missing_response:
+                    submit()
+                assert missing_response.value.status == 409 and missing_response.value.json()['detail']['code'] == 'DATA_MISSING'
+                page.get_by_text('上传文件缺失或截短，请停止续传并联系本机管理员核查。', exact=False).wait_for(timeout=30000)
+                assert not missing_path.exists() and record(scoped(account_a, variants[1]))['id'] == missing_id
+                missing_path.write_bytes(missing_data[:1024])
+                submit()
+                page.get_by_text('素材已上传并通过格式检查。', exact=False).wait_for(timeout=30000)
+                assert uploads.status(missing_id, account_a)['state'] == 'COMPLETE'
                 assert not errors, errors
                 context.close()
 
@@ -505,7 +525,7 @@ def main() -> int:
                 stop_test_process(process)
             for stream in logs:
                 stream.close()
-    print(json.dumps({'ok': True, 'checks': ['prefix_integrity_preserves_data', 'two_accounts_resume', 'same_name_different_bytes',
+    print(json.dumps({'ok': True, 'checks': ['missing_prefix_preserves_evidence', 'prefix_integrity_preserves_data', 'two_accounts_resume', 'same_name_different_bytes',
             'cross_tab_record_update', 'shared_record_removed_after_completion', 'legacy_owned_id', 'legacy_key_only',
             'old_api_digest_missing', 'storage_denied', 'deep_link_without_storage',
             'quota_failure', 'storage_read_failure', 'storage_read_fails_after_write', 'malformed_create_and_offset',

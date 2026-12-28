@@ -1491,6 +1491,8 @@ async function uploadVideo() {
       if (!response.ok) {
         if (response.status === 409) {
           const detail = await response.json().catch(() => null)
+          if (detail?.detail?.code === 'DATA_MISSING')
+            throw new Error('上传文件缺失或截短，请停止续传并联系本机管理员核查。会话到期后仍会清理。')
           if (detail?.detail?.code === 'PREFIX_CORRUPT' || detail?.detail?.code === 'INTEGRITY_STATE_INVALID')
             throw new Error('上传前缀或校验记录异常，请停止续传并联系本机管理员核查。会话到期后仍会清理。')
           if (detail?.detail?.code === 'OFFSET_CONFLICT' || detail?.detail?.code === 'UPLOAD_CLOSED') {

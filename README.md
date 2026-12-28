@@ -58,6 +58,8 @@ $env:CUTFLOW_INSTANCE_ID = $created.instanceId
 
 新上传的已提交前缀带分段完整性证据，备份与恢复时会检查；旧版已有前缀无法追认，命令结果会统计未核验数量和字节。上传内容或证据异常时页面保留临时文件供核查，但会话到期后的清理仍会执行。升级前须停止旧版 API 和执行器，不能混跑。
 
+上传文件缺失或损坏时，停写后可用 `backup_admin.py diagnose-upload-integrity` 只读定位源实例问题；续传不会重建缺失的已提交文件。命令和隐私边界见恢复指引。
+
 恢复目录尚在待核验锁定状态时，可使用独立恢复回执通过 `diagnose-restored-job-ownership` 只读诊断；该命令不会解锁，需持续停写并保护报告中的编号。
 
 旧备份若因任务归属冲突而无法恢复，可凭独立备份锚点使用 `diagnose-backup-job-ownership` 只读定位；诊断不允许恢复冲突备份。

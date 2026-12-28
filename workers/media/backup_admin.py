@@ -235,6 +235,103 @@ def _verify_upload_prefix(db, path: Path, upload_id: str, offset: int, has_integ
     return metadata['legacy_prefix']
 
 
+def diagnose_upload_integrity(projects: Path, jobs: Path, uploads: Path, artifacts: Path, auth: Path | None,
+                              instance_id: str | None, recovery_id: str | None, confirm_offline: bool,
+                              confirm_no_auth: bool = False, limit: int = 50, after: str | None = None) -> dict:
+    if not confirm_offline:
+        raise BackupError('OFFLINE_CONFIRMATION_REQUIRED')
+    if auth is None and not confirm_no_auth:
+        raise BackupError('BACKUP_AUTH_CONFIGURATION_UNCONFIRMED')
+    if (type(limit) is not int or not 1 <= limit <= 200 or
+            (after is not None and (not isinstance(after, str) or not HEX32.fullmatch(after)))):
+        raise BackupError('DIAGNOSTIC_PAGE_INVALID')
+    items = components(projects, jobs, uploads, artifacts, auth)
+    verify_expected(items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
+    with ExitStack() as stack:
+        def read_db(path):
+            db = stack.enter_context(closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)))
+            db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            return db
+        project_db, upload_db = read_db(projects), read_db(uploads / 'uploads.sqlite')
+        tables = {row[0] for row in upload_db.execute("SELECT name FROM sqlite_master WHERE type='table' AND "
+                                                       "name IN ('upload_integrity','upload_integrity_segments')")}
+        schema = 'current' if len(tables) == 2 else 'legacy' if not tables else 'incomplete'
+        if schema == 'current':
+            required = {'upload_integrity': {'upload_id', 'legacy_prefix'},
+                        'upload_integrity_segments': {'upload_id', 'start_offset', 'end_offset', 'sha256'}}
+            if any(not columns <= {row['name'] for row in upload_db.execute(f'PRAGMA table_info({table})')}
+                   for table, columns in required.items()):
+                schema = 'invalid'
+        query = ('SELECT id, state, size, offset, digest, expires_at, unixepoch() AS now FROM uploads')
+        rows = (upload_db.execute(query + ' ORDER BY id') if after is None else
+                upload_db.execute(query + ' WHERE id>? ORDER BY id', (after,)))
+        entries, next_after = [], None
+        for row in rows:
+            upload_id = row['id']
+            if not isinstance(upload_id, str) or not HEX32.fullmatch(upload_id):
+                raise BackupError('DIAGNOSTIC_UPLOAD_ID_INVALID')
+            if row['state'] == 'DISCARDING' or project_db.execute(
+                    'SELECT 1 FROM retiring_uploads WHERE upload_id=?', (upload_id,)).fetchone():
+                continue
+            if row['state'] == 'OPEN' and type(row['expires_at']) is int and row['expires_at'] <= row['now']:
+                continue
+            issues = []
+            size, offset, state = row['size'], row['offset'], row['state']
+            if (state not in ('OPEN', 'COMPLETE') or type(size) is not int or size <= 0
+                    or type(offset) is not int or not 0 <= offset <= size
+                    or type(row['expires_at']) is not int or not isinstance(row['digest'], str)
+                    or not HEX64.fullmatch(row['digest']) or (state == 'COMPLETE' and offset != size)):
+                issues.append('METADATA_INVALID')
+            else:
+                path = uploads / (upload_id + '.bin')
+                try:
+                    if _linked(path):
+                        issues.append('FILE_INVALID')
+                    elif not path.exists():
+                        if offset or state == 'COMPLETE':
+                            issues.append('FILE_MISSING')
+                    elif not path.is_file():
+                        issues.append('FILE_INVALID')
+                    else:
+                        length = path.stat().st_size
+                        if length < offset:
+                            issues.append('FILE_TRUNCATED')
+                        elif length > size or (offset == size and length != size):
+                            issues.append('FILE_OVERSIZED')
+                        elif length > offset:
+                            issues.append('UNCOMMITTED_SUFFIX')
+                    if not any(reason in issues for reason in ('FILE_INVALID', 'FILE_MISSING', 'FILE_TRUNCATED', 'FILE_OVERSIZED')):
+                        if state == 'OPEN':
+                            if schema in ('incomplete', 'invalid'):
+                                issues.append('EVIDENCE_SCHEMA_INCOMPLETE' if schema == 'incomplete' else 'EVIDENCE_SCHEMA_INVALID')
+                            else:
+                                try:
+                                    unknown = _verify_upload_prefix(upload_db, path, upload_id, offset, schema == 'current')
+                                    if unknown and offset < size:
+                                        issues.append('LEGACY_PREFIX_UNVERIFIED')
+                                except BackupError:
+                                    issues.append('PREFIX_EVIDENCE_INVALID')
+                        if offset == size and _digest(path) != (size, row['digest']):
+                            issues.append('FULL_DIGEST_MISMATCH')
+                except OSError:
+                    issues.append('FILE_UNAVAILABLE')
+            if not issues:
+                continue
+            if len(entries) == limit:
+                next_after = entries[-1]['uploadId']
+                break
+            entry = {'uploadId': upload_id, 'issues': issues}
+            if state in ('OPEN', 'COMPLETE'):
+                entry['state'] = state
+            if type(size) is int and size > 0 and type(offset) is int and 0 <= offset <= size:
+                entry.update(size=size, offset=offset)
+            entries.append(entry)
+        verify_expected(items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
+    return {'status': 'review', 'integritySchema': schema, 'items': entries, 'nextAfter': next_after,
+            'note': '只读跨库观察；跳过过期、放弃和回收中上传，不证明完整性或清理完成。'}
+
+
 def _validate_relationships(data: Path, has_auth: bool, prefix_stats: dict | None = None) -> int:
     """Check usable uploads and account owners; pending cleanup may be partial."""
     with ExitStack() as stack:
@@ -835,6 +932,18 @@ def main() -> int:
     diagnose.add_argument('--confirm-no-auth', action='store_true')
     diagnose.add_argument('--limit', type=int, default=50)
     diagnose.add_argument('--after')
+    upload_diagnose = commands.add_parser('diagnose-upload-integrity', help='Inspect upload data offline without changing it')
+    upload_diagnose.add_argument('--projects', type=Path, required=True)
+    upload_diagnose.add_argument('--jobs', type=Path, required=True)
+    upload_diagnose.add_argument('--uploads', type=Path, required=True)
+    upload_diagnose.add_argument('--artifacts', type=Path, required=True)
+    upload_diagnose.add_argument('--auth', type=Path)
+    upload_diagnose.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
+    upload_diagnose.add_argument('--recovery-id', default=os.getenv('CUTFLOW_RECOVERY_ID'))
+    upload_diagnose.add_argument('--confirm-offline', action='store_true')
+    upload_diagnose.add_argument('--confirm-no-auth', action='store_true')
+    upload_diagnose.add_argument('--limit', type=int, default=50)
+    upload_diagnose.add_argument('--after')
     archived_diagnose = commands.add_parser('diagnose-backup-job-ownership',
                                             help='Inspect job references in an existing backup without restoring it')
     archived_diagnose.add_argument('backup', type=Path)
@@ -880,6 +989,10 @@ def main() -> int:
             result = diagnose_job_ownership(args.projects, args.jobs, args.uploads, args.artifacts, args.auth,
                                             args.instance_id, args.recovery_id, args.confirm_offline,
                                             args.confirm_no_auth, args.limit, args.after)
+        elif args.action == 'diagnose-upload-integrity':
+            result = diagnose_upload_integrity(args.projects, args.jobs, args.uploads, args.artifacts, args.auth,
+                                               args.instance_id, args.recovery_id, args.confirm_offline,
+                                               args.confirm_no_auth, args.limit, args.after)
         elif args.action == 'diagnose-backup-job-ownership':
             result = diagnose_backup_job_ownership(args.backup, args.backup_id, args.manifest_sha256,
                                                    args.instance_id, args.confirm_offline, args.limit, args.after)

@@ -58,6 +58,8 @@ After stopping writers, `backup_admin.py diagnose-job-ownership` provides a pagi
 
 Newly committed upload prefixes have segment integrity evidence checked during backup and recovery. Prefixes already present before migration remain unverified, with counts and bytes reported by the commands. The page retains temporary files for investigation if upload integrity fails, but normal session expiry cleanup still applies. Stop older API and worker processes before upgrading; mixed-version writers are unsupported.
 
+After stopping writers, `backup_admin.py diagnose-upload-integrity` can locate source-instance upload faults without changing data. Resuming a missing committed file no longer creates an empty replacement. See the recovery guide for scope and privacy limits.
+
 For a recovery directory still locked pending verification, `diagnose-restored-job-ownership` uses independently recorded recovery receipt values to inspect job references without unlocking it. Keep writers stopped and protect the identifiers in its report.
 
 For an older backup refused due to job ownership conflicts, `diagnose-backup-job-ownership` uses independently recorded backup anchors to inspect references without modifying or restoring the archive.

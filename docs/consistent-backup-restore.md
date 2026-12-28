@@ -37,6 +37,14 @@ SQLite 快照持续因锁而无法推进时会返回 `BACKUP_DATABASE_BUSY`，�
 
 旧版本已有的部分前缀没有独立分段证据。升级迁移会记录该未知前缀的长度，只为升级后的新写入建立证据，不将旧字节追认为已验证。`create`、`verify`、`restore`、`verify-restored` 的结果中，`unverifiedPrefixUploads` 和 `unverifiedPrefixBytes` 表示仍可用的未完成上传中无法核验的旧前缀数量和字节；为零也不代表备份的其他内容全部可信。历史备份缺少证据表时同样按未知计算；若偏移已达到文件大小且整文件摘要通过，则该文件的完整内容已核对。结果是按当前数据重新计算的观察，不写入原有备份清单。上传完成仍需核对整文件摘要。升级前必须停止旧版 API 和执行器，不能混跑；旧版写入不会维护新证据。分段摘要不防止能同时修改数据库与文件的本机攻击者，也不证明断电持久化。
 
+如果上传文件或证据异常，停止 API、执行器及其他写入者后，可对**源实例**进行只读定位：
+
+```powershell
+.venv/Scripts/python workers/media/backup_admin.py diagnose-upload-integrity --projects (Join-Path $work 'projects.sqlite') --jobs (Join-Path $work 'jobs.sqlite') --uploads (Join-Path $work 'uploads') --artifacts (Join-Path $work 'artifacts') --auth (Join-Path $work 'auth.sqlite') --confirm-offline --limit 50
+```
+
+命令使用独立记录的 `CUTFLOW_INSTANCE_ID`；恢复实例还需 `CUTFLOW_RECOVERY_ID`，无认证实例省略 `--auth` 并明确加 `--confirm-no-auth`。报告中的 `integritySchema` 区分当前、旧版、缺表和所需列不完整；问题包括文件缺失、截短或过大、分段证据异常、完整摘要不符及旧前缀未知。`UNCOMMITTED_SUFFIX` 可能是异常退出后可安全截除的尾部，不代表已提交前缀损坏；应结合其他问题和可信记录判断。输出仅含上传编号、状态、有效大小、偏移和固定问题类别，不含账号、摘要、原文或路径，但编号与大小仍需保护。`nextAfter` 非空时用 `--after <nextAfter>` 继续，并保持整个分页期间停写。诊断跳过过期、放弃和回收中的上传，不代表已清理或跨库一致；不适用于带恢复锁的目录或直接读取历史备份。定位后须核实可信素材，修复源实例并在新目录重备份，不能靠改写偏移或摘要使检查通过。
+
 这些检查也用于核验旧备份；旧工具生成但缺少可用上传文件或文件损坏的备份会被拒绝恢复。出现此情况应寻找完整备份或可信原素材，不能通过删除保护标记绕过检查。
 
 主动放弃但尚未完成清理的上传会标记为 `DISCARDING`：文件可以仍存在，也可以已经删除。备份允许这两种状态；恢复核验完成后，执行器会继续重试清理，不能把该上传作为可续传素材使用。升级到支持该状态的版本前必须停止旧版 API 和执行器；旧版不认识这一状态，不能与新版混跑。旧版曾在删除文件后异常退出而残留的 `OPEN` 记录没有放弃意图，仍须人工核实，工具不能自动将其当作已放弃。

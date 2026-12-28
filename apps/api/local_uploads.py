@@ -197,7 +197,16 @@ class LocalUploads:
                 raise UploadError('INTEGRITY_STATE_INVALID')
             merge = bool(last and offset - last['start_offset'] + len(chunk) <= INTEGRITY_MERGE_BYTES)
             # A crash may leave uncommitted bytes on disk; discard them before retry.
-            with path.open('r+b' if path.exists() else 'w+b') as file:
+            try:
+                file = path.open('r+b')
+            except FileNotFoundError:
+                if offset:
+                    raise UploadError('DATA_MISSING') from None
+                try:
+                    file = path.open('x+b')
+                except FileExistsError:
+                    file = path.open('r+b')
+            with file:
                 file.seek(0, os.SEEK_END)
                 if file.tell() < offset:
                     raise UploadError('DATA_MISSING')

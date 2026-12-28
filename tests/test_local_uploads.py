@@ -73,6 +73,20 @@ class LocalUploadsTest(unittest.TestCase):
             reopened.append(self.upload, 5, self.data[5:])
         self.assertEqual(reopened.status(self.upload)['offset'], 5)
 
+    def test_missing_and_truncated_files_are_not_recreated_or_modified(self):
+        self.store.append(self.upload, 0, self.data[:5])
+        path = self.store._path(self.upload)
+        path.unlink()
+        with self.assertRaisesRegex(module.UploadError, 'DATA_MISSING'):
+            self.store.append(self.upload, 5, self.data[5:])
+        self.assertFalse(path.exists())
+        self.assertEqual(self.store.status(self.upload)['offset'], 5)
+        path.write_bytes(self.data[:3])
+        with self.assertRaisesRegex(module.UploadError, 'DATA_MISSING'):
+            self.store.append(self.upload, 5, self.data[5:])
+        self.assertEqual(path.read_bytes(), self.data[:3])
+        self.assertEqual(self.store.status(self.upload)['offset'], 5)
+
     def test_corrupt_large_last_segment_is_checked_before_a_large_append(self):
         data = b'a' * 80000 + b'b' * 80000
         upload = self.store.create(len(data), hashlib.sha256(data).hexdigest())

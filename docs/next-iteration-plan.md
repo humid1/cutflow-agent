@@ -63,6 +63,8 @@ H5 的 API 请求现绑定页面预期账号，服务端在执行处理器前拒
 
 新上传的已提交前缀现记录分段证据，备份和恢复核验可发现同长度损坏；旧前缀仍单独计为未知。迁移、中断和旧版混跑限制见 [前缀完整性计划](upload-prefix-integrity-plan.md) 和 [三轮审计](audits/31-upload-prefix-integrity.md)。
 
+上传文件缺失时续传不再重建空文件，管理员可在停写后分页只读定位源实例的素材完整性故障。适用范围、恢复和隐私限制见 [上传诊断计划](upload-integrity-diagnostics-plan.md) 与 [三轮审计](audits/32-upload-integrity-diagnostics.md)。
+
 ## 建议先做的一个完整功能批次
 
 本批已完成验收 CLI 编码修复与**渲染版本升级和字幕交付一致性**的本机验证，执行内容包括：

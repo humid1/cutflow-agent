@@ -950,6 +950,165 @@ backup_admin.diagnose_backup_job_ownership(Path(sys.argv[2]), *sys.argv[3:6], Tr
         file.write_bytes(data)
         self.assertEqual(recovered.finish(upload, owner_id=owner_a).read_bytes(), data)
 
+    def test_upload_integrity_diagnostic_cli_locates_faults_without_mutation(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        data = b'private-upload-for-diagnostics'
+        digest = hashlib.sha256(data).hexdigest()
+        def partial(owner):
+            upload = self.uploads.create(len(data), digest, owner_id=owner)
+            self.uploads.append(upload, 0, data[:5], owner_id=owner)
+            return upload
+        missing, truncated, corrupt, legacy, suffix, healthy, expired, discarded, retiring, oversized, directory, metadata = [
+            partial(owner_a if i % 2 == 0 else owner_b) for i in range(12)]
+        self.uploads._path(missing).unlink()
+        self.uploads._path(truncated).write_bytes(data[:3])
+        self.uploads._path(corrupt).write_bytes(b'X' + data[1:5])
+        self.uploads._path(oversized).write_bytes(data + b'extra')
+        self.uploads._path(directory).unlink()
+        self.uploads._path(directory).mkdir()
+        with self.uploads._path(suffix).open('ab') as out:
+            out.write(data[5:7])
+        with self.uploads.connect() as db:
+            db.execute('DELETE FROM upload_integrity_segments WHERE upload_id=?', (legacy,))
+            db.execute('UPDATE upload_integrity SET legacy_prefix=5 WHERE upload_id=?', (legacy,))
+            db.execute('UPDATE uploads SET expires_at=0 WHERE id=?', (expired,))
+            db.execute("UPDATE uploads SET state='DISCARDING' WHERE id=?", (discarded,))
+            db.execute('UPDATE uploads SET offset=size+1 WHERE id=?', (metadata,))
+        with self.projects.connect() as db:
+            db.execute('INSERT INTO retiring_uploads (upload_id, retired_at) VALUES (?,unixepoch())', (retiring,))
+        self.uploads._path(expired).unlink()
+        self.uploads._path(discarded).unlink()
+        self.uploads._path(retiring).unlink()
+        completed = self.uploads.create(len(data), digest, owner_id=owner_b)
+        self.uploads.append(completed, 0, data, owner_id=owner_b)
+        self.uploads.finish(completed, owner_id=owner_b).write_bytes(b'X' + data[1:])
+        def snapshot():
+            values = []
+            for path in (self.projects.database, self.jobs.database, self.uploads.db, self.auth.database):
+                with closing(sqlite3.connect(path)) as db:
+                    values.append(tuple(db.iterdump()))
+            values.append({path.name: path.read_bytes() if path.is_file() else '<directory>'
+                           for path in self.uploads.root.glob('*.bin')})
+            return values
+        before = snapshot()
+        command = [sys.executable, str(ROOT / 'workers/media/backup_admin.py'), 'diagnose-upload-integrity',
+                   '--projects', str(self.projects.database), '--jobs', str(self.jobs.database),
+                   '--uploads', str(self.uploads.root), '--artifacts', str(self.artifacts), '--auth', str(self.auth.database),
+                   '--instance-id', self.instance_id, '--confirm-offline', '--limit', '2']
+        def run(*extra):
+            proc = subprocess.run([*command, *extra], cwd=ROOT, capture_output=True, timeout=30)
+            return proc.returncode, json.loads(proc.stdout.decode('utf-8'))
+        records, cursor = [], None
+        while True:
+            code, report = run(*(['--after', cursor] if cursor else []))
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report['integritySchema'], 'current')
+            records.extend(report['items'])
+            cursor = report['nextAfter']
+            if cursor is None:
+                break
+        self.assertEqual([item['uploadId'] for item in records],
+                         sorted([missing, truncated, corrupt, legacy, suffix, completed, oversized, directory, metadata]))
+        reasons = {item['uploadId']: item['issues'] for item in records}
+        self.assertEqual(reasons[missing], ['FILE_MISSING'])
+        self.assertEqual(reasons[truncated], ['FILE_TRUNCATED'])
+        self.assertEqual(reasons[corrupt], ['PREFIX_EVIDENCE_INVALID'])
+        self.assertEqual(reasons[legacy], ['LEGACY_PREFIX_UNVERIFIED'])
+        self.assertEqual(reasons[suffix], ['UNCOMMITTED_SUFFIX'])
+        self.assertEqual(reasons[completed], ['FULL_DIGEST_MISMATCH'])
+        self.assertEqual(reasons[oversized], ['FILE_OVERSIZED'])
+        self.assertEqual(reasons[directory], ['FILE_INVALID'])
+        self.assertEqual(reasons[metadata], ['METADATA_INVALID'])
+        for skipped in (healthy, expired, discarded, retiring):
+            self.assertNotIn(skipped, reasons)
+        output = json.dumps(records, ensure_ascii=False)
+        for secret in (owner_a, owner_b, digest, data.decode(), str(self.live)):
+            self.assertNotIn(secret, output)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(run('--instance-id', 'e' * 32)[1]['error'], 'INSTANCE_CHANGED')
+        self.assertEqual(run('--after', 'invalid')[1]['error'], 'DIAGNOSTIC_PAGE_INVALID')
+        without_confirm = subprocess.run([x for x in command if x != '--confirm-offline'], cwd=ROOT,
+                                         capture_output=True, timeout=30)
+        self.assertEqual(json.loads(without_confirm.stdout.decode('utf-8'))['error'], 'OFFLINE_CONFIRMATION_REQUIRED')
+        for upload in (missing, truncated, corrupt):
+            self.uploads._path(upload).write_bytes(data[:5])
+        self.uploads._path(oversized).write_bytes(data[:5])
+        self.uploads._path(directory).rmdir()
+        self.uploads._path(directory).write_bytes(data[:5])
+        with self.uploads.connect() as db:
+            db.execute('UPDATE uploads SET offset=5 WHERE id=?', (metadata,))
+        self.uploads._path(completed).write_bytes(data)
+        anchor = self.create('upload-diagnostic-repaired')
+        self.assertEqual(anchor['unverifiedPrefixBytes'], 5)
+        target = self.root / 'upload-diagnostic-restored'
+        result = self.restore('upload-diagnostic-repaired', 'upload-diagnostic-restored', anchor)
+        self.assertEqual(result['unverifiedPrefixBytes'], 5)
+        restored = LocalUploads(target / 'uploads')
+        with self.assertRaisesRegex(UploadError, 'NOT_FOUND'):
+            restored.status(missing, owner_b)
+        restored.append(missing, 5, data[5:], owner_id=owner_a)
+        self.assertEqual(restored.finish(missing, owner_id=owner_a).read_bytes(), data)
+
+    def test_upload_diagnostic_reports_legacy_and_incomplete_schema(self):
+        data = b'legacy-partial'
+        upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())
+        self.uploads.append(upload, 0, data[:4])
+        with self.uploads.connect() as db:
+            db.execute('DROP TABLE upload_integrity_segments')
+            db.execute('DROP TABLE upload_integrity')
+        args = (self.projects.database, self.jobs.database, self.uploads.root, self.artifacts,
+                self.auth.database, self.instance_id, None, True)
+        result = backup_admin.diagnose_upload_integrity(*args)
+        self.assertEqual(result['integritySchema'], 'legacy')
+        self.assertEqual(result['items'][0]['issues'], ['LEGACY_PREFIX_UNVERIFIED'])
+        with self.uploads.connect() as db:
+            db.execute('CREATE TABLE upload_integrity (upload_id TEXT PRIMARY KEY, legacy_prefix INTEGER)')
+        result = backup_admin.diagnose_upload_integrity(*args)
+        self.assertEqual(result['integritySchema'], 'incomplete')
+        self.assertEqual(result['items'][0]['issues'], ['EVIDENCE_SCHEMA_INCOMPLETE'])
+        with self.uploads.connect() as db:
+            db.execute('CREATE TABLE upload_integrity_segments (upload_id TEXT PRIMARY KEY)')
+        result = backup_admin.diagnose_upload_integrity(*args)
+        self.assertEqual(result['integritySchema'], 'invalid')
+        self.assertEqual(result['items'][0]['issues'], ['EVIDENCE_SCHEMA_INVALID'])
+
+    def test_upload_diagnostic_respects_recovery_identity_and_no_auth_confirmation(self):
+        anchor = self.create('upload-diagnostic-source')
+        result = self.restore('upload-diagnostic-source', 'upload-diagnostic-batch', anchor)
+        root = self.root / 'upload-diagnostic-batch'
+        args = (root / 'projects.sqlite', root / 'jobs.sqlite', root / 'uploads', root / 'artifacts',
+                root / 'auth.sqlite', self.instance_id)
+        with self.assertRaises(InstanceError):
+            backup_admin.diagnose_upload_integrity(*args, None, True)
+        with self.assertRaises(InstanceError):
+            backup_admin.diagnose_upload_integrity(*args, 'f' * 32, True)
+        report = backup_admin.diagnose_upload_integrity(*args, result['recoveryId'], True)
+        self.assertEqual(report['items'], [])
+        with self.assertRaises(InstanceError):
+            backup_admin.diagnose_upload_integrity(*args[:4], None, self.instance_id,
+                                                   result['recoveryId'], True, confirm_no_auth=True)
+        legacy = self.root / 'upload-diagnostic-no-auth'
+        legacy.mkdir()
+        artifacts = legacy / 'artifacts'
+        artifacts.mkdir()
+        projects = LocalRevisions(legacy / 'projects.sqlite')
+        jobs = LocalJobs(legacy / 'jobs.sqlite')
+        uploads = LocalUploads(legacy / 'uploads')
+        instance = bind(components(projects.database, jobs.database, uploads.root, artifacts))
+        no_auth = (projects.database, jobs.database, uploads.root, artifacts, None, instance, None, True)
+        with self.assertRaisesRegex(BackupError, 'BACKUP_AUTH_CONFIGURATION_UNCONFIRMED'):
+            backup_admin.diagnose_upload_integrity(*no_auth)
+        self.assertEqual(backup_admin.diagnose_upload_integrity(*no_auth, confirm_no_auth=True)['items'], [])
+
+    def test_upload_diagnostic_rejects_invalid_identifier_without_echo(self):
+        with closing(sqlite3.connect(self.uploads.db)) as db:
+            db.execute("INSERT INTO uploads (id,size,digest,offset,state,expires_at) VALUES (?,1,?,0,'OPEN',unixepoch()+1000)",
+                       ('sensitive-invalid-id', 'a' * 64))
+            db.commit()
+        with self.assertRaisesRegex(BackupError, '^DIAGNOSTIC_UPLOAD_ID_INVALID$'):
+            backup_admin.diagnose_upload_integrity(self.projects.database, self.jobs.database, self.uploads.root,
+                                                   self.artifacts, self.auth.database, self.instance_id, None, True)
+
     def test_preexisting_backup_with_broken_unattached_upload_cannot_be_restored(self):
         data = b'unattached-old-backup'
         upload = self.uploads.create(len(data), hashlib.sha256(data).hexdigest())

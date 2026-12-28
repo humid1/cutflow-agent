@@ -121,6 +121,23 @@ class OwnedApiTest(unittest.TestCase):
             self.assertIsNone(db.execute('SELECT 1 FROM upload_integrity WHERE upload_id=?', (upload,)).fetchone())
             self.assertIsNone(db.execute('SELECT 1 FROM upload_integrity_segments WHERE upload_id=?', (upload,)).fetchone())
 
+    def test_missing_upload_is_not_recreated_by_resume(self):
+        data = b'private-upload-bytes'
+        upload = self.client_a.post('/api/local/uploads', headers={'Idempotency-Key': 'missing-test'},
+                                    json={'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}).json()['id']
+        url = f'/api/local/uploads/{upload}'
+        headers = {'Upload-Offset': '0', 'Content-Type': 'application/octet-stream'}
+        self.assertEqual(self.client_a.patch(url, headers=headers, content=data[:5]).status_code, 200)
+        path = api.app.state.uploads._path(upload)
+        path.unlink()
+        headers['Upload-Offset'] = '5'
+        self.assertEqual(self.client_b.patch(url, headers=headers, content=data[5:]).status_code, 404)
+        result = self.client_a.patch(url, headers=headers, content=data[5:])
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.json()['detail']['code'], 'DATA_MISSING')
+        self.assertFalse(path.exists())
+        self.assertEqual(self.client_a.get(url).json()['offset'], 5)
+
     def test_opt_in_upload_coordination_is_account_scoped_and_preserves_legacy(self):
         data = b'shared-progress'
         body = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'joinExisting': True}
