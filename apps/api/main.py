@@ -504,6 +504,17 @@ def list_local_projects(http_request: Request, limit: int = Query(default=20, ge
     return revision_store().list_projects(limit, offset, owner_of(http_request))
 
 
+@app.get('/api/local/project-request-status')
+def get_project_request_status(http_request: Request, response: Response, kind: str, projectId: str | None = None,
+                               idempotency_key: str = Header(min_length=1, max_length=128)):
+    try:
+        result = revision_store().request_outcome(kind, idempotency_key, projectId, owner_of(http_request))
+    except ValueError:
+        raise HTTPException(status_code=422, detail={'code': 'INVALID_REQUEST'}) from None
+    response.headers['Cache-Control'] = 'no-store'
+    return {'state': 'committed', **result} if result is not None else {'state': 'unknown'}
+
+
 @app.get('/api/local/deletions')
 def list_local_deletions(http_request: Request, limit: int = Query(default=20, ge=1, le=100)):
     revisions = revision_store()

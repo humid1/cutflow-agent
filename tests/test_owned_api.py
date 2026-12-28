@@ -230,6 +230,61 @@ class OwnedApiTest(unittest.TestCase):
             self.assertEqual(client.get('/api/local/projects', headers={'X-Cutflow-Expected-Account': 'local'}).status_code, 200)
             self.assertEqual(client.get('/api/local/projects').status_code, 200)
             self.assertEqual(client.get('/api/local/session', headers={'X-Cutflow-Expected-Account': self.a}).status_code, 200)
+
+    def test_project_request_status_is_owner_scoped_and_never_reports_uncommitted_work(self):
+        def outcome(client, kind, key, project_id=None):
+            params = {'kind': kind}
+            if project_id is not None:
+                params['projectId'] = project_id
+            response = client.get('/api/local/project-request-status', params=params, headers={'Idempotency-Key': key})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+        self.assertEqual(outcome(self.client_a, 'create', 'recover-create'), {'state': 'unknown'})
+        project = self.create_project(self.client_a, 'recover-create')
+        project_id = project['id']
+        self.assertEqual(outcome(self.client_a, 'create', 'recover-create'),
+                         {'state': 'committed', 'projectId': project_id})
+        self.assertEqual(outcome(self.client_b, 'create', 'recover-create'), {'state': 'unknown'})
+        body = {'intentId': project['intentId'], 'baseRevision': 0, 'firstSentenceId': 's1',
+                'lastSentenceId': 's1', 'layout': 'contain', 'captionOverrides': []}
+        saved = self.client_a.post(f'/api/local/projects/{project_id}/revisions',
+                                   headers={'Idempotency-Key': 'recover-save'}, json=body)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(outcome(self.client_a, 'save', 'recover-save', project_id),
+                         {'state': 'committed', 'projectId': project_id, 'revision': 1})
+        self.assertEqual(outcome(self.client_a, 'restore', 'recover-save', project_id), {'state': 'unknown'})
+        self.assertEqual(outcome(self.client_b, 'save', 'recover-save', project_id), {'state': 'unknown'})
+        restored = self.client_a.post(f'/api/local/projects/{project_id}/revisions/restore',
+            headers={'Idempotency-Key': 'recover-restore'},
+            json={'intentId': project['intentId'], 'baseRevision': 1, 'targetRevision': 1})
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(outcome(self.client_a, 'restore', 'recover-restore', project_id)['revision'], 2)
+        self.assertEqual(outcome(self.client_a, 'save', 'recover-restore', project_id), {'state': 'unknown'})
+        intent = self.client_a.post(f'/api/local/projects/{project_id}/intent',
+            headers={'Idempotency-Key': 'recover-intent'}, json={'baseIntentId': project['intentId'],
+                'topic': '新目标', 'targetSec': 45, 'requiredKeyword': ''})
+        self.assertEqual(intent.status_code, 200, intent.text)
+        self.assertEqual(outcome(self.client_a, 'intent', 'recover-intent', project_id),
+                         {'state': 'committed', 'projectId': project_id, 'intentId': intent.json()['intentId']})
+        # Historical results are reported without returning transcripts or edits.
+        self.assertEqual(outcome(self.client_a, 'save', 'recover-save', project_id)['revision'], 1)
+        self.assertEqual(self.client_a.delete(f'/api/local/projects/{project_id}',
+                         headers={'X-Cutflow-Confirm': 'delete'}).status_code, 202)
+        self.assertEqual(outcome(self.client_a, 'create', 'recover-create'), {'state': 'unknown'})
+        self.assertEqual(outcome(self.client_a, 'save', 'recover-save', project_id), {'state': 'unknown'})
+        expiring = self.create_project(self.client_a, 'recover-expiring')
+        with api.app.state.revisions.connect() as db:
+            db.execute('UPDATE projects SET expires_at=unixepoch()-1 WHERE id=?', (expiring['id'],))
+        self.assertEqual(outcome(self.client_a, 'create', 'recover-expiring'), {'state': 'unknown'})
+        self.assertEqual(TestClient(api.app).get('/api/local/project-request-status', params={'kind': 'create'},
+                         headers={'Idempotency-Key': 'recover-create'}).status_code, 401)
+
+    def test_project_request_status_rejects_invalid_parameters(self):
+        for params in ({'kind': 'create', 'projectId': 'a' * 32}, {'kind': 'save'},
+                       {'kind': 'save', 'projectId': '../other'}, {'kind': 'other'}):
+            result = self.client_a.get('/api/local/project-request-status', params=params,
+                                       headers={'Idempotency-Key': 'key'})
+            self.assertEqual(result.status_code, 422)
     def test_unauthenticated_and_invalid_invitation_are_rejected(self):
         anonymous = TestClient(api.app, headers={'X-Cutflow-Login': '1'})
         self.assertEqual(anonymous.get('/api/local/projects').status_code, 401)

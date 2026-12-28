@@ -187,6 +187,57 @@ class LocalRevisions:
         with self.connect() as db:
             return db.execute('SELECT 1 FROM projects WHERE id=? AND owner_id=?', (project_id, owner_id)).fetchone() is not None
 
+    def request_outcome(self, kind: str, request_key: str, project_id: str | None,
+                        owner_id: str | None = None) -> dict | None:
+        """Read a committed request mapping without exposing the request or its content."""
+        require_owner_or_legacy(owner_id)
+        if (kind not in ('create', 'save', 'restore', 'intent') or not isinstance(request_key, str)
+                or not request_key.strip() or len(request_key) > 128 or '\x00' in request_key):
+            raise ValueError('Invalid request')
+        if (kind == 'create' and project_id is not None) or (kind != 'create' and not valid_owner(project_id)):
+            raise ValueError('Invalid request')
+        with self.connect() as db:
+            db.execute('BEGIN')
+            if kind == 'create':
+                key = scoped_key(request_key, owner_id, 'project-request')
+                record = db.execute('SELECT project_id FROM project_requests WHERE request_key=?', (key,)).fetchone()
+                if record is None:
+                    return None
+                project_id = record['project_id']
+                if not valid_owner(project_id):
+                    return None
+            project = db.execute('SELECT owner_id, lifecycle_state, expiry_enabled, expires_at, '
+                                 'unixepoch() AS now FROM projects WHERE id=?', (project_id,)).fetchone()
+            if not self._live(project) or project['owner_id'] != owner_id:
+                return None
+            result = {'projectId': project_id}
+            if kind == 'intent':
+                record = db.execute('SELECT intent_id FROM intent_requests WHERE project_id=? AND request_key=?',
+                                    (project_id, request_key)).fetchone()
+                if record is None or not valid_owner(record['intent_id']):
+                    return None
+                result['intentId'] = record['intent_id']
+            elif kind in ('save', 'restore'):
+                record = db.execute('SELECT r.revision, r.document FROM revision_requests q JOIN revisions r '
+                                    'ON r.project_id=q.project_id AND r.revision=q.revision '
+                                    'WHERE q.project_id=? AND q.request_key=?', (project_id, request_key)).fetchone()
+                if record is None or type(record['revision']) is not int or record['revision'] <= 0:
+                    return None
+                try:
+                    document = json.loads(record['document'])
+                except (TypeError, ValueError):
+                    return None
+                if (not isinstance(document, dict) or type(document.get('revision')) is not int
+                        or document['revision'] != record['revision']
+                        or not valid_owner(document.get('intentId'))
+                        or (('restoredFromRevision' in document) != (kind == 'restore'))):
+                    return None
+                if kind == 'restore' and (type(document['restoredFromRevision']) is not int
+                                          or not 0 < document['restoredFromRevision'] < record['revision']):
+                    return None
+                result['revision'] = record['revision']
+            return result
+
     def change_intent(self, project_id: str, base_intent: str, keyword: str,
                       topic: str | None = None, target_sec: int | None = None,
                       request_key: str | None = None, owner_id: str | None = None) -> str:

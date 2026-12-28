@@ -6,6 +6,7 @@ import sys
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'apps/api'))
@@ -42,6 +43,28 @@ class LocalRevisionsTest(unittest.TestCase):
         self.assertEqual(created, repeated)
         self.assertIsInstance(created['expiresAt'], int)
         self.assertEqual(created['expiresAt'], self.store.get_project(created['id'])['expiresAt'])
+
+    def test_request_outcome_does_not_treat_uncommitted_mapping_as_complete(self):
+        project_id = self.project['id']
+        with closing(sqlite3.connect(self.store.database, timeout=10)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            writer.execute('INSERT INTO project_requests VALUES (?,?,?,?)',
+                           ('in-flight', 'hash', project_id, self.project['intentId']))
+            self.assertIsNone(self.store.request_outcome('create', 'in-flight', None))
+            writer.commit()
+        self.assertEqual(self.store.request_outcome('create', 'in-flight', None), {'projectId': project_id})
+
+    def test_request_outcome_does_not_claim_success_for_corrupt_revision(self):
+        project = self.project
+        self.store.save(project['id'], project['intentId'], 0, 's1', 's1', [], 'contain', request_key='saved')
+        self.assertEqual(self.store.request_outcome('save', 'saved', project['id'])['revision'], 1)
+        with self.store.connect() as db:
+            db.execute('UPDATE revisions SET document=? WHERE project_id=? AND revision=1', ('{bad', project['id']))
+        self.assertIsNone(self.store.request_outcome('save', 'saved', project['id']))
+        with self.store.connect() as db:
+            db.execute('UPDATE revisions SET document=? WHERE project_id=? AND revision=1',
+                       ('{"revision":true,"intentId":"' + project['intentId'] + '"}', project['id']))
+        self.assertIsNone(self.store.request_outcome('save', 'saved', project['id']))
 
     def test_changed_intent_invalidates_old_writer(self):
         new_intent = self.store.change_intent(self.project['id'], self.project['intentId'], '晴天')

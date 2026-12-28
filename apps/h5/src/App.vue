@@ -177,6 +177,140 @@ const authMessage = ref('')
 const sessionReady = ref(false)
 const sessionChecking = ref(false)
 const sessionMessage = ref('')
+type ProjectRequestKind = 'create' | 'save' | 'restore' | 'intent'
+type ProjectRequestRecovery = { kind: ProjectRequestKind; key: string; projectId?: string }
+const projectRequestLabels: Record<ProjectRequestKind, string> = {
+  create: '创建项目', save: '保存片段', restore: '还原版本', intent: '更新目标'
+}
+const projectRequestRecovery = ref<ProjectRequestRecovery[]>([])
+const projectRequestStorageWarning = ref('')
+const projectRequestResults = ref<Record<string, { message: string; projectId?: string }>>({})
+const projectRequestChecking = ref('')
+const projectRequestStoragePrefix = 'cutflow.pending-project-requests.v1:'
+let projectRequestStorageReadable = true
+
+function recoveryStorageKey(identity = sessionIdentity): string | null {
+  return typeof identity === 'string' ? projectRequestStoragePrefix + identity : null
+}
+function recoveryEntryId(entry: ProjectRequestRecovery): string {
+  return `${entry.kind}:${entry.projectId || ''}:${entry.key}`
+}
+function loadProjectRequestRecovery() {
+  projectRequestRecovery.value = []
+  projectRequestResults.value = {}
+  projectRequestStorageReadable = true
+  const key = recoveryStorageKey()
+  if (!key) return
+  try {
+    const raw = sessionStorage.getItem(key)
+    if (!raw) return
+    const records: unknown = JSON.parse(raw)
+    if (!Array.isArray(records) || records.length > 50) throw new Error('Invalid records')
+    const valid = records.every((entry: unknown) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+      const value = entry as ProjectRequestRecovery
+      return Object.keys(value).every(field => ['kind', 'key', 'projectId'].includes(field)) &&
+        ['create', 'save', 'restore', 'intent'].includes(value.kind) &&
+        typeof value.key === 'string' && /^[a-zA-Z0-9-]{1,128}$/.test(value.key) &&
+        (value.kind === 'create' ? value.projectId === undefined :
+          typeof value.projectId === 'string' && /^[a-f0-9]{32}$/.test(value.projectId))
+    })
+    if (!valid) throw new Error('Invalid records')
+    projectRequestRecovery.value = records as ProjectRequestRecovery[]
+  } catch {
+    projectRequestStorageReadable = false
+    projectRequestStorageWarning.value = '无法读取本标签页的请求恢复线索；刷新后请通过项目列表核对。'
+  }
+}
+function persistProjectRequestRecovery() {
+  const key = recoveryStorageKey()
+  if (!key) return
+  if (!projectRequestStorageReadable) {
+    projectRequestStorageWarning.value = '无法读取本标签页的请求恢复线索；刷新后请通过项目列表核对。'
+    return
+  }
+  try {
+    if (projectRequestRecovery.value.length) sessionStorage.setItem(key, JSON.stringify(projectRequestRecovery.value))
+    else sessionStorage.removeItem(key)
+    projectRequestStorageWarning.value = ''
+  } catch {
+    projectRequestStorageWarning.value = '无法保存请求恢复线索；刷新后请通过项目列表核对。'
+  }
+}
+function rememberProjectRequest(kind: ProjectRequestKind, key: string, projectId?: string) {
+  const entry: ProjectRequestRecovery = projectId ? { kind, key, projectId } : { kind, key }
+  const id = recoveryEntryId(entry)
+  if (projectRequestRecovery.value.some(item => recoveryEntryId(item) === id)) return
+  if (projectRequestRecovery.value.length >= 50) {
+    projectRequestStorageWarning.value = '请求恢复线索已达上限；新请求刷新后请通过项目列表核对。'
+    return
+  }
+  projectRequestRecovery.value = [...projectRequestRecovery.value, entry]
+  persistProjectRequestRecovery()
+}
+function forgetProjectRequest(entry: ProjectRequestRecovery) {
+  const id = recoveryEntryId(entry)
+  projectRequestRecovery.value = projectRequestRecovery.value.filter(item => recoveryEntryId(item) !== id)
+  const remaining = { ...projectRequestResults.value }
+  delete remaining[id]
+  projectRequestResults.value = remaining
+  persistProjectRequestRecovery()
+}
+function clearProjectRequestRecovery(keepIdentity?: string) {
+  projectRequestRecovery.value = []
+  projectRequestResults.value = {}
+  try {
+    const keep = keepIdentity ? recoveryStorageKey(keepIdentity) : null
+    for (let index = sessionStorage.length - 1; index >= 0; index--) {
+      const key = sessionStorage.key(index)
+      if (key?.startsWith(projectRequestStoragePrefix) && key !== keep) sessionStorage.removeItem(key)
+    }
+  } catch { /* Inaccessible browser storage cannot be cleaned by this page. */ }
+}
+async function checkProjectRequest(entry: ProjectRequestRecovery) {
+  const id = recoveryEntryId(entry)
+  if (projectRequestChecking.value) return
+  projectRequestChecking.value = id
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 10000)
+  try {
+    const params = new URLSearchParams({ kind: entry.kind })
+    if (entry.projectId) params.set('projectId', entry.projectId)
+    const response = await apiFetch(`/api/local/project-request-status?${params}`, {
+      headers: { 'Idempotency-Key': entry.key }, cache: 'no-store', signal: controller.signal
+    })
+    if (!response.ok) throw new Error('查询失败，请检查本地服务后重试。')
+    const result = await response.json()
+    if (result?.state === 'unknown') {
+      projectRequestResults.value = { ...projectRequestResults.value, [id]: {
+        message: '暂未查到已提交记录；请求可能仍在处理、已删除、已过期或不可访问，请稍后重查。'
+      } }
+    } else if (result?.state === 'committed' && typeof result.projectId === 'string' &&
+               /^[a-f0-9]{32}$/.test(result.projectId) && (!entry.projectId || result.projectId === entry.projectId) &&
+               (entry.kind !== 'save' && entry.kind !== 'restore' || Number.isSafeInteger(result.revision) && result.revision > 0) &&
+               (entry.kind !== 'intent' || typeof result.intentId === 'string' && /^[a-f0-9]{32}$/.test(result.intentId))) {
+      const version = entry.kind === 'save' || entry.kind === 'restore' ? `，生成第 ${result.revision} 版` : ''
+      projectRequestResults.value = { ...projectRequestResults.value, [id]: {
+        message: `该请求已提交${version}。项目可能已发生后续变化，可读取当前项目核对。`, projectId: result.projectId
+      } }
+    } else throw new Error('查询结果格式异常，请稍后重试。')
+  } catch {
+    projectRequestResults.value = { ...projectRequestResults.value, [id]: { message: '查询失败，请检查本地服务后重试。' } }
+  } finally { window.clearTimeout(timeout); projectRequestChecking.value = '' }
+}
+function dismissProjectRequest(entry: ProjectRequestRecovery) {
+  if (!window.confirm('移除后将无法用这条线索查询；请求仍可能已经提交。继续吗？')) return
+  forgetProjectRequest(entry)
+}
+function openRecoveredProject(entry: ProjectRequestRecovery) {
+  const id = projectRequestResults.value[recoveryEntryId(entry)]?.projectId
+  if (id) openProject(id)
+}
+function hasOtherProjectRequest(kind: ProjectRequestKind, key?: string, projectId?: string): boolean {
+  return projectRequestRecovery.value.some(entry =>
+    (projectId ? entry.projectId === projectId : entry.kind === 'create') &&
+    !(entry.kind === kind && entry.key === key))
+}
 
 function csrfToken() {
   const match = document.cookie.match(/(?:^|; )cutflow_csrf=([^;]+)/)
@@ -248,6 +382,7 @@ async function initializeSession() {
   sessionMessage.value = ''
   try {
     if (!(await checkSession())) return
+    loadProjectRequestRecovery()
     sessionReady.value = true
     if (!authRequired.value || authenticated.value) await startWorkspace()
   } finally { sessionChecking.value = false }
@@ -316,9 +451,10 @@ function syncDeepLink(projectId?: string, analysisId?: string) {
   } catch { /* URL synchronization is optional. */ }
 }
 
-function reloadAfterExternalSessionChange() {
+function reloadAfterExternalSessionChange(preserveRecovery = false) {
   if (sessionReloading) return
   sessionReloading = true
+  if (!preserveRecovery) clearProjectRequestRecovery()
   clearRecentSessionReferences()
   window.removeEventListener('beforeunload', warnBeforeUnload)
   window.location.reload()
@@ -329,11 +465,12 @@ function onSessionStorageChange(event: StorageEvent) {
 }
 
 function onPageShow(event: PageTransitionEvent) {
-  if (event.persisted) reloadAfterExternalSessionChange()
+  if (event.persisted) reloadAfterExternalSessionChange(true)
 }
 
-function reloadForSessionChange() {
+function reloadForSessionChange(keepRecoveryAccount?: string) {
   sessionReloading = true
+  clearProjectRequestRecovery(keepRecoveryAccount)
   clearRecentSessionReferences()
   try { localStorage.setItem(sessionChangeKey, crypto.randomUUID()) } catch { /* BroadcastChannel is an alternate signal. */ }
   try { sessionChannel?.postMessage('changed') } catch { /* Storage event is an alternate signal. */ }
@@ -350,8 +487,10 @@ async function submitInvitation() {
       headers: { 'Content-Type': 'application/json', 'X-Cutflow-Login': '1' }, body: JSON.stringify({ invitation: invitation.value.trim() }) })
     if (response.status === 429) throw new Error('登录尝试过多，请稍后再试。')
     if (!response.ok) throw new Error('邀请码无效、已使用或已过期。')
+    const result = await response.json().catch(() => null)
+    const account = typeof result?.accountId === 'string' && /^[a-f0-9]{32}$/.test(result.accountId) ? result.accountId : undefined
     invitation.value = ''
-    reloadForSessionChange()
+    reloadForSessionChange(account)
   } catch (e) {
     authMessage.value = e instanceof TypeError ? '无法连接本地服务。' : (e as Error).message
   } finally { authBusy.value = false }
@@ -396,7 +535,7 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
     ? (!!firstId.value && (!localProject.value.hasCurrentRevision || savedEditVersion !== editVersion || selectedRange.value.outsideEdits > 0))
     : !!(topic.value || keyword.value || duration.value !== 45 || transcript.value || selectedFile.value)
   if (unsaved || uploadBusy.value || !!pendingCreate || !!pendingSave || !!pendingRestore || !!pendingIntent ||
-      !!pendingAnalysis || !!pendingPreview || !!pendingExport || pendingRetries.size > 0) {
+      !!pendingAnalysis || !!pendingPreview || !!pendingExport || pendingRetries.size > 0 || projectRequestRecovery.value.length > 0) {
     event.preventDefault()
     event.returnValue = ''
   }
@@ -546,6 +685,8 @@ async function loadDeletions() {
 }
 
 function forgetDeletedProject(id: string, inputSnapshot: number, editSnapshot: number, wasCurrent: boolean, sourceAtStart: string) {
+  projectRequestRecovery.value = projectRequestRecovery.value.filter(entry => entry.projectId !== id)
+  persistProjectRequestRecovery()
   if (localProject.value?.id === id) {
     const unchanged = inputSnapshot === inputVersion && editSnapshot === editVersion
     localProject.value = null
@@ -781,6 +922,9 @@ async function restoreHistory() {
   const project = localProject.value
   const target = selectedHistory.value
   if (!project || !target || saving.value || uploadBusy.value || analysisBusy.value) return
+  if (hasOtherProjectRequest('restore', pendingRestore?.key, project.id)) {
+    historyMessage.value = '该项目仍有未确认的操作，请先核对或移除线索。'; return
+  }
   if (pendingSave || pendingIntent?.projectId === project.id) { historyMessage.value = '上次请求结果未知，请先重试原请求。'; return }
   const body = JSON.stringify({ intentId: project.intentId, baseRevision: project.revision, targetRevision: target })
   if (pendingRestore) {
@@ -792,6 +936,8 @@ async function restoreHistory() {
   }
   if (!window.confirm(`将第 ${target} 版还原为新版本？当前未保存修改会被替换。`)) return
   pendingRestore ??= { projectId: project.id, key: crypto.randomUUID(), body }
+  const recovery: ProjectRequestRecovery = { kind: 'restore', key: pendingRestore.key, projectId: project.id }
+  rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)
   const inputSnapshot = inputVersion
   const editSnapshot = editVersion
   const analysisSnapshot = analysisGeneration
@@ -808,6 +954,7 @@ async function restoreHistory() {
     }
     if (!Number.isSafeInteger(result.revision) || result.revision <= 0) throw new Error('还原结果未知，请保持原项目并重试。')
     pendingRestore = null
+    forgetProjectRequest(recovery)
     void loadProjects()
     if (inputSnapshot !== inputVersion || editSnapshot !== editVersion || analysisSnapshot !== analysisGeneration ||
         localProject.value?.id !== project.id || uploadBusy.value || analysisBusy.value) {
@@ -928,6 +1075,9 @@ function beginIntentEdit() {
 async function updateProjectIntent() {
   const project = localProject.value
   if (!project || saving.value || uploadBusy.value || analysisBusy.value) return
+  if (hasOtherProjectRequest('intent', pendingIntent?.key, project.id)) {
+    intentMessage.value = '该项目仍有未确认的操作，请先核对或移除线索。'; return
+  }
   if (!intentTopic.value.trim()) { intentMessage.value = '请填写主题。'; return }
   if (pendingSave || pendingRestore || pendingPreview || pendingExport) {
     intentMessage.value = '上次请求结果未知，请先重试原请求。'
@@ -945,6 +1095,8 @@ async function updateProjectIntent() {
   }
   if (!window.confirm('更新目标后，旧页面不能继续保存或导出旧目标。当前未保存编辑不会保留，继续吗？')) return
   pendingIntent ??= { projectId: project.id, key: crypto.randomUUID(), body: JSON.stringify(desired) }
+  const recovery: ProjectRequestRecovery = { kind: 'intent', key: pendingIntent.key, projectId: project.id }
+  rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)
   const inputSnapshot = inputVersion
   const editSnapshot = editVersion
   const analysisSnapshot = analysisGeneration
@@ -959,8 +1111,11 @@ async function updateProjectIntent() {
       pendingIntent = null
       throw new Error(response.status === 409 ? '项目目标已变化，请重新读取项目。' : '目标无效，请检查主题和时长。')
     }
-    await response.json()
+    const result = await response.json()
+    if (typeof result?.intentId !== 'string' || !/^[a-f0-9]{32}$/.test(result.intentId))
+      throw new Error('更新结果未知，请保持原目标并重试。')
     pendingIntent = null
+    forgetProjectRequest(recovery)
     void loadProjects()
     if (localProject.value?.id === projectId) {
       localProject.value = { ...localProject.value, hasCurrentRevision: false }
@@ -986,6 +1141,9 @@ async function updateProjectIntent() {
 
 async function createProject() {
   if (saving.value || !submittedSentences.value.length) return
+  if (hasOtherProjectRequest('create', pendingCreate?.key)) {
+    saveMessage.value = '仍有未确认的创建请求，请先核对或移除线索。'; return
+  }
   saving.value = true
   saveMessage.value = ''
   const snapshot = inputVersion
@@ -996,6 +1154,8 @@ async function createProject() {
       uploadId: uploadedId.value || null, sentences, cues: sentences })
     if (pendingCreate && pendingCreate.body !== body) throw new Error('上次创建结果未知，请恢复原内容后重试。')
     pendingCreate ??= { key: crypto.randomUUID(), body }
+    const recovery: ProjectRequestRecovery = { kind: 'create', key: pendingCreate.key }
+    rememberProjectRequest(recovery.kind, recovery.key)
     const response = await apiFetch('/api/local/projects', { method: 'POST',
       body: pendingCreate.body, headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingCreate.key } })
     if (response.status >= 500) throw new Error('创建结果未知，请直接重试当前内容；如持续失败，请检查本地服务。')
@@ -1011,6 +1171,7 @@ async function createProject() {
     void loadProjects()
     pendingCreate = null
     pendingSave = null
+    forgetProjectRequest(recovery)
     saveMessage.value = '本地项目已创建，当前为第 0 版。'
   } catch (e) {
     if (snapshot === inputVersion) saveMessage.value = e instanceof TypeError ? '创建结果未知，请直接重试当前内容。' : (e as Error).message
@@ -1028,6 +1189,9 @@ function parsedHighlightWords(): string[] {
 async function saveRevision() {
   const project = localProject.value
   if (!project || !firstId.value || saving.value || !canSaveSelection.value) return
+  if (hasOtherProjectRequest('save', pendingSave?.key, project.id)) {
+    saveMessage.value = '该项目仍有未确认的操作，请先核对或移除线索。'; return
+  }
   if (pendingRestore?.projectId === project.id || pendingIntent?.projectId === project.id) { saveMessage.value = '上次请求结果未知，请先重试原请求。'; return }
   if (selectedRange.value.outsideEdits && !window.confirm(`有 ${selectedRange.value.outsideEdits} 条已修改的字幕不在所选范围内，本次保存不会包含这些修改。继续吗？`)) return
   const sentences = submittedSentences.value
@@ -1043,6 +1207,8 @@ async function saveRevision() {
     return
   }
   pendingSave ??= { key: crypto.randomUUID(), body }
+  const recovery: ProjectRequestRecovery = { kind: 'save', key: pendingSave.key, projectId: project.id }
+  rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)
   saving.value = true
   const snapshot = inputVersion
   const editSnapshot = editVersion
@@ -1067,6 +1233,7 @@ async function saveRevision() {
     previewReady.value = false
     pendingPreview = null
     pendingSave = null
+    forgetProjectRequest(recovery)
     saveMessage.value = editSnapshot === editVersion ? `已保存第 ${result.revision} 版。尚未生成视频。` : `已保存第 ${result.revision} 版，当前更改尚未保存。`
   } catch (e) {
     if (snapshot === inputVersion) saveMessage.value = e instanceof TypeError ? '保存结果未知，请直接重试当前内容。' : (e as Error).message
@@ -1983,6 +2150,21 @@ async function submit() {
     </section>
     <template v-else>
     <section class="intro"><p class="eyebrow">从一句话开始</p><h1>找到值得留下的片段</h1><p>告诉剪序你想讲什么，再用原文核对每一个候选。</p></section>
+    <section v-if="projectRequestRecovery.length || projectRequestStorageWarning" class="card" aria-labelledby="request-recovery-title">
+      <h2 id="request-recovery-title">项目操作结果核对</h2>
+      <p class="hint">仅在本标签页保存请求标识，不保存转写或字幕。查不到不代表操作未提交；请稍后重查或查看项目列表。</p>
+      <p v-if="projectRequestStorageWarning" class="warning" role="status">{{ projectRequestStorageWarning }}</p>
+      <ul v-if="projectRequestRecovery.length">
+        <li v-for="entry in projectRequestRecovery" :key="recoveryEntryId(entry)">
+          <strong>{{ projectRequestLabels[entry.kind] }}</strong>
+          <span v-if="entry.projectId" class="hint"> · 项目 {{ entry.projectId }}</span>
+          <button type="button" class="secondary" :disabled="!!projectRequestChecking" @click="checkProjectRequest(entry)">{{ projectRequestChecking === recoveryEntryId(entry) ? '查询中…' : '核对结果' }}</button>
+          <button type="button" class="secondary" :disabled="!!projectRequestChecking" @click="dismissProjectRequest(entry)">移除线索</button>
+          <p v-if="projectRequestResults[recoveryEntryId(entry)]" class="hint" role="status">{{ projectRequestResults[recoveryEntryId(entry)]?.message }}</p>
+          <button v-if="projectRequestResults[recoveryEntryId(entry)]?.projectId" type="button" class="secondary" :disabled="saving || uploadBusy || analysisBusy" @click="openRecoveredProject(entry)">读取当前项目</button>
+        </li>
+      </ul>
+    </section>
     <section class="card restore">
       <details>
         <summary>本地项目（{{ projects.length }}{{ projectsMore ? '+' : '' }}）</summary>
