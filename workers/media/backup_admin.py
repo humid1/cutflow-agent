@@ -118,6 +118,28 @@ def _check_database(path: Path) -> None:
             raise BackupError('BACKUP_DATABASE_INVALID')
 
 
+def _validate_job_ownership(jobs, projects, uploads) -> None:
+    """Reject identifiable cross-owner links; missing historical targets remain unknown."""
+    for job in jobs.execute('SELECT owner_id, payload, result FROM jobs'):
+        for field in ('payload', 'result'):
+            try:
+                document = json.loads(job[field]) if job[field] else None
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(document, dict):
+                continue
+            project_id = document.get('projectId')
+            if isinstance(project_id, str) and HEX32.fullmatch(project_id):
+                project = projects.execute('SELECT owner_id FROM projects WHERE id=?', (project_id,)).fetchone()
+                if project is not None and project['owner_id'] != job['owner_id']:
+                    raise BackupError('BACKUP_JOB_OWNERSHIP_MISMATCH')
+            upload_id = document.get('uploadId') if field == 'payload' else None
+            if isinstance(upload_id, str) and HEX32.fullmatch(upload_id):
+                upload = uploads.execute('SELECT owner_id FROM uploads WHERE id=?', (upload_id,)).fetchone()
+                if upload is not None and upload['owner_id'] != job['owner_id']:
+                    raise BackupError('BACKUP_JOB_OWNERSHIP_MISMATCH')
+
+
 def _validate_relationships(data: Path, has_auth: bool) -> int:
     """Check usable uploads and account owners; pending cleanup may be partial."""
     with ExitStack() as stack:
@@ -202,6 +224,7 @@ def _validate_relationships(data: Path, has_auth: bool) -> int:
             for row in db.execute(f'SELECT DISTINCT owner_id FROM {table} WHERE owner_id IS NOT NULL'):
                 if auth is None or auth.execute('SELECT 1 FROM accounts WHERE id=?', (row['owner_id'],)).fetchone() is None:
                     raise BackupError('BACKUP_ACCOUNT_RELATION_INVALID')
+        _validate_job_ownership(jobs, projects, uploads)
         return unconfirmed
 
 

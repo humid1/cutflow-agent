@@ -83,6 +83,90 @@ class BackupAdminTest(unittest.TestCase):
             data['version'] = 1
             path.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
 
+    def test_backup_checks_job_subject_ownership_and_allows_missing_targets(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        media = b'owner-a-source'
+        upload = self.uploads.create(len(media), hashlib.sha256(media).hexdigest(), owner_id=owner_a)
+        self.uploads.append(upload, 0, media, owner_id=owner_a)
+        self.uploads.finish(upload, owner_id=owner_a)
+        project = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '账号甲'}],
+                                       [], 45000, '', upload_id=upload, owner_id=owner_a)
+        shared = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '共享素材'}],
+                                      [], 45000, '', upload_id=upload, owner_id=owner_a)
+        valid = self.jobs.create('preview', {'projectId': project['id']}, owner_id=owner_a)
+        self.jobs.create('preview', {'projectId': shared['id']}, owner_id=owner_a)
+        self.jobs.create('analyze', {'uploadId': upload}, owner_id=owner_a)
+        self.jobs.create('preview', {'projectId': self.project['id']})
+        self.jobs.create('preview', {'projectId': 'f' * 32}, owner_id=owner_b)
+        good = self.create('owned-good')
+        self.assertEqual(self.inspect('owned-good', good)['backupId'], good['backupId'])
+
+        cases = [
+            ('project', 'preview', {'projectId': project['id']}, None, owner_b),
+            ('upload', 'analyze', {'uploadId': upload}, None, owner_b),
+            ('result', 'preview', {}, {'projectId': project['id']}, owner_b),
+            ('legacy-job', 'preview', {'projectId': project['id']}, None, None),
+            ('legacy-project', 'preview', {'projectId': self.project['id']}, None, owner_a),
+        ]
+        for name, kind, payload, result, owner in cases:
+            with self.subTest(case=name):
+                job = self.jobs.create(kind, payload, owner_id=owner)
+                if result:
+                    with self.jobs.connect() as db:
+                        db.execute('UPDATE jobs SET result=? WHERE id=?', (json.dumps(result), job))
+                with self.assertRaisesRegex(BackupError, '^BACKUP_JOB_OWNERSHIP_MISMATCH$'):
+                    self.create('bad-' + name)
+                self.assertTrue((self.root / ('bad-' + name) / BACKUP_SENTINEL).is_file())
+                with self.jobs.connect() as db:
+                    db.execute('DELETE FROM jobs WHERE id=?', (job,))
+        recovered = self.create('after-owner-repair')
+        self.restore('after-owner-repair', 'owner-restored', recovered)
+        restored_jobs = LocalJobs(self.root / 'owner-restored' / 'jobs.sqlite')
+        self.assertIsNotNone(restored_jobs.get(valid, owner_a))
+        self.assertIsNone(restored_jobs.get(valid, owner_b))
+
+    def test_existing_conflicting_backup_is_refused_before_restoring(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        project = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原文'}],
+                                       [], 45000, '', owner_id=owner_a)
+        self.jobs.create('preview', {'projectId': project['id']}, owner_id=owner_b)
+        # Model a backup produced before job ownership checks existed.
+        with patch.object(backup_admin, '_validate_job_ownership'):
+            old = self.create('old-conflicting')
+        with self.assertRaisesRegex(BackupError, '^BACKUP_JOB_OWNERSHIP_MISMATCH$'):
+            self.inspect('old-conflicting', old)
+        with self.assertRaisesRegex(BackupError, '^BACKUP_JOB_OWNERSHIP_MISMATCH$'):
+            restore_backup(self.root / 'old-conflicting', self.root / 'refused-restore', old['backupId'],
+                           old['manifestSha256'], self.instance_id, True)
+        self.assertFalse((self.root / 'refused-restore').exists())
+
+    def test_restored_verification_keeps_barrier_for_cross_owner_job(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        project = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '原文'}],
+                                       [], 45000, '', owner_id=owner_a)
+        job = self.jobs.create('preview', {'projectId': project['id']}, owner_id=owner_a)
+        anchor = self.create('before-restore-check')
+        target = self.root / 'restore-conflict'
+        restored = restore_backup(self.root / 'before-restore-check', target, anchor['backupId'],
+                                  anchor['manifestSha256'], self.instance_id, True)
+        with closing(sqlite3.connect(target / 'jobs.sqlite')) as db:
+            db.execute('UPDATE jobs SET owner_id=? WHERE id=?', (owner_b, job))
+            db.commit()
+        # Simulate an older restoration receipt whose manifest accurately
+        # describes the conflicting database; this isolates relationship checks.
+        manifest_path = target / backup_admin.RESTORED_MANIFEST
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        raw_db = (target / 'jobs.sqlite').read_bytes()
+        record = next(item for item in manifest['files'] if item['path'] == 'jobs.sqlite')
+        record.update(size=len(raw_db), sha256=hashlib.sha256(raw_db).hexdigest())
+        raw = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        manifest_path.write_bytes(raw)
+        with self.assertRaisesRegex(BackupError, '^BACKUP_JOB_OWNERSHIP_MISMATCH$'):
+            verify_restored(target, anchor['backupId'], self.instance_id, restored['recoveryId'],
+                            hashlib.sha256(raw).hexdigest(), True)
+        self.assertTrue((target / RESTORE_SENTINEL).is_file())
+        self.restore('before-restore-check', 'restore-good-after-conflict', anchor)
+
     def test_two_backups_detect_mixed_files_and_restored_generations(self):
         (self.artifacts / 'context.txt').write_text('version one', encoding='utf-8')
         first = self.create('first')

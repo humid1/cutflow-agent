@@ -52,6 +52,8 @@ For an existing instance, stop the API and all workers, back up the databases an
 
 Use `workers/media/backup_admin.py` (`create`, `verify`, `restore`, `verify-restored`) for offline local backups. Independently stop all writers and descendants, and keep the backup ID and manifest digest outside the backup. Restore to a new directory, verify its resulting manifest, and configure `CUTFLOW_RECOVERY_ID` before starting services. See the [backup and recovery guide](docs/consistent-backup-restore.md) for commands, pending jobs, credentials and limitations.
 
+Backup and recovery verification reject jobs whose identifiable, existing project or upload belongs to a different owner. They cannot establish ownership when a target has been deleted or its reference is unrecognizable. Older backups with conflicts may now be refused; consult the recovery guide for investigation.
+
 Restored authenticated instances require the matching restored authentication database; the API refuses to start if it is omitted. Older recovery batches lack this policy, so consult the guide for safe compatibility and migration.
 
 After a renderer upgrade, retrying an already submitted task request with the same key and confirmation returns its original successor without creating another export. Retry a failed old successor to use the current renderer; a new export still requires confirmation of a current preview. See the [job retry notes](docs/job-retry-implementation.md) (Chinese) for compatibility limits.
