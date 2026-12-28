@@ -65,6 +65,8 @@ H5 的 API 请求现绑定页面预期账号，服务端在执行处理器前拒
 
 上传文件缺失时续传不再重建空文件，管理员可在停写后分页只读定位源实例的素材完整性故障。适用范围、恢复和隐私限制见 [上传诊断计划](upload-integrity-diagnostics-plan.md) 与 [三轮审计](audits/32-upload-integrity-diagnostics.md)。
 
+未确认执行的人工确认支持通过标准输入提供令牌，结果不回显该令牌；仍须独立证明执行和后代停止。见 [实施计划](cleanup-token-input-plan.md) 与 [三轮审计](audits/33-cleanup-token-input.md)。
+
 ## 建议先做的一个完整功能批次
 
 本批已完成验收 CLI 编码修复与**渲染版本升级和字幕交付一致性**的本机验证，执行内容包括：

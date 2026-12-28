@@ -718,14 +718,16 @@ os._exit(73)
         self.assertEqual([(item['jobId'], item['token']) for item in scoped['executions']], [(job_id, token)])
         self.assertNotIn(upload_b, str(scoped))
         self.assertNotIn('私密主题', str(scoped))
-        confirmed = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id, token, '--projects-db', str(root / 'projects.sqlite')],
-                                   cwd=repo, capture_output=True, timeout=20)
+        command = [sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id,
+                   '--token-stdin', '--projects-db', str(root / 'projects.sqlite')]
+        confirmed = subprocess.run(command, input=(token + '\n').encode('ascii'), cwd=repo, capture_output=True, timeout=20)
         self.assertEqual(confirmed.returncode, 0, confirmed.stdout.decode('utf-8', errors='replace'))
         self.assertTrue(json.loads(confirmed.stdout.decode('utf-8'))['confirmed'])
-        repeated = subprocess.run([sys.executable, admin, str(root / 'jobs.sqlite'), 'confirm-stopped', job_id, token, '--projects-db', str(root / 'projects.sqlite')],
-                                  cwd=repo, capture_output=True, timeout=20)
+        self.assertNotIn(token.encode('ascii'), confirmed.stdout + confirmed.stderr)
+        repeated = subprocess.run(command, input=token.encode('ascii'), cwd=repo, capture_output=True, timeout=20)
         self.assertEqual(repeated.returncode, 0)
         self.assertFalse(json.loads(repeated.stdout.decode('utf-8'))['confirmed'])
+        self.assertNotIn(token.encode('ascii'), repeated.stdout + repeated.stderr)
         cleaned = cleanup_process()
         self.assertEqual(cleaned.returncode, 0, cleaned.stderr.decode(errors='replace'))
         self.assertFalse((root / 'uploads' / f'{upload_a}.bin').exists())

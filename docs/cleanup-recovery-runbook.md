@@ -27,14 +27,16 @@
 
 ## 未确认退出的特殊处理
 
-`execution_admin.py list-project` 只读列出待清理项目的候选未确认执行，以及原素材已进入回收时相关的分析执行；素材仍被活动项目共享时不会列出分析执行。输出的任务编号和内部令牌属于敏感运维数据，仅在可信本机查看和保存；确认命令的令牌参数还可能出现在本机进程列表或终端历史中，应控制访问并按本机策略处理历史记录。遇到损坏、无法归属或跨账号元数据时命令拒绝给出候选；旧执行器产生的异常数据也可能需要人工排查。
+`execution_admin.py list-project` 只读列出待清理项目的候选未确认执行，以及原素材已进入回收时相关的分析执行；素材仍被活动项目共享时不会列出分析执行。输出的任务编号和内部令牌属于敏感运维数据，仅在可信本机查看和保存；旧版位置参数方式还可能将令牌留在本机进程列表或终端历史中，应控制访问并按本机策略处理历史记录。遇到损坏、无法归属或跨账号元数据时命令拒绝给出候选；旧执行器产生的异常数据也可能需要人工排查。
 
 列表是跨库、非原子的快照，空列表不代表没有其他进程、没有其他数据或备份属于同一时点。工具不记录或验证执行进程 PID、后代或运行主机，不能独立确定停止状态；必须通过对应环境的独立证据确认执行及所有后代均已结束。仅凭租约到期、服务重启或 `activeLease=false` 不足以确认；无法证明时不要执行确认命令。
 
 ```powershell
 .venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') list-project (Join-Path $work 'projects.sqlite') '项目编号'
-# 仅在独立确认该次执行及其后代全部结束后：
-.venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') confirm-stopped '任务编号' '执行令牌' --projects-db (Join-Path $work 'projects.sqlite')
+# 仅在独立确认该次执行及其后代全部结束后；PowerShell 7：
+$executionToken = Read-Host -MaskInput '执行令牌'
+$executionToken | .venv/Scripts/python workers/media/execution_admin.py (Join-Path $work 'jobs.sqlite') confirm-stopped '任务编号' --token-stdin --projects-db (Join-Path $work 'projects.sqlite')
+Remove-Variable executionToken
 ```
 
-确认命令不会杀死进程；它解除该次执行的清理屏障。错误确认可能导致正在使用的文件被删除或迟到的处理继续运行。执行器重试后还需复核回执和已知残留。观察记录只是本机数据库快照，不是防篡改审计日志，也不具备跨库原子快照保证。
+标准输入模式接受不超过 128 字节的单行可打印 ASCII 令牌，输入后须结束标准输入（上述管道会自动关闭）；令牌不在命令参数或结果中回显。`list-project` 的结果仍包含令牌，终端录屏、进程内存和管道仍需保护。不符合新输入限制的旧令牌可使用原位置参数，但可能出现在进程列表及终端历史。确认命令不会杀死进程；它解除该次执行的清理屏障。错误确认可能导致正在使用的文件被删除或迟到的处理继续运行。执行器重试后还需复核回执和已知残留。观察记录只是本机数据库快照，不是防篡改审计日志，也不具备跨库原子快照保证。

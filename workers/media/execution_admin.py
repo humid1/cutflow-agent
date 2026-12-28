@@ -104,9 +104,24 @@ def main() -> int:
     scoped.add_argument('project_id')
     confirm = commands.add_parser('confirm-stopped', help='Record operator confirmation that an execution exited')
     confirm.add_argument('job_id')
-    confirm.add_argument('token')
+    confirm.add_argument('token', nargs='?')
+    confirm.add_argument('--token-stdin', action='store_true', help='Read one token from standard input without echoing it')
     confirm.add_argument('--projects-db', type=Path, required=True)
     args = parser.parse_args()
+    if args.command == 'confirm-stopped':
+        if args.token_stdin == (args.token is not None):
+            print(json.dumps({'error': 'TOKEN_SOURCE_INVALID'}))
+            return 1
+        if args.token_stdin:
+            if sys.stdin.isatty():
+                print(json.dumps({'error': 'TOKEN_STDIN_REQUIRED'}))
+                return 1
+            raw = sys.stdin.buffer.read(131)
+            token_bytes = raw[:-2] if raw.endswith(b'\r\n') else raw[:-1] if raw.endswith(b'\n') else raw
+            if not token_bytes or len(token_bytes) > 128 or any(byte < 32 or byte > 126 for byte in token_bytes):
+                print(json.dumps({'error': 'TOKEN_INPUT_INVALID'}))
+                return 1
+            args.token = token_bytes.decode('ascii')
     if not args.database.is_file():
         print(json.dumps({'error': 'DATABASE_NOT_FOUND'}, ensure_ascii=False))
         return 1
@@ -149,7 +164,10 @@ def main() -> int:
     except ValueError as exc:
         print(json.dumps({'error': str(exc)}, ensure_ascii=False))
         return 1
-    print(json.dumps({'jobId': args.job_id, 'token': args.token, 'confirmed': changed}, ensure_ascii=False))
+    result = {'jobId': args.job_id, 'confirmed': changed}
+    if not args.token_stdin:
+        result['token'] = args.token
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 

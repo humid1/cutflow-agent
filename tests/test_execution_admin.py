@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -111,6 +112,55 @@ class ExecutionAdminTest(unittest.TestCase):
         missing = self.cli('confirm-stopped', job, 'missing', '--projects-db', str(self.projects.database))
         self.assertEqual(missing.returncode, 1)
         self.assertEqual(json.loads(missing.stdout)['error'], 'EXECUTION_NOT_FOUND')
+
+    def test_stdin_token_is_redacted_and_preserves_confirmation_barriers(self):
+        job = self.jobs.create('preview', {'projectId': 'c' * 32})
+        claim = self.jobs.claim(kind='preview')
+        token = claim['token']
+        command = [sys.executable, str(ROOT / 'workers/media/execution_admin.py'), str(self.jobs.database),
+                   'confirm-stopped', job, '--token-stdin', '--projects-db', str(self.projects.database)]
+        def invoke(value, extra=()):
+            return subprocess.run([*command, *extra], input=value, cwd=ROOT, capture_output=True,
+                                  text=True, encoding='utf-8', timeout=15)
+        active = invoke(token + '\n')
+        self.assertEqual(json.loads(active.stdout)['error'], 'EXECUTION_ACTIVE')
+        self.assertNotIn(token, active.stdout + active.stderr)
+        for bad in ('', 'a' * 129, token + '\nextra\n', token + '\x85', token + '\u2028'):
+            result = invoke(bad)
+            self.assertEqual(json.loads(result.stdout)['error'], 'TOKEN_INPUT_INVALID')
+            self.assertNotIn(token, result.stdout + result.stderr)
+        both = invoke(token, [token])
+        self.assertEqual(json.loads(both.stdout)['error'], 'TOKEN_SOURCE_INVALID')
+        no_source = self.cli('confirm-stopped', job, '--projects-db', str(self.projects.database))
+        self.assertEqual(json.loads(no_source.stdout)['error'], 'TOKEN_SOURCE_INVALID')
+        wrong_instance = subprocess.run(command, input=token, cwd=ROOT, capture_output=True,
+                                        text=True, encoding='utf-8', timeout=15,
+                                        env={**os.environ, 'CUTFLOW_INSTANCE_ID': 'f' * 32})
+        self.assertEqual(json.loads(wrong_instance.stdout)['error'], 'INSTANCE_CHANGED')
+        self.assertNotIn(token, wrong_instance.stdout + wrong_instance.stderr)
+        with self.jobs.connect() as db:
+            self.assertIsNone(db.execute('SELECT stopped_at FROM job_executions WHERE job_id=?', (job,)).fetchone()[0])
+            db.execute('UPDATE jobs SET lease_until=unixepoch()-1 WHERE id=?', (job,))
+        wrong = invoke('wrong-token\n')
+        self.assertEqual(json.loads(wrong.stdout)['error'], 'EXECUTION_NOT_FOUND')
+        confirmed = invoke(token + '\n')
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout)
+        self.assertEqual(json.loads(confirmed.stdout), {'jobId': job, 'confirmed': True})
+        self.assertNotIn(token, confirmed.stdout + confirmed.stderr)
+        self.assertFalse(json.loads(invoke(token).stdout)['confirmed'])
+        if shutil.which('pwsh'):
+            env = {**os.environ, 'CUTFLOW_TEST_EXEC_TOKEN': token, 'CUTFLOW_TEST_EXEC_PY': sys.executable,
+                   'CUTFLOW_TEST_EXEC_SCRIPT': str(ROOT / 'workers/media/execution_admin.py'),
+                   'CUTFLOW_TEST_EXEC_JOBS': str(self.jobs.database), 'CUTFLOW_TEST_EXEC_PROJECTS': str(self.projects.database),
+                   'CUTFLOW_TEST_EXEC_JOB': job}
+            script = ('$env:CUTFLOW_TEST_EXEC_TOKEN | & $env:CUTFLOW_TEST_EXEC_PY $env:CUTFLOW_TEST_EXEC_SCRIPT '
+                      '$env:CUTFLOW_TEST_EXEC_JOBS confirm-stopped $env:CUTFLOW_TEST_EXEC_JOB --token-stdin '
+                      '--projects-db $env:CUTFLOW_TEST_EXEC_PROJECTS; exit $LASTEXITCODE')
+            pipeline = subprocess.run(['pwsh', '-NoProfile', '-Command', script], cwd=ROOT,
+                                      env=env, capture_output=True, timeout=20)
+            self.assertEqual(pipeline.returncode, 0, pipeline.stderr)
+            self.assertFalse(json.loads(pipeline.stdout.decode('utf-8'))['confirmed'])
+            self.assertNotIn(token.encode('ascii'), pipeline.stdout + pipeline.stderr)
 
     def test_missing_or_wrong_database_is_rejected_without_creation_or_migration(self):
         root = Path(self.tmp.name)
