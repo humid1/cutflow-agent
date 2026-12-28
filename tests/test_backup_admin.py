@@ -279,6 +279,105 @@ class BackupAdminTest(unittest.TestCase):
             backup_admin.diagnose_job_ownership(*args, True)
         self.assertEqual(backup_admin.diagnose_job_ownership(*args, True, confirm_no_auth=True)['items'], [])
 
+    def test_locked_restoration_job_diagnostics_preserves_barrier(self):
+        owner_a, owner_b = self.auth.create_account(), self.auth.create_account()
+        project = self.projects.create([{'id': 's1', 'startMs': 0, 'endMs': 45000, 'text': '保密原文'}],
+                                       [], 45000, '', owner_id=owner_a)
+        jobs = [self.jobs.create('preview', {'projectId': project['id'], 'secret': '不应回显'}, owner_id=owner_b)
+                for _ in range(2)]
+        # Model an old tool that completed restoration before ownership checking existed.
+        with patch.object(backup_admin, '_validate_job_ownership'):
+            anchor = self.create('legacy-conflicting-backup')
+            target = self.root / 'legacy-conflicting-restore'
+            restored = restore_backup(self.root / 'legacy-conflicting-backup', target, anchor['backupId'],
+                                      anchor['manifestSha256'], self.instance_id, True)
+        sentinel = target / RESTORE_SENTINEL
+        before = {path.relative_to(target).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                  for path in target.rglob('*') if path.is_file()}
+        command = [sys.executable, str(ROOT / 'workers/media/backup_admin.py'), 'diagnose-restored-job-ownership',
+                   str(target), '--backup-id', anchor['backupId'], '--instance-id', self.instance_id,
+                   '--recovery-id', restored['recoveryId'], '--restored-manifest-sha256',
+                   restored['restoredManifestSha256'], '--confirm-offline', '--limit', '1']
+        def run(*extra):
+            proc = subprocess.run([*command, *extra], cwd=ROOT, capture_output=True, timeout=30)
+            return proc.returncode, json.loads(proc.stdout.decode('utf-8'))
+        code, first = run()
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first['status'], 'review')
+        self.assertEqual(first['items'][0]['issues'][0]['reason'], 'OWNER_MISMATCH')
+        self.assertIsNotNone(first['nextAfter'])
+        code, second = run('--after', first['nextAfter'])
+        self.assertEqual(code, 0, second)
+        self.assertEqual(sorted([first['items'][0]['jobId'], second['items'][0]['jobId']]), sorted(jobs))
+        self.assertIsNone(second['nextAfter'])
+        output = json.dumps([first, second], ensure_ascii=False)
+        for secret in (owner_a, owner_b, '保密原文', '不应回显', str(target)):
+            self.assertNotIn(secret, output)
+        self.assertEqual(before, {path.relative_to(target).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                                  for path in target.rglob('*') if path.is_file()})
+        with self.assertRaisesRegex(BackupError, 'BACKUP_JOB_OWNERSHIP_MISMATCH'):
+            verify_restored(target, anchor['backupId'], self.instance_id, restored['recoveryId'],
+                            restored['restoredManifestSha256'], True)
+        with self.assertRaises(backup_admin.InstanceError):
+            verify_expected(self.restored_items(target), self.instance_id, restored['recoveryId'])
+        self.assertTrue(sentinel.is_file())
+        for option, value in (('--backup-id', 'a' * 32), ('--recovery-id', 'b' * 32),
+                              ('--instance-id', 'c' * 32), ('--restored-manifest-sha256', 'd' * 64)):
+            code, result = run(option, value)
+            self.assertNotEqual(code, 0, result)
+            self.assertTrue(sentinel.is_file())
+        no_confirmation = subprocess.run([x for x in command if x != '--confirm-offline'], cwd=ROOT,
+                                         capture_output=True, timeout=30)
+        self.assertEqual(json.loads(no_confirmation.stdout.decode('utf-8'))['error'], 'OFFLINE_CONFIRMATION_REQUIRED')
+        missing_file = target / 'jobs.sqlite'
+        missing_file.rename(target / 'jobs.missing')
+        self.assertEqual(run()[1]['error'], 'RESTORE_CONTENT_MISMATCH')
+        (target / 'jobs.missing').rename(missing_file)
+        original_jobs = missing_file.read_bytes()
+        missing_file.write_bytes(original_jobs + b'corrupted')
+        self.assertEqual(run()[1]['error'], 'RESTORE_CONTENT_MISMATCH')
+        missing_file.write_bytes(original_jobs)
+        self.assertTrue(sentinel.is_file())
+        (target / 'artifacts' / 'unexpected').write_text('modified', encoding='utf-8')
+        self.assertEqual(run()[1]['error'], 'RESTORE_CONTENT_MISMATCH')
+        (target / 'artifacts' / 'unexpected').unlink()
+        sentinel.write_text('incomplete', encoding='ascii')
+        self.assertEqual(run()[1]['error'], 'INSTANCE_RESTORE_INCOMPLETE')
+        sentinel.unlink()
+        self.assertEqual(run()[1]['error'], 'INSTANCE_RESTORE_NOT_LOCKED')
+        sentinel.write_text('awaiting-verification', encoding='ascii')
+        original = backup_admin._diagnostic_page
+        def change_during_read(*args):
+            report = original(*args)
+            (target / 'artifacts' / 'late').write_text('changed', encoding='utf-8')
+            return report
+        with patch.object(backup_admin, '_diagnostic_page', side_effect=change_during_read):
+            with self.assertRaisesRegex(BackupError, 'RESTORE_CONTENT_MISMATCH'):
+                backup_admin.diagnose_restored_job_ownership(target, anchor['backupId'], self.instance_id,
+                                                            restored['recoveryId'], restored['restoredManifestSha256'], True)
+        self.assertTrue(sentinel.is_file())
+        (target / 'artifacts' / 'late').unlink()
+        script = '''import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import backup_admin
+backup_admin._diagnostic_page = lambda *args: os._exit(71)
+backup_admin.diagnose_restored_job_ownership(Path(sys.argv[2]), *sys.argv[3:7], True)
+'''
+        crashed = subprocess.run([sys.executable, '-c', script, str(ROOT / 'workers/media'), str(target),
+                                  anchor['backupId'], self.instance_id, restored['recoveryId'],
+                                  restored['restoredManifestSha256']], cwd=ROOT, capture_output=True, timeout=30)
+        self.assertEqual(crashed.returncode, 71, crashed.stderr)
+        self.assertTrue(sentinel.is_file())
+        self.assertEqual(run()[0], 0)
+        with self.jobs.connect() as db:
+            db.executemany('UPDATE jobs SET owner_id=? WHERE id=?', [(owner_a, job) for job in jobs])
+        corrected = self.create('corrected-source')
+        self.restore('corrected-source', 'corrected-restore', corrected)
+        recovered_jobs = LocalJobs(self.root / 'corrected-restore' / 'jobs.sqlite')
+        self.assertIsNotNone(recovered_jobs.get(jobs[0], owner_a))
+        self.assertIsNone(recovered_jobs.get(jobs[0], owner_b))
+
     def test_two_backups_detect_mixed_files_and_restored_generations(self):
         (self.artifacts / 'context.txt').write_text('version one', encoding='utf-8')
         first = self.create('first')

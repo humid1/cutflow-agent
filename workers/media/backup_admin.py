@@ -155,18 +155,10 @@ def _validate_job_ownership(jobs, projects, uploads) -> None:
             raise BackupError('BACKUP_JOB_OWNERSHIP_MISMATCH')
 
 
-def diagnose_job_ownership(projects: Path, jobs: Path, uploads: Path, artifacts: Path, auth: Path | None,
-                           instance_id: str | None, recovery_id: str | None, confirm_offline: bool,
-                           confirm_no_auth: bool = False, limit: int = 50, after: str | None = None) -> dict:
-    if not confirm_offline:
-        raise BackupError('OFFLINE_CONFIRMATION_REQUIRED')
-    if auth is None and not confirm_no_auth:
-        raise BackupError('BACKUP_AUTH_CONFIGURATION_UNCONFIRMED')
+def _diagnostic_page(projects: Path, jobs: Path, uploads: Path, limit: int, after: str | None) -> dict:
     if (type(limit) is not int or not 1 <= limit <= 200 or
             (after is not None and (not isinstance(after, str) or not HEX32.fullmatch(after)))):
         raise BackupError('DIAGNOSTIC_PAGE_INVALID')
-    items = components(projects, jobs, uploads, artifacts, auth)
-    verify_expected(items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
     with ExitStack() as stack:
         def read_db(path):
             db = stack.enter_context(closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=10)))
@@ -188,9 +180,22 @@ def diagnose_job_ownership(projects: Path, jobs: Path, uploads: Path, artifacts:
                 next_after = entries[-1]['jobId']
                 break
             entries.append({'jobId': job['id'], 'issues': issues})
-        verify_expected(items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
     return {'status': 'review', 'items': entries, 'nextAfter': next_after,
             'note': '只读跨库观察，不证明目标缺失原因、任务可用或所有写入者已停止。'}
+
+
+def diagnose_job_ownership(projects: Path, jobs: Path, uploads: Path, artifacts: Path, auth: Path | None,
+                           instance_id: str | None, recovery_id: str | None, confirm_offline: bool,
+                           confirm_no_auth: bool = False, limit: int = 50, after: str | None = None) -> dict:
+    if not confirm_offline:
+        raise BackupError('OFFLINE_CONFIRMATION_REQUIRED')
+    if auth is None and not confirm_no_auth:
+        raise BackupError('BACKUP_AUTH_CONFIGURATION_UNCONFIRMED')
+    items = components(projects, jobs, uploads, artifacts, auth)
+    verify_expected(items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
+    report = _diagnostic_page(projects, jobs, uploads, limit, after)
+    verify_expected(items, instance_id, recovery_id, auth is not None, auth is None and confirm_no_auth)
+    return report
 
 
 def _validate_relationships(data: Path, has_auth: bool) -> int:
@@ -614,8 +619,8 @@ def restore_backup(backup: Path, destination: Path, backup_id: str, manifest_sha
             'restoredManifestSha256': hashlib.sha256(encoded).hexdigest(), 'status': 'awaiting_verification'}
 
 
-def verify_restored(destination: Path, backup_id: str, instance_id: str, recovery_id: str, restored_sha256: str,
-                    confirm_offline: bool) -> dict:
+def _inspect_restored_integrity(destination: Path, backup_id: str, instance_id: str, recovery_id: str,
+                                restored_sha256: str, confirm_offline: bool) -> tuple[dict, bool]:
     if not confirm_offline:
         raise BackupError('OFFLINE_CONFIRMATION_REQUIRED')
     if not isinstance(backup_id, str) or not HEX32.fullmatch(backup_id):
@@ -696,12 +701,36 @@ def verify_restored(destination: Path, backup_id: str, instance_id: str, recover
     for _, kind, db_path in items:
         if kind == 'db':
             _check_database(db_path)
+    return manifest, pending
+
+
+def verify_restored(destination: Path, backup_id: str, instance_id: str, recovery_id: str, restored_sha256: str,
+                    confirm_offline: bool) -> dict:
+    manifest, pending = _inspect_restored_integrity(destination, backup_id, instance_id, recovery_id,
+                                                     restored_sha256, confirm_offline)
     _validate_relationships(destination, manifest['hasAuth'])
     _validate_restore_barriers(destination, manifest['hasAuth'])
     if pending:
-        sentinel.unlink()
+        (destination / RESTORE_SENTINEL).unlink()
     return {'status': 'verified', 'backupId': backup_id, 'instanceId': instance_id,
-            'recoveryId': recovery_id, 'hasAuth': manifest['hasAuth'], 'fileCount': len(files)}
+            'recoveryId': recovery_id, 'hasAuth': manifest['hasAuth'], 'fileCount': len(manifest['files'])}
+
+
+def diagnose_restored_job_ownership(destination: Path, backup_id: str, instance_id: str, recovery_id: str,
+                                    restored_sha256: str, confirm_offline: bool, limit: int = 50,
+                                    after: str | None = None) -> dict:
+    _, pending = _inspect_restored_integrity(destination, backup_id, instance_id, recovery_id,
+                                            restored_sha256, confirm_offline)
+    if not pending:
+        raise BackupError('INSTANCE_RESTORE_NOT_LOCKED')
+    report = _diagnostic_page(destination / 'projects.sqlite', destination / 'jobs.sqlite',
+                              destination / 'uploads', limit, after)
+    _, pending = _inspect_restored_integrity(destination, backup_id, instance_id, recovery_id,
+                                            restored_sha256, confirm_offline)
+    if not pending:
+        raise BackupError('INSTANCE_RESTORE_NOT_LOCKED')
+    report['note'] = '只读观察，恢复目录仍须保持锁定；诊断不代表核验通过或任务可用。'
+    return report
 
 
 def main() -> int:
@@ -750,6 +779,16 @@ def main() -> int:
     restored.add_argument('--restored-manifest-sha256', required=True)
     restored.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
     restored.add_argument('--confirm-offline', action='store_true')
+    restored_diagnose = commands.add_parser('diagnose-restored-job-ownership',
+                                            help='Inspect a locked restored batch without unlocking it')
+    restored_diagnose.add_argument('destination', type=Path)
+    restored_diagnose.add_argument('--backup-id', required=True)
+    restored_diagnose.add_argument('--recovery-id', required=True)
+    restored_diagnose.add_argument('--restored-manifest-sha256', required=True)
+    restored_diagnose.add_argument('--instance-id', default=os.getenv('CUTFLOW_INSTANCE_ID'))
+    restored_diagnose.add_argument('--confirm-offline', action='store_true')
+    restored_diagnose.add_argument('--limit', type=int, default=50)
+    restored_diagnose.add_argument('--after')
     args = parser.parse_args()
     try:
         if args.action == 'create':
@@ -768,6 +807,10 @@ def main() -> int:
         elif args.action == 'restore':
             result = restore_backup(args.backup, args.destination, args.backup_id, args.manifest_sha256,
                                     args.instance_id, args.confirm, args.confirm_no_auth)
+        elif args.action == 'diagnose-restored-job-ownership':
+            result = diagnose_restored_job_ownership(args.destination, args.backup_id, args.instance_id,
+                                                     args.recovery_id, args.restored_manifest_sha256,
+                                                     args.confirm_offline, args.limit, args.after)
         else:
             result = verify_restored(args.destination, args.backup_id, args.instance_id, args.recovery_id,
                                      args.restored_manifest_sha256, args.confirm_offline)

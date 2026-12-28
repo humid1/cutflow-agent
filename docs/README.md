@@ -62,6 +62,8 @@ H5 上传续传与存储故障：[实施计划](upload-resume-browser-plan.md) �
 
 备份任务关联诊断：[实施计划](backup-job-diagnostics-plan.md) · [三轮审计](audits/28-backup-job-diagnostics.md)。
 
+锁定恢复目录诊断：[实施计划](locked-restore-job-diagnostics-plan.md) · [三轮审计](audits/29-locked-restore-job-diagnostics.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

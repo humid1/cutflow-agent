@@ -57,6 +57,8 @@ H5 的 API 请求现绑定页面预期账号，服务端在执行处理器前拒
 
 任务关联冲突或无法核验时，可在停写后使用只读命令分页定位任务和问题类型；来源核实和修复仍须人工完成。操作、隐私及跨库快照限制见 [诊断计划](backup-job-diagnostics-plan.md) 和 [三轮审计](audits/28-backup-job-diagnostics.md)。
 
+对已有独立恢复回执且仍在待核验锁定状态的目录，可只读诊断任务关联而不解除锁；需校验完整清单和批次。条件与异常处理见 [锁定恢复诊断计划](locked-restore-job-diagnostics-plan.md) 和 [三轮审计](audits/29-locked-restore-job-diagnostics.md)。
+
 ## 建议先做的一个完整功能批次
 
 本批已完成验收 CLI 编码修复与**渲染版本升级和字幕交付一致性**的本机验证，执行内容包括：

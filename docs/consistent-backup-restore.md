@@ -67,6 +67,14 @@ SQLite 快照持续因锁而无法推进时会返回 `BACKUP_DATABASE_BUSY`，�
    ```
 
    此检查包括恢复后数据库、素材文件和目录中的其他文件；单独替换其中一个文件也会被发现。全部检查通过后命令才移除恢复锁定标记，允许服务启动；失败时保留标记。服务正常运行后数据库和文件会改变，旧的恢复摘要将不再适用；此时应创建新的一致性备份，不能把旧摘要当作实时状态检查。
+
+   如果核验因 `BACKUP_JOB_OWNERSHIP_MISMATCH` 受阻，且已独立保存本次恢复编号和摘要，可在目录仍处于 `awaiting-verification` 锁定状态、所有写入者仍已停止时只读定位：
+
+   ```powershell
+   .venv/Scripts/python workers/media/backup_admin.py diagnose-restored-job-ownership $destination --backup-id $backupId --instance-id $env:CUTFLOW_INSTANCE_ID --recovery-id $recoveryId --restored-manifest-sha256 $restoredHash --confirm-offline --limit 50
+   ```
+
+   命令前后校验恢复清单、文件、组件身份和数据库完整性，按任务分页返回与源实例诊断相同的脱敏问题；`nextAfter` 非空时用 `--after <nextAfter>` 继续。报告包含敏感的任务及目标编号，必须保护。它不会运行任务或移除锁，结果不等于恢复核验通过；请基于可信记录调查来源，并从已修正来源生成新备份、恢复到新目录。若锁为 `incomplete`、没有独立回执或文件不匹配，保留现场并从可信备份恢复到另一个新目录，不要重建锚点或移除标记。诊断前后检查不能替代持续停写，也不能排除恶意并发篡改。
 4. 先核对账号状态、权限、被撤销的访问及备份时间之后的删除请求，再从可信记录设置 `CUTFLOW_INSTANCE_ID` 和 `CUTFLOW_RECOVERY_ID=$recoveryId`，把 API 和执行器的各路径指向新目录，并用 `instance_admin.py check --expected-id <实例编号> --expected-recovery-id <恢复编号>` 检查。完整恢复组件若来自不同恢复批次，或预期恢复编号缺失/不匹配，会被拒绝。不要将预期编号从待检查目录自动反推。
 
 恢复会取消快照中 `QUEUED` 和 `RUNNING` 的任务，避免旧机器绝对路径被执行；这些任务通常应在新实例重新创建。未确认退出记录会保留，不能仅因恢复就确认原进程或后代已停止。包含认证库时会撤销旧会话、使未使用邀请码失效；检查账号状态后由管理员重新签发。账号停用、删除、权限变更和素材删除都可能因恢复旧快照而回滚，必须人工对照可信记录。无认证库的实例仍无访问控制。
