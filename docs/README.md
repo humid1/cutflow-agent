@@ -86,6 +86,8 @@ H5 项目请求恢复线索持久化：[实施计划](h5-project-request-persist
 
 H5 后退缓存恢复与未保存输入保护：[实施计划](h5-bfcache-resume-plan.md) · [三轮审计](audits/40-h5-bfcache-resume.md)。
 
+H5 历史版本对比预览与按版本字幕下载：[实施计划](h5-history-compare-plan.md) · [三轮审计](audits/41-h5-history-compare.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

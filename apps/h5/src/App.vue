@@ -19,6 +19,27 @@ const cleanupAttemptMessage: Record<string, string> = {
   CLEANUP_ERROR: '清理执行出错',
 }
 type RevisionSummary = { revision: number; inMs: number; outMs: number; layout: string; restorable: boolean; restoredFromRevision: number | null }
+type RevisionCaption = { id: string; startMs: number; endMs: number; text: string }
+type RevisionDocument = {
+  revision: number
+  intentId: string
+  restorable: boolean
+  restoredFromRevision: number | null
+  inMs: number
+  outMs: number
+  durationMs: number
+  layout: string
+  style: string
+  highlightWords: string[]
+  captions: RevisionCaption[]
+}
+type CaptionDiffRow = {
+  key: string
+  state: 'same' | 'changed' | 'removed' | 'added'
+  label: string
+  before: RevisionCaption | null
+  after: RevisionCaption | null
+}
 const topic = ref('')
 const keyword = ref('')
 const duration = ref(45)
@@ -131,6 +152,17 @@ const historyMore = ref(false)
 const historyMessage = ref('')
 const selectedHistory = ref(0)
 let historyGeneration = 0
+const compareBase = ref(0)
+const compareTarget = ref(0)
+const compareDocs = ref<Record<string, RevisionDocument>>({})
+const compareLoading = ref(false)
+const compareMessage = ref('')
+let compareRequestGeneration = 0
+const historySrtRevision = ref(0)
+const historySrtMessage = ref('')
+const historySrtError = ref(false)
+const layoutLabels: Record<string, string> = { contain: '完整画面，留边', cover: '居中裁切' }
+const captionStyleLabels: Record<string, string> = { standard: '标准白字', bold: '醒目加粗', minimal: '轻量小字' }
 const previewState = ref('')
 const previewJob = ref('')
 const previewBusy = ref(false)
@@ -1004,16 +1036,211 @@ async function restoreProjectJobs(id: string, intentId: string, revision: number
   } catch { /* The saved project can still be edited if task lookup is unavailable. */ }
 }
 
-watch(() => [localProject.value?.id, localProject.value?.intentId, localProject.value?.revision], () => {
+function clearHistoryComparison() {
+  compareRequestGeneration++
+  compareDocs.value = {}
+  compareLoading.value = false
+  compareMessage.value = ''
+  compareBase.value = 0
+  compareTarget.value = 0
+  historySrtMessage.value = ''
+  historySrtError.value = false
+}
+
+watch(() => [localProject.value?.id, localProject.value?.intentId, localProject.value?.revision], (next, previous) => {
   historyGeneration++
   history.value = []
   historyMore.value = false
   historyLoading.value = false
   selectedHistory.value = 0
   historyMessage.value = ''
+  if (!previous || next[0] !== previous[0] || next[1] !== previous[1]) {
+    clearHistoryComparison()
+    compareTarget.value = localProject.value?.revision || 0
+  } else if (next[2] !== previous[2]) {
+    compareBase.value = Number(previous[2]) || 0
+    compareTarget.value = Number(next[2]) || 0
+  }
   if (localProject.value && localProject.value.revision > 0) void loadHistory()
   if (localProject.value) void verifyCurrentProject()
 })
+watch(selectedHistory, (value, old) => {
+  if (value && value !== old && localProject.value) {
+    compareBase.value = value
+    compareTarget.value = localProject.value.revision
+    void loadComparisonDocuments()
+  }
+})
+watch([compareBase, compareTarget], () => { void loadComparisonDocuments() })
+
+function parseRevisionDocument(raw: any, expectedRevision: number, summary?: RevisionSummary): RevisionDocument {
+  const edit = raw?.edit
+  const source = edit?.source
+  const captions = Array.isArray(edit?.captions) ? edit.captions : null
+  if (!raw || raw.revision !== expectedRevision || typeof raw.intentId !== 'string' ||
+      !source || typeof source.inMs !== 'number' || typeof source.outMs !== 'number' || source.outMs <= source.inMs ||
+      !Array.isArray(captions) ||
+      captions.some((c: any) => !c || typeof c.id !== 'string' || typeof c.startMs !== 'number' ||
+                                typeof c.endMs !== 'number' || c.endMs <= c.startMs || typeof c.text !== 'string') ||
+      !['contain', 'cover'].includes(edit.layout) ||
+      !['standard', 'bold', 'minimal'].includes(edit.style || 'standard') ||
+      (edit.highlightWords !== undefined && (!Array.isArray(edit.highlightWords) || edit.highlightWords.some((w: any) => typeof w !== 'string')))) {
+    throw new Error('Invalid revision document')
+  }
+  const intentId = raw.intentId
+  const restorable = summary ? summary.restorable : intentId === localProject.value?.intentId
+  return {
+    revision: expectedRevision, intentId, restorable,
+    restoredFromRevision: typeof raw.restoredFromRevision === 'number' ? raw.restoredFromRevision : null,
+    inMs: source.inMs, outMs: source.outMs, durationMs: source.outMs - source.inMs,
+    layout: edit.layout, style: edit.style || 'standard',
+    highlightWords: (edit.highlightWords || []).filter((w: string) => w.trim()),
+    captions: captions.map((c: RevisionCaption) => ({ id: c.id, startMs: c.startMs, endMs: c.endMs, text: c.text })),
+  }
+}
+
+async function loadComparisonDocuments() {
+  const project = localProject.value
+  compareRequestGeneration++
+  const generation = compareRequestGeneration
+  compareMessage.value = ''
+  compareDocs.value = {}
+  if (!project || !compareBase.value || !compareTarget.value) return
+  const revisions = Array.from(new Set([compareBase.value, compareTarget.value])).sort((a, b) => a - b)
+  compareLoading.value = true
+  try {
+    const docs: Record<string, RevisionDocument> = {}
+    for (const revision of revisions) {
+      const summary = history.value.find(item => item.revision === revision)
+      const response = await apiFetch(
+        `/api/local/projects/${encodeURIComponent(project.id)}/revisions/${revision}`, { cache: 'no-store' })
+      if (!response.ok) throw new Error(`无法读取第 ${revision} 版。`)
+      const raw = await response.json()
+      if (generation !== compareRequestGeneration || localProject.value?.id !== project.id) return
+      docs[revision] = parseRevisionDocument(raw, revision, summary)
+    }
+    compareDocs.value = docs
+  } catch (e) {
+    if (generation === compareRequestGeneration) {
+      compareMessage.value = e instanceof Error && e.message.startsWith('无法读取')
+        ? e.message + '请检查版本是否存在或已被清理后重试。'
+        : '版本内容读取或校验失败，请刷新版本历史后重试。'
+    }
+  } finally {
+    if (generation === compareRequestGeneration) compareLoading.value = false
+  }
+}
+
+const comparison = computed(() => {
+  if (!compareBase.value || !compareTarget.value) return null
+  const base = compareDocs.value[String(compareBase.value)]
+  const target = compareDocs.value[String(compareTarget.value)]
+  if (!base || !target) return null
+  const metaChanges: string[] = []
+  if (base.inMs !== target.inMs || base.outMs !== target.outMs) {
+    const deltaSec = (target.durationMs - base.durationMs) / 1000
+    const delta = deltaSec === 0 ? '' : `（${deltaSec > 0 ? '+' : ''}${secondsText(deltaSec)} 秒）`
+    metaChanges.push(`片段范围：${clock(base.inMs)}—${clock(base.outMs)} → ${clock(target.inMs)}—${clock(target.outMs)}，时长 ${secondsText(base.durationMs)} 秒 → ${secondsText(target.durationMs)} 秒${delta}`)
+  }
+  if (base.layout !== target.layout) {
+    metaChanges.push(`画面构图：${layoutLabels[base.layout] || base.layout} → ${layoutLabels[target.layout] || target.layout}`)
+  }
+  if (base.style !== target.style) {
+    metaChanges.push(`字幕样式：${captionStyleLabels[base.style] || base.style} → ${captionStyleLabels[target.style] || target.style}`)
+  }
+  const wordsBefore = base.highlightWords.join('，') || '无'
+  const wordsAfter = target.highlightWords.join('，') || '无'
+  if (wordsBefore !== wordsAfter) metaChanges.push(`关键词高亮：${wordsBefore} → ${wordsAfter}`)
+
+  const targetById = new Map(target.captions.map(c => [c.id, c]))
+  const usedTarget = new Set<string>()
+  const rows: CaptionDiffRow[] = []
+  for (const left of base.captions) {
+    const right = targetById.get(left.id)
+    if (right) usedTarget.add(right.id)
+    if (!right) {
+      rows.push({ key: `removed-${left.id}`, state: 'removed', label: '仅基准版本有', before: left, after: null })
+    } else if (right.text !== left.text) {
+      const delta = Array.from(right.text).length - Array.from(left.text).length
+      const deltaText = delta !== 0 ? `（字数 ${delta > 0 ? '+' : ''}${delta}）` : ''
+      rows.push({ key: `changed-${left.id}`, state: 'changed', label: `文本修改${deltaText}`, before: left, after: right })
+    } else if (right.startMs !== left.startMs || right.endMs !== left.endMs) {
+      rows.push({ key: `shift-${left.id}`, state: 'same', label: '文本相同（片内起止秒随选段范围变化）', before: left, after: right })
+    } else {
+      rows.push({ key: `same-${left.id}`, state: 'same', label: '相同', before: left, after: right })
+    }
+  }
+  for (const right of target.captions) {
+    if (!usedTarget.has(right.id)) rows.push({ key: `added-${right.id}`, state: 'added', label: '仅对比版本有', before: null, after: right })
+  }
+  const counts = { changed: 0, removed: 0, added: 0 }
+  let timeShifted = 0
+  for (const row of rows) {
+    if (row.state !== 'same') counts[row.state]++
+    else if (row.before && row.after && (row.before.startMs !== row.after.startMs || row.before.endMs !== row.after.endMs)) timeShifted++
+  }
+  const parts = []
+  if (counts.changed) parts.push(`${counts.changed} 处文本修改`)
+  if (counts.removed || counts.added) parts.push(`${counts.removed} 条仅基准有、${counts.added} 条仅对比有`)
+  if (!parts.length) parts.push('字幕文本一致')
+  if (timeShifted) parts.push(`另 ${timeShifted} 条片内起止秒随范围变化`)
+  const summaryText = `字幕差异：${parts.join('；')}`
+  return { base, target, metaChanges, rows, summaryText }
+})
+
+function unsavedEditSummary(): string {
+  const project = localProject.value
+  if (!project) return '当前未保存修改会被替换。'
+  const parts: string[] = []
+  if (firstId.value && (savedEditVersion !== editVersion || selectedRange.value.outsideEdits > 0 || !project.hasCurrentRevision)) {
+    parts.push('当前未保存的字幕/选段修改')
+  }
+  if (hasUnsavedIntent()) parts.push('未提交的项目目标修改')
+  return parts.length ? `${parts.join('和')}会被替换；建议先下载需要的版本字幕或保存当前编辑。` : '当前未保存修改会被替换。'
+}
+
+function compareOptionLabel(item: RevisionSummary | { revision: number }): string {
+  const row = history.value.find(entry => entry.revision === item.revision)
+  if (row) {
+    const tags = [row.revision === localProject.value?.revision ? '当前' : '', row.restorable ? '' : '目标已变更', row.restoredFromRevision ? `由第 ${row.restoredFromRevision} 版还原` : ''].filter(Boolean).join('，')
+    return `第 ${row.revision} 版 · ${clock(row.inMs)}—${clock(row.outMs)}${tags ? '（' + tags + '）' : ''}`
+  }
+  return item.revision === localProject.value?.revision ? `第 ${item.revision} 版（当前）` : `第 ${item.revision} 版`
+}
+
+async function downloadHistorySrt(revision: number) {
+  const project = localProject.value
+  if (!project || historySrtRevision.value || saving.value) return
+  const projectId = project.id
+  historySrtRevision.value = revision
+  historySrtMessage.value = ''
+  historySrtError.value = false
+  try {
+    const response = await apiFetch(
+      `/api/local/projects/${encodeURIComponent(projectId)}/revisions/${revision}/subtitles.srt`, { cache: 'no-store' })
+    if (!response.ok) throw new Error('download failed')
+    const text = await response.text()
+    if (!text.trim() || !/^\d+\r?\n\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}/m.test(text)) throw new Error('invalid SRT')
+    if (localProject.value?.id !== projectId) return
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/srt;charset=utf-8' }))
+    try {
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `cutflow-v${revision}.srt`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+    historySrtMessage.value = `已下载第 ${revision} 版字幕（cutflow-v${revision}.srt）。`
+  } catch {
+    historySrtError.value = true
+    historySrtMessage.value = `第 ${revision} 版字幕下载失败（版本可能已不可访问或内容异常），未生成下载文件。`
+  } finally {
+    if (localProject.value?.id === projectId) historySrtRevision.value = 0
+  }
+}
 
 async function loadHistory(append = false) {
   const project = localProject.value
@@ -1030,6 +1257,11 @@ async function loadHistory(append = false) {
     history.value = append ? [...history.value, ...result.revisions] : result.revisions
     historyMore.value = result.hasMore
     historyMessage.value = ''
+    if (!compareBase.value || compareBase.value === compareTarget.value) {
+      const earlier = history.value.find(item => item.revision < (localProject.value?.revision || 0))
+      compareBase.value = earlier?.revision || 0
+    }
+    if (!compareTarget.value) compareTarget.value = localProject.value?.revision || 0
   } catch {
     if (generation === historyGeneration) historyMessage.value = '无法读取版本历史，请重试。'
   } finally { if (generation === historyGeneration) historyLoading.value = false }
@@ -1051,7 +1283,7 @@ async function restoreHistory() {
       return
     }
   }
-  if (!window.confirm(`将第 ${target} 版还原为新版本？当前未保存修改会被替换。`)) return
+  if (!window.confirm(`将第 ${target} 版还原为新版本？${unsavedEditSummary()}`)) return
   const request = pendingRestore ?? { projectId: project.id, key: crypto.randomUUID(), body }
   const recovery: ProjectRequestRecovery = { kind: 'restore', key: request.key, projectId: project.id }
   if (!rememberProjectRequest(recovery.kind, recovery.key, recovery.projectId)) {
@@ -2384,7 +2616,22 @@ async function submit() {
       <p v-if="keywordCheckState === 'checking'" class="hint" role="status">正在核对所选原文中的必含词…</p><p v-else-if="keywordCheckState === 'missing'" class="error" role="status">所选原文不包含必含词；修改字幕不能改变原声，请调整片段或先移除必含词。</p><div v-else-if="keywordCheckState === 'error'"><p class="warning" role="status">暂时无法核对必含词，请检查连接并重试。</p><button type="button" class="secondary" @click="checkSelectedKeyword">重试核对</button></div>
       <label for="layout">画面构图</label><select id="layout" v-model="layout"><option value="contain">完整画面，留边</option><option value="cover">居中裁切</option></select><label for="caption-style">字幕样式</label><select id="caption-style" v-model="captionStyle"><option value="standard">标准白字（与原样式一致）</option><option value="bold">醒目加粗（大字号描边）</option><option value="minimal">轻量小字（半透明底条）</option></select><label for="highlight-words">关键词高亮（可选）</label><input id="highlight-words" v-model="highlightInput" maxlength="400" placeholder="用逗号分隔，如：阴天, 布光"><p class="hint">按字面匹配字幕文字中的关键词并以暖金色高亮，最多 20 个词、每词 20 字；字幕样式或高亮变更会随版本保存，旧版本还原时一并保留。外置 SRT 不含颜色标签。</p><p class="hint">字幕以输入的每句原文为一条，切换范围会保留正在编辑的文字。</p><div v-for="s in submittedSentences" :key="s.id" class="caption-row"><label :for="`caption-${s.id}`">{{ clock(s.startMs) }} · 原文 {{ s.text }}</label><input :id="`caption-${s.id}`" v-model="captionEdits[s.id]" maxlength="100"><p v-if="Array.from(captionEdits[s.id] || '').length > 28" class="warning">这条字幕较长，渲染时可能换成多行并缩小字号，仍可能遮挡画面或难以阅读。请检查样片，必要时按实际语音时间拆分原文。</p></div><p v-if="validationError" class="error" role="alert">{{ validationError }}</p><p v-if="validation" class="success" role="status">{{ validation }}</p><button type="button" class="primary" :disabled="validating || !selectedRange.valid" @click="validateEdit">{{ validating ? '正在校验…' : '校验当前片段' }}</button></section>
     <section v-if="firstId" class="card editor"><h2>本地版本</h2><p class="hint">版本保存在本地数据库；更改项目目标后须重新保存，修改转写需要创建新项目。新项目将在创建 7 天后撤销访问并进入清理。</p><p v-if="localProject" class="hint">项目编号 {{ localProject.id }} · 请保留编号以便恢复</p><button v-if="!localProject" type="button" class="secondary" :disabled="saving" @click="createProject">创建本地项目</button><button v-else type="button" class="secondary" :disabled="saving || !canSaveSelection" @click="saveRevision">保存片段</button><p v-if="saveMessage" role="status">{{ saveMessage }}</p>
-      <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。</p><label for="history-revision">选择历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">第 {{ item.revision }} 版 · {{ clock(item.inMs) }}—{{ clock(item.outMs) }}{{ item.revision === localProject.revision ? '（当前）' : item.restorable ? '' : '（目标已变更）' }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p></details>
+      <details v-if="localProject && localProject.revision > 0"><summary>版本历史</summary><p class="hint">还原会创建新版本，并需要重新生成样片。可先对比任意两版字幕与样式，并直接下载对应版本字幕。</p><label for="history-revision">选择要还原的历史版本</label><select id="history-revision" v-model.number="selectedHistory" :disabled="saving || historyLoading"><option :value="0">请选择</option><option v-for="item in history" :key="item.revision" :value="item.revision" :disabled="!item.restorable || item.revision === localProject.revision">{{ compareOptionLabel(item) }}</option></select><p v-if="historyMessage" role="status" class="warning">{{ historyMessage }}</p><p><button type="button" class="secondary" :disabled="!selectedHistory || saving || uploadBusy || analysisBusy" @click="restoreHistory">还原为新版本</button> <button v-if="historyMore" type="button" class="secondary" :disabled="historyLoading" @click="loadHistory(true)">加载更多版本</button> <button type="button" class="secondary" :disabled="historyLoading" @click="loadHistory()">刷新版本</button></p>
+        <div class="history-compare" aria-labelledby="history-compare-title">
+          <h3 id="history-compare-title">版本对比预览</h3>
+          <p class="hint">只读查看两个版本的字幕、时长与样式差异，不会修改当前编辑或项目版本。字幕时间显示为片内相对秒数（与实际 SRT 一致）。</p>
+          <div class="row compare-selectors"><div><label for="compare-base">基准版本</label><select id="compare-base" v-model.number="compareBase" :disabled="compareLoading"><option v-for="item in history" :key="'base-'+item.revision" :value="item.revision">{{ compareOptionLabel(item) }}</option></select></div><div><label for="compare-target">对比版本</label><select id="compare-target" v-model.number="compareTarget" :disabled="compareLoading"><option v-for="item in history" :key="'target-'+item.revision" :value="item.revision">{{ compareOptionLabel(item) }}</option></select></div></div>
+          <p v-if="compareLoading" class="hint" role="status">正在读取对比版本…</p>
+          <p v-if="compareMessage" class="warning" role="status">{{ compareMessage }} <button type="button" class="secondary" :disabled="compareLoading" @click="loadComparisonDocuments">重新读取对比</button></p>
+          <div class="compare-downloads"><button type="button" class="secondary" :disabled="!!historySrtRevision || saving" @click="downloadHistorySrt(compareBase)">下载第 {{ compareBase }} 版字幕</button><button v-if="compareTarget !== compareBase" type="button" class="secondary" :disabled="!!historySrtRevision || saving" @click="downloadHistorySrt(compareTarget)">下载第 {{ compareTarget }} 版字幕</button></div>
+          <p v-if="historySrtMessage" class="hint" :class="{ error: historySrtError }" role="status">{{ historySrtMessage }}</p>
+          <template v-if="comparison">
+            <div class="compare-meta"><strong>设置差异</strong><p v-if="comparison.base.restoredFromRevision || comparison.target.restoredFromRevision" class="hint">第 {{ comparison.base.revision }} 版{{ comparison.base.restoredFromRevision ? `（由第 ${comparison.base.restoredFromRevision} 版还原）` : '' }} → 第 {{ comparison.target.revision }} 版{{ comparison.target.restoredFromRevision ? `（由第 ${comparison.target.restoredFromRevision} 版还原）` : '' }}</p><p v-if="!comparison.metaChanges.length" class="hint">片段范围、构图、字幕样式和高亮设置一致。</p><ul v-else><li v-for="line in comparison.metaChanges" :key="line">{{ line }}</li></ul></div>
+            <p class="compare-summary" role="status">{{ comparison.summaryText }}<template v-if="!comparison.base.restorable || !comparison.target.restorable">（含旧目标版本，仅作查看）</template></p>
+            <ul class="compare-rows"><li v-for="row in comparison.rows" :key="row.key" class="compare-row" :data-diff="row.state"><div class="compare-row-head"><strong>{{ row.label }}</strong><span class="hint"># {{ row.after?.id || row.before?.id }}</span></div><div v-if="row.before" class="compare-side"><span class="compare-tag">基准 {{ comparison.base.revision }} · 片内 {{ secondsText(row.before.startMs / 1000) }}s–{{ secondsText(row.before.endMs / 1000) }}s</span><p>{{ row.before.text }}</p></div><div v-if="row.after" class="compare-side"><span class="compare-tag">对比 {{ comparison.target.revision }} · 片内 {{ secondsText(row.after.startMs / 1000) }}s–{{ secondsText(row.after.endMs / 1000) }}s</span><p>{{ row.after.text }}</p></div></li></ul>
+          </template>
+        </div>
+      </details>
     </section>
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><button type="button" class="secondary" :disabled="subtitleDownloadBusy || saving" @click="downloadSubtitles">{{ subtitleDownloadBusy ? '字幕下载中…' : '下载当前版本字幕 (SRT)' }}</button><p v-if="subtitleDownloadState" role="status" class="hint">{{ subtitleDownloadState }}</p><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="retryMediaJob('preview')">{{ previewBusy ? '提交中…' : '重试样片' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportBusy || exportCancelBusy || saving" @click="retryMediaJob('export')">{{ exportBusy ? '提交中…' : '重试导出' }}</button><template v-if="exportReady"><video class="player" :src="`/api/local/jobs/${exportJob}/media`" controls playsinline preload="metadata" :aria-label="`第 ${exportRevision} 版成片播放器`" @error="exportPlaybackError = true" @loadedmetadata="exportPlaybackError = false"></video><p v-if="exportPlaybackError" class="warning" role="status">成片无法播放，请刷新导出状态或在支持的浏览器中打开。</p><a class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></template></section>

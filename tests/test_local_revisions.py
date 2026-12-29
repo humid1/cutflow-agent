@@ -123,6 +123,26 @@ class LocalRevisionsTest(unittest.TestCase):
         self.assertTrue(history['hasMore'])
         self.assertEqual(history['revisions'][0]['restoredFromRevision'], 1)
 
+    def test_historical_revision_documents_are_immutable_for_comparison(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'workers/media'))
+        from revision_render import revision_srt
+        sentences = [{'id': 's1', 'startMs': 0, 'endMs': 25000, 'text': '实验一'},
+                     {'id': 's2', 'startMs': 25000, 'endMs': 50000, 'text': '实验二'},
+                     {'id': 's3', 'startMs': 50000, 'endMs': 75000, 'text': '实验三'}]
+        proj = self.store.create(sentences, sentences, 75000, '', topic='对比')
+        p = proj
+        self.store.save(p['id'], p['intentId'], 0, 's1', 's2', [{'cueId': 's1', 'text': 'v1 字幕'}], 'contain')
+        self.store.save(p['id'], p['intentId'], 1, 's2', 's3', [], 'cover', style='bold')
+        snap1 = self.store.get(p['id'], 1)
+        self.assertEqual(snap1['revision'], 1)
+        self.assertEqual(self.store.get(p['id'], 2)['edit']['captions'][0]['text'], '实验二')
+        srt1 = revision_srt(snap1)
+        self.assertIn('v1 字幕', srt1)
+        self.assertIn('实验二', srt1)
+        self.assertNotIn('实验三', srt1)
+        self.assertNotIn('v1 字幕', revision_srt(self.store.get(p['id'], 2)))
+        self.assertEqual([row['revision'] for row in self.store.list_revisions(p['id'])['revisions']], [2, 1])
+
     def test_restore_rejects_old_intent_and_stale_concurrent_writer(self):
         p = self.project
         self.store.save(p['id'], p['intentId'], 0, 's1', 's1', [], 'contain')
