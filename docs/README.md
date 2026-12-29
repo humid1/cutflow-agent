@@ -84,6 +84,8 @@ H5 项目目标编辑保护：[实施计划](h5-intent-edit-safety-plan.md) · [
 
 H5 项目请求恢复线索持久化：[实施计划](h5-project-request-persistence-plan.md) · [三轮审计](audits/39-h5-project-request-persistence.md)。
 
+H5 后退缓存恢复与未保存输入保护：[实施计划](h5-bfcache-resume-plan.md) · [三轮审计](audits/40-h5-bfcache-resume.md)。
+
 安全进展：[认证与资源归属原语及接入条件](auth-implementation.md)。
 
 任务进展：[本机任务重试基础](job-retry-implementation.md)。

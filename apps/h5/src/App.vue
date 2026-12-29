@@ -168,6 +168,11 @@ const recentActivityKey = 'cutflow.local.recentActivity'
 const sessionChangeKey = 'cutflow.local.sessionChange'
 let sessionChannel: BroadcastChannel | null = null
 let sessionReloading = false
+let resumeEpoch = 0
+const resumeChecking = ref(false)
+const resumeMessage = ref('')
+const resumeHeading = ref<HTMLElement | null>(null)
+const resumeRetryButton = ref<HTMLButtonElement | null>(null)
 let sessionIdentity: string | null | undefined = undefined
 let sessionCheckSerial = 0
 let projectCheckBusy = false
@@ -440,7 +445,8 @@ function onSessionVisibilityChange() {
     video.value.pause()
     contextPlaybackMessage.value = '页面进入后台，回听已暂停；返回后可在播放器继续。'
   }
-  if (sessionReady.value && document.visibilityState === 'visible' && !sessionReloading) {
+  if (sessionReady.value && document.visibilityState === 'visible' && !sessionReloading &&
+      !document.documentElement.hasAttribute('data-cutflow-resume')) {
     void checkSession()
     void verifyCurrentProject()
   }
@@ -510,8 +516,66 @@ function onSessionStorageChange(event: StorageEvent) {
   if (event.key === sessionChangeKey && event.newValue !== null) reloadAfterExternalSessionChange()
 }
 
+function onPageHide(event: PageTransitionEvent) {
+  if (!event.persisted) return
+  resumeEpoch++
+  resumeChecking.value = false
+  resumeMessage.value = ''
+  // Synchronous DOM change: the browser must cache the covered workspace.
+  document.documentElement.setAttribute('data-cutflow-resume', '')
+}
+
+async function resumeCachedWorkspace() {
+  if (sessionReloading) return
+  const epoch = ++resumeEpoch
+  resumeChecking.value = true
+  resumeMessage.value = ''
+  await nextTick()
+  resumeHeading.value?.focus()
+  try {
+    if (!sessionReady.value) {
+      reloadAfterExternalSessionChange(true)
+      return
+    }
+    if (!(await checkSession())) throw new Error('Session verification failed')
+    const project = localProject.value
+    if (project) {
+      const controller = new AbortController()
+      const timeout = window.setTimeout(() => controller.abort(), 10000)
+      try {
+        const response = await apiFetch(`/api/local/projects/${encodeURIComponent(project.id)}/availability`,
+                                        { cache: 'no-store', signal: controller.signal })
+        if (epoch !== resumeEpoch || sessionReloading || localProject.value !== project) throw new Error('Workspace changed')
+        if (response.status === 404) {
+          forgetDeletedProject(project.id, inputVersion, editVersion, true, uploadedId.value)
+          projects.value = projects.value.filter(item => item.id !== project.id)
+          deleteTarget.value = null
+          deletionMessage.value = '当前项目已到期或不可访问，页面内容已清除；未保存的修改无法恢复。'
+          void loadDeletions()
+          void loadProjects()
+        } else if (!response.ok) throw new Error('Project verification failed')
+      } finally { window.clearTimeout(timeout) }
+    }
+    if (epoch !== resumeEpoch || sessionReloading) return
+    document.documentElement.removeAttribute('data-cutflow-resume')
+    await nextTick()
+    if (epoch === resumeEpoch) (document.querySelector<HTMLElement>('.caption-row input:not(:disabled)') || document.getElementById('topic'))?.focus()
+  } catch {
+    if (epoch === resumeEpoch && !sessionReloading) {
+      resumeMessage.value = '无法确认页面状态，请检查本地服务后重试。'
+      resumeChecking.value = false
+      await nextTick()
+      if (epoch === resumeEpoch) resumeRetryButton.value?.focus()
+    }
+  } finally {
+    if (epoch === resumeEpoch) resumeChecking.value = false
+  }
+}
+
 function onPageShow(event: PageTransitionEvent) {
-  if (event.persisted) reloadAfterExternalSessionChange(true)
+  if (!event.persisted) return
+  document.documentElement.setAttribute('data-cutflow-resume', '')
+  void resumeCachedWorkspace()
 }
 
 function reloadForSessionChange(keepRecoveryAccount?: string) {
@@ -630,6 +694,7 @@ async function startWorkspace() {
 onMounted(async () => {
   window.addEventListener('beforeunload', warnBeforeUnload)
   window.addEventListener('storage', onSessionStorageChange)
+  window.addEventListener('pagehide', onPageHide)
   window.addEventListener('pageshow', onPageShow)
   document.addEventListener('visibilitychange', onSessionVisibilityChange)
   window.visualViewport?.addEventListener('resize', keepCaptionVisible)
@@ -638,7 +703,7 @@ onMounted(async () => {
     sessionChannel.onmessage = () => reloadAfterExternalSessionChange()
   } catch { /* Storage event is an alternate signal. */ }
   projectCheckTimer = window.setInterval(() => {
-    if (document.visibilityState === 'visible') void verifyCurrentProject()
+    if (document.visibilityState === 'visible' && !document.documentElement.hasAttribute('data-cutflow-resume')) void verifyCurrentProject()
   }, 30000)
   await initializeSession()
 })
@@ -777,6 +842,7 @@ function forgetDeletedProject(id: string, inputSnapshot: number, editSnapshot: n
 }
 
 async function verifyCurrentProject() {
+  if (document.documentElement.hasAttribute('data-cutflow-resume')) return
   const project = localProject.value
   if (!project || projectCheckBusy || sessionReloading || !sessionReady.value) return
   projectCheckBusy = true
@@ -1623,7 +1689,7 @@ async function uploadVideo() {
     uploadMessage.value = e instanceof TypeError ? '网络中断，请重试以恢复进度。' : (e as Error).message
   } finally { uploadBusy.value = false }
 }
-onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); window.clearInterval(projectCheckTimer); window.removeEventListener('storage', onSessionStorageChange); window.removeEventListener('pageshow', onPageShow); document.removeEventListener('visibilitychange', onSessionVisibilityChange); window.visualViewport?.removeEventListener('resize', keepCaptionVisible); window.cancelAnimationFrame(captionViewportFrame); sessionChannel?.close(); analysisGeneration++; previewGeneration++; exportGeneration++; keywordCheckGeneration++; keywordCheckController?.abort(); window.clearTimeout(keywordCheckTimer); window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
+onBeforeUnmount(() => { window.removeEventListener('beforeunload', warnBeforeUnload); window.clearInterval(projectCheckTimer); window.removeEventListener('storage', onSessionStorageChange); window.removeEventListener('pagehide', onPageHide); window.removeEventListener('pageshow', onPageShow); document.removeEventListener('visibilitychange', onSessionVisibilityChange); window.visualViewport?.removeEventListener('resize', keepCaptionVisible); window.cancelAnimationFrame(captionViewportFrame); sessionChannel?.close(); analysisGeneration++; previewGeneration++; exportGeneration++; keywordCheckGeneration++; keywordCheckController?.abort(); window.clearTimeout(keywordCheckTimer); window.clearTimeout(analysisTimer); window.clearTimeout(previewTimer); window.clearTimeout(exportTimer); if (mediaUrl.value) URL.revokeObjectURL(mediaUrl.value) })
 function taskStage(stage: string, kind: 'analyze' | 'preview' | 'export') {
   const labels: Record<string, string> = {
     starting: '准备任务', probe: '检查素材', extract_audio: '提取音频', transcribe: '识别语音',
@@ -2214,6 +2280,12 @@ async function submit() {
 </script>
 
 <template>
+  <section id="resume-guard" class="card resume-guard" aria-labelledby="resume-title">
+    <h2 id="resume-title" ref="resumeHeading" tabindex="-1">正在恢复页面</h2>
+    <p v-if="resumeMessage" class="warning" role="alert">{{ resumeMessage }}</p>
+    <p v-else class="hint" role="status">正在确认会话与项目状态，未保存的输入暂留在此页面。</p>
+    <button v-if="resumeMessage" id="resume-retry" ref="resumeRetryButton" type="button" class="primary" :disabled="resumeChecking" @click="resumeCachedWorkspace">{{ resumeChecking ? '正在核验…' : '重试核验' }}</button>
+  </section>
   <main class="shell">
     <header class="header"><span class="mark">剪</span><div><strong>剪序</strong><span class="sub">自动剪辑工作台</span></div><span class="badge">本地预览</span><button v-if="sessionReady && authRequired && authenticated" type="button" class="secondary logout" :disabled="authBusy" @click="logout">退出登录</button></header>
     <p v-if="authRequired && authenticated && authMessage" class="error" role="alert">{{ authMessage }}</p>
