@@ -25,6 +25,8 @@ type RevisionDocument = {
   intentId: string
   restorable: boolean
   restoredFromRevision: number | null
+  sourceFirst: string
+  sourceLast: string
   inMs: number
   outMs: number
   durationMs: number
@@ -39,6 +41,20 @@ type CaptionDiffRow = {
   label: string
   before: RevisionCaption | null
   after: RevisionCaption | null
+}
+type SavedSubtitleRow = {
+  index: number
+  id: string
+  startMs: number
+  endMs: number
+  durationMs: number
+  chars: number
+  units: number
+  estimatedLines: number
+  shrinksFont: boolean
+  text: string
+  warnings: string[]
+  invalid: boolean
 }
 const topic = ref('')
 const keyword = ref('')
@@ -80,7 +96,7 @@ const sourceError = ref('')
 const contextPlaybackEnd = ref<number | null>(null)
 const contextPlaybackMessage = ref('')
 let contextPlaybackGeneration = 0
-watch(sourceUrl, () => { sourceError.value = ''; selectedDuration.value = null; contextPlaybackEnd.value = null; contextPlaybackMessage.value = ''; contextPlaybackGeneration++ })
+watch(sourceUrl, () => { sourceError.value = ''; selectedDuration.value = null; contextPlaybackEnd.value = null; contextPlaybackMessage.value = ''; contextPlaybackGeneration++; clearCandidateCompare() })
 const analysisJob = ref('')
 const analysisJobStatus = ref('')
 const analysisWarning = ref('')
@@ -120,6 +136,23 @@ const selectedRange = computed(() => {
 })
 const keywordCheckState = ref<'idle' | 'checking' | 'matched' | 'missing' | 'error'>('idle')
 const canSaveSelection = computed(() => selectedRange.value.valid && (!keyword.value || keywordCheckState.value === 'matched'))
+const editorMatchesSaved = computed(() => {
+  const project = localProject.value
+  const doc = baselineEdit.value
+  if (!project || !project.hasCurrentRevision) return false
+  if (selectedRange.value.outsideEdits > 0) return false
+  if (!doc || doc.revision !== project.revision || doc.projectId !== project.id) {
+    return savedEditVersion === editVersion
+  }
+  if (doc.sourceFirst !== firstId.value || doc.sourceLast !== lastId.value ||
+      doc.layout !== layout.value || doc.style !== captionStyle.value ||
+      doc.highlightWords.join('\n') !== parsedHighlightWords().join('\n')) return false
+  const draft = draftRevisionDocument()
+  if (!draft || draft.captions.length !== doc.captions.length) return false
+  return doc.captions.every((cap, idx) => draft.captions[idx]!.id === cap.id && draft.captions[idx]!.text === cap.text &&
+                                        draft.captions[idx]!.startMs === cap.startMs && draft.captions[idx]!.endMs === cap.endMs)
+})
+const hasUnsavedEditChanges = computed(() => !!localProject.value && firstId.value ? !editorMatchesSaved.value : false)
 let keywordCheckGeneration = 0
 let keywordCheckTimer: number | undefined
 let keywordCheckController: AbortController | null = null
@@ -161,8 +194,168 @@ let compareRequestGeneration = 0
 const historySrtRevision = ref(0)
 const historySrtMessage = ref('')
 const historySrtError = ref(false)
+const candidateCompare = ref<Candidate[]>([])
+const candidateCompareMessage = ref('')
+const candidatePlayingKey = ref('')
+const candidateQueueActive = ref(false)
+const candidateQueueIndex = ref(-1)
+const candidateQueueDone = ref(false)
 const layoutLabels: Record<string, string> = { contain: '完整画面，留边', cover: '居中裁切' }
 const captionStyleLabels: Record<string, string> = { standard: '标准白字', bold: '醒目加粗', minimal: '轻量小字' }
+const savedExportDoc = ref<RevisionDocument | null>(null)
+const baselineEdit = ref<{ projectId: string; revision: number; sourceFirst: string; sourceLast: string; layout: string; style: string; highlightWords: string[]; captions: RevisionCaption[] } | null>(null)
+
+function baselineFromEdit(projectId: string, revision: number, edit: any): boolean {
+  const source = edit?.source
+  if (!source || typeof source.inMs !== 'number' || typeof source.outMs !== 'number' || !Array.isArray(edit.captions)) return false
+  baselineEdit.value = {
+    projectId, revision,
+    sourceFirst: String(source.firstSentenceId || ''), sourceLast: String(source.lastSentenceId || ''),
+    layout: edit.layout, style: edit.style || 'standard',
+    highlightWords: (edit.highlightWords || []).filter((w: string) => typeof w === 'string' && w.trim()),
+    captions: edit.captions.map((c: any) => ({ id: c.id, startMs: c.startMs, endMs: c.endMs, text: c.text })),
+  }
+  return true
+}
+const savedExportDocLoading = ref(false)
+const savedExportDocError = ref('')
+let savedExportDocSerial = 0
+function clearCandidateCompare() {
+  candidateCompare.value = []
+  candidateCompareMessage.value = ''
+  candidatePlayingKey.value = ''
+  candidateQueueActive.value = false
+  candidateQueueIndex.value = -1
+  candidateQueueDone.value = false
+}
+
+function candidateKey(item: Candidate): string {
+  return `${item.inMs}-${item.outMs}-${item.firstSentenceId}-${item.lastSentenceId}`
+}
+function candidateLabel(item: Candidate): string {
+  const index = candidates.value?.findIndex(entry => candidateKey(entry) === candidateKey(item)) ?? -1
+  return index >= 0 ? `候选 ${index + 1}` : '对比片段'
+}
+function candidateIsCompared(item: Candidate): boolean {
+  return candidateCompare.value.some(entry => candidateKey(entry) === candidateKey(item))
+}
+function candidateRangeSentences(item: Candidate): Sentence[] {
+  const start = submittedSentences.value.findIndex(s => s.id === item.firstSentenceId)
+  const end = submittedSentences.value.findIndex(s => s.id === item.lastSentenceId)
+  return start < 0 || end < start ? [] : submittedSentences.value.slice(start, end + 1)
+}
+function normalizeForKeyword(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/\s+/g, '')
+}
+function candidateKeywordPreview(item: Candidate): { keyword: string; matched: boolean | null } {
+  const kw = keyword.value.trim()
+  if (!kw) return { keyword: '', matched: null }
+  const norm = normalizeForKeyword(kw)
+  const matched = candidateRangeSentences(item).some(s => normalizeForKeyword(s.text).includes(norm))
+  return { keyword: kw, matched }
+}
+function candidateDurationDelta(item: Candidate): string {
+  const diff = (item.outMs - item.inMs) - duration.value * 1000
+  if (Math.abs(diff) <= 5000) return `接近目标 ${duration.value} 秒`
+  return `${diff > 0 ? '比目标长' : '比目标短'} ${secondsText(Math.abs(diff))} 秒`
+}
+function toggleCandidateCompare(item: Candidate) {
+  candidateCompareMessage.value = ''
+  candidateQueueDone.value = false
+  const key = candidateKey(item)
+  if (candidateIsCompared(item)) {
+    candidateCompare.value = candidateCompare.value.filter(entry => candidateKey(entry) !== key)
+    if (candidatePlayingKey.value === key || candidateQueueActive.value) stopCandidatePlayback('已调整对比列表并停止回听。')
+    if (candidateCompare.value.length === 0) { candidateQueueIndex.value = -1; candidatePlayingKey.value = '' }
+    return
+  }
+  if (candidateCompare.value.length >= 3) {
+    candidateCompareMessage.value = '最多同时对比 3 个候选；请先移出一个候选再加入。'
+    return
+  }
+  candidateCompare.value = [...candidateCompare.value, item]
+}
+
+watch([topic, keyword, duration, transcript], () => {
+  clearCandidateCompare()
+}, { flush: 'sync' })
+watch(() => candidates.value === null ? 'null' : candidates.value.length, () => {
+  if (!candidates.value) clearCandidateCompare()
+})
+
+function stopCandidatePlayback(message?: string) {
+  contextPlaybackGeneration++
+  if (video.value) video.value.pause()
+  contextPlaybackEnd.value = null
+  candidatePlayingKey.value = ''
+  candidateQueueActive.value = false
+  candidateQueueIndex.value = -1
+  contextPlaybackMessage.value = message || '已停止回听。'
+}
+
+function startCandidateSegment(item: Candidate, queueActive: boolean, queueIndex: number) {
+  const player = video.value
+  if (!player) return
+  const start = item.inMs / 1000
+  const end = item.outMs / 1000
+  candidatePlayingKey.value = candidateKey(item)
+  try {
+    player.currentTime = start
+    contextPlaybackEnd.value = end
+    contextPlaybackMessage.value = queueActive
+      ? `对比连播 ${queueIndex + 1}/${candidateCompare.value.length}：正在播放 ${candidateLabel(item)}（原片 ${clock(start * 1000)}–${clock(end * 1000)}，切点内音频）`
+      : `正在单独回听 ${candidateLabel(item)}（原片 ${clock(start * 1000)}–${clock(end * 1000)}）`
+    const generation = contextPlaybackGeneration
+    void player.play().catch(() => {
+      if (generation !== contextPlaybackGeneration) return
+      contextPlaybackMessage.value = '无法自动播放，请点击原片播放器的播放键；播放到本段结尾后会继续下一条对比候选。'
+    })
+  } catch {
+    contextPlaybackEnd.value = null
+    contextPlaybackMessage.value = '暂时无法定位，请等待原片加载后重试。'
+  }
+}
+
+function playCandidateAlone(item: Candidate) {
+  const player = video.value
+  if (!player || sourceError.value) return
+  const key = candidateKey(item)
+  if (candidatePlayingKey.value === key && !player.paused) {
+    stopCandidatePlayback('已暂停当前候选回听。')
+    return
+  }
+  contextPlaybackGeneration++
+  candidateQueueActive.value = false
+  candidateQueueIndex.value = -1
+  candidateQueueDone.value = false
+  startCandidateSegment(item, false, 0)
+}
+
+function playCandidateQueue() {
+  if (!video.value || sourceError.value || candidateCompare.value.length < 2) return
+  stopCandidatePlayback()
+  contextPlaybackGeneration++
+  candidateQueueActive.value = true
+  candidateQueueIndex.value = 0
+  candidateQueueDone.value = false
+  startCandidateSegment(candidateCompare.value[0]!, true, 0)
+}
+
+function advanceCandidateQueue(): boolean {
+  if (!candidateQueueActive.value) return false
+  const nextIndex = candidateQueueIndex.value + 1
+  if (nextIndex < candidateCompare.value.length) {
+    candidateQueueIndex.value = nextIndex
+    startCandidateSegment(candidateCompare.value[nextIndex]!, true, nextIndex)
+    return true
+  }
+  candidateQueueActive.value = false
+  candidatePlayingKey.value = ''
+  candidateQueueIndex.value = -1
+  candidateQueueDone.value = true
+  contextPlaybackMessage.value = `对比连播结束（已依次播放 ${candidateCompare.value.length} 个候选的切点内片段）。`
+  return true
+}
 const previewState = ref('')
 const previewJob = ref('')
 const previewBusy = ref(false)
@@ -475,6 +668,8 @@ function onSessionVisibilityChange() {
   if (document.visibilityState === 'hidden' && contextPlaybackEnd.value !== null && video.value && !video.value.paused) {
     contextPlaybackGeneration++
     video.value.pause()
+    candidateQueueActive.value = false
+    candidatePlayingKey.value = ''
     contextPlaybackMessage.value = '页面进入后台，回听已暂停；返回后可在播放器继续。'
   }
   if (sessionReady.value && document.visibilityState === 'visible' && !sessionReloading &&
@@ -927,11 +1122,99 @@ function expiryLabel(expiresAt: number | null) {
   return expiresAt ? `到期：${new Date(expiresAt * 1000).toLocaleString()}` : '旧项目未启用自动到期'
 }
 
+function eastAsianWidthUnits(text: string): number {
+  let units = 0
+  for (const ch of Array.from(text)) {
+    const code = ch.codePointAt(0) || 0
+    const wide = (code >= 0x1100 && code <= 0x115f) || (code >= 0x2e80 && code <= 0xa4cf) ||
+      (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe30 && code <= 0xfe4f) || (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x1f300 && code <= 0x1faff) || (code >= 0x20000 && code <= 0x3fffd)
+    units += wide || ch === 'M' || ch === 'm' || ch === 'W' || ch === 'w' ? 2 : 1
+  }
+  return units
+}
+
+async function loadSavedExportDocument() {
+  const project = localProject.value
+  const serial = ++savedExportDocSerial
+  savedExportDoc.value = null
+  savedExportDocError.value = ''
+  savedExportDocLoading.value = false
+  if (!project || !project.hasCurrentRevision || project.revision <= 0) return
+  const projectId = project.id
+  const revision = project.revision
+  savedExportDocLoading.value = true
+  try {
+    const response = await apiFetch(
+      `/api/local/projects/${encodeURIComponent(projectId)}/revisions/${revision}`, { cache: 'no-store' })
+    if (!response.ok) throw new Error('read failed')
+    const raw = await response.json()
+    if (serial !== savedExportDocSerial || localProject.value?.id !== projectId || localProject.value?.revision !== revision) return
+    savedExportDoc.value = parseRevisionDocument(raw, revision)
+  } catch {
+    if (serial === savedExportDocSerial) savedExportDocError.value = '无法读取当前已保存版本的字幕预览，请检查本地服务后重试。'
+  } finally {
+    if (serial === savedExportDocSerial) savedExportDocLoading.value = false
+  }
+}
+watch(() => [localProject.value?.id, localProject.value?.revision, localProject.value?.hasCurrentRevision],
+      () => { void loadSavedExportDocument() }, { immediate: true })
+
+const exportPreviewRows = computed<SavedSubtitleRow[]>(() => {
+  const doc = savedExportDoc.value
+  if (!doc) return []
+  return doc.captions.map((caption, index) => {
+    const chars = Array.from(caption.text).length
+    const units = eastAsianWidthUnits(caption.text)
+    const perLine = units > 48 ? 18 : 12
+    const estimatedLines = units === 0 ? 0 : Math.max(1, Math.ceil(units / perLine))
+    const durationMs = caption.endMs - caption.startMs
+    const warnings: string[] = []
+    let invalid = false
+    if (!caption.text.trim() || Array.from(caption.text).length > 100 || /[\x00\r\n]/.test(caption.text) ||
+        durationMs <= 0 || durationMs < 10 || caption.endMs > doc.durationMs) {
+      invalid = true
+      warnings.push('格式不符合渲染要求（空白、换行、超 100 字或时间越界）')
+    }
+    if (durationMs < 800) warnings.push(`阅读时长偏短（${secondsText(durationMs)} 秒 < 0.8 秒）`)
+    if (units > 48 || chars > 28) {
+      warnings.push(`长字幕：${chars} 字 / 估算宽 ${units} 单位，预计缩字并排约 ${estimatedLines} 行`)
+    } else if (estimatedLines >= 3) {
+      warnings.push(`换行较密（估算约 ${estimatedLines} 行）`)
+    }
+    return { index: index + 1, id: caption.id, startMs: caption.startMs, endMs: caption.endMs, durationMs,
+             chars, units, estimatedLines, shrinksFont: units > 48, text: caption.text, warnings, invalid }
+  })
+})
+
+const exportPreviewSummary = computed(() => {
+  const rows = exportPreviewRows.value
+  const warnRows = rows.filter(row => row.warnings.length && !row.invalid)
+  const invalidRows = rows.filter(row => row.invalid)
+  return { total: rows.length, warnings: warnRows.length, invalid: invalidRows.length }
+})
+
+const exportPreviewBlocking = computed(() => {
+  if (!localProject.value?.hasCurrentRevision) return false
+  if (savedExportDocLoading.value) return '正在读取导出字幕预览，请稍候。'
+  if (savedExportDocError.value || !savedExportDoc.value || savedExportDoc.value.revision !== localProject.value.revision) {
+    return '请先确认导出字幕预览已成功加载。'
+  }
+  if (exportPreviewSummary.value.invalid > 0) return `有 ${exportPreviewSummary.value.invalid} 行字幕不符合渲染要求，请先修改并重新保存。`
+  if (!previewReady.value) return ''
+  return ''
+})
+
 function exportConfirmation(revision: number, expiresAt: number | null | undefined, retry = false) {
   const duration = selectedRange.value.durationMs
   const durationText = duration === undefined ? '时长未知，请重新读取项目' : `时长 ${secondsText(duration)} 秒`
   const expiry = expiresAt === undefined ? '到期时间请在项目列表查看' : expiryLabel(expiresAt)
-  return `确认${retry ? '重试' : ''}导出第 ${revision} 版？\n${durationText} · 1080×1920\n${expiry}\n成片使用当前样片的内容。`
+  const summary = exportPreviewSummary.value
+  const previewLine = summary.total
+    ? `硬字幕预览：共 ${summary.total} 行${summary.warnings ? `，${summary.warnings} 行有换行/时长预警` : '，无长字幕或时长预警'}。`
+    : ''
+  return `确认${retry ? '重试' : ''}导出第 ${revision} 版？\n${durationText} · 1080×1920\n${expiry}\n${previewLine}成片使用当前已保存样片对应的字幕内容。`
 }
 
 async function restoreProject(discardPending = false) {
@@ -999,6 +1282,10 @@ async function restoreProject(discardPending = false) {
     pendingExport = null
     localProject.value = { id: project.id, intentId: project.intentId, revision: project.revision,
       hasCurrentRevision: project.hasCurrentRevision, expiresAt: project.expiresAt }
+    baselineEdit.value = null
+    if (project.hasCurrentRevision && project.latestRevision?.revision === project.revision) {
+      baselineFromEdit(project.id, project.revision, project.latestRevision.edit)
+    }
     editingIntent.value = false
     selectedFile.value = null
     if (videoFileInput.value) videoFileInput.value.value = ''
@@ -1092,6 +1379,7 @@ function parseRevisionDocument(raw: any, expectedRevision: number, summary?: Rev
   return {
     revision: expectedRevision, intentId, restorable,
     restoredFromRevision: typeof raw.restoredFromRevision === 'number' ? raw.restoredFromRevision : null,
+    sourceFirst: String(source.firstSentenceId || ''), sourceLast: String(source.lastSentenceId || ''),
     inMs: source.inMs, outMs: source.outMs, durationMs: source.outMs - source.inMs,
     layout: edit.layout, style: edit.style || 'standard',
     highlightWords: (edit.highlightWords || []).filter((w: string) => w.trim()),
@@ -1099,18 +1387,59 @@ function parseRevisionDocument(raw: any, expectedRevision: number, summary?: Rev
   }
 }
 
+const DRAFT_REVISION_ID = -1
+function draftRevisionDocument(): RevisionDocument | null {
+  const project = localProject.value
+  const range = selectedRange.value
+  if (!project || !firstId.value || range.startMs === undefined || range.endMs === undefined) return null
+  const startMs = range.startMs
+  const endMs = range.endMs
+  const captions: RevisionCaption[] = []
+  for (const sentence of submittedSentences.value) {
+    if (sentence.endMs <= startMs || sentence.startMs >= endMs) continue
+    captions.push({
+      id: sentence.id,
+      startMs: Math.max(startMs, sentence.startMs) - startMs,
+      endMs: Math.min(endMs, sentence.endMs) - startMs,
+      text: captionEdits.value[sentence.id] ?? sentence.text,
+    })
+  }
+  return {
+    revision: DRAFT_REVISION_ID, intentId: project.intentId, restorable: false, restoredFromRevision: null,
+    sourceFirst: firstId.value, sourceLast: lastId.value,
+    inMs: startMs, outMs: endMs, durationMs: endMs - startMs,
+    layout: layout.value, style: captionStyle.value, highlightWords: parsedHighlightWords(), captions,
+  }
+}
+
+function revisionSideLabel(doc: RevisionDocument, prefix: string): string {
+  return doc.revision === DRAFT_REVISION_ID ? `${prefix}草稿` : `${prefix} ${doc.revision} 版`
+}
+function comparisonCardTitle(doc: RevisionDocument): string {
+  return doc.revision === DRAFT_REVISION_ID ? '当前未保存草稿' : `第 ${doc.revision} 版`
+}
+
 async function loadComparisonDocuments() {
   const project = localProject.value
   compareRequestGeneration++
   const generation = compareRequestGeneration
   compareMessage.value = ''
-  compareDocs.value = {}
   if (!project || !compareBase.value || !compareTarget.value) return
-  const revisions = Array.from(new Set([compareBase.value, compareTarget.value])).sort((a, b) => a - b)
-  compareLoading.value = true
+  const revisions = Array.from(new Set([compareBase.value, compareTarget.value]))
+    .filter(value => value !== DRAFT_REVISION_ID)
+    .sort((a, b) => a - b)
+  const missing = revisions.filter(value => {
+    const cached = compareDocs.value[String(value)]
+    return !cached || cached.intentId !== project.intentId || value === project.revision
+  })
+  const needsSavedBaseline = compareBase.value === DRAFT_REVISION_ID || compareTarget.value === DRAFT_REVISION_ID
+  if (needsSavedBaseline && project.revision > 0 && project.hasCurrentRevision && !revisions.includes(project.revision)) {
+    missing.push(project.revision)
+  }
+  compareLoading.value = missing.length > 0
   try {
     const docs: Record<string, RevisionDocument> = {}
-    for (const revision of revisions) {
+    for (const revision of missing) {
       const summary = history.value.find(item => item.revision === revision)
       const response = await apiFetch(
         `/api/local/projects/${encodeURIComponent(project.id)}/revisions/${revision}`, { cache: 'no-store' })
@@ -1119,7 +1448,8 @@ async function loadComparisonDocuments() {
       if (generation !== compareRequestGeneration || localProject.value?.id !== project.id) return
       docs[revision] = parseRevisionDocument(raw, revision, summary)
     }
-    compareDocs.value = docs
+    if (generation !== compareRequestGeneration) return
+    compareDocs.value = { ...compareDocs.value, ...docs }
   } catch (e) {
     if (generation === compareRequestGeneration) {
       compareMessage.value = e instanceof Error && e.message.startsWith('无法读取')
@@ -1131,10 +1461,48 @@ async function loadComparisonDocuments() {
   }
 }
 
+const draftStatus = computed(() => {
+  const project = localProject.value
+  if (!project) return { dirty: false, lines: [] as string[] }
+  const lines: string[] = []
+  const sentences = submittedSentences.value
+  const editedIds = sentences.filter(s => (captionEdits.value[s.id] ?? s.text) !== s.text).map(s => s.id)
+  const outsideCount = selectedRange.value.outsideEdits || 0
+  if (outsideCount) lines.push(`${outsideCount} 条选段范围外的修改不会包含在本次保存中（对应句子 ${editedIds.filter(id => !comparisonDraftInRange(id)).join('、') || '见编辑器'}）`)
+  if (project.hasCurrentRevision && compareDocs.value[String(project.revision)]) {
+    const saved = compareDocs.value[String(project.revision)]!
+    const savedMap = new Map(saved.captions.map(c => [c.id, c]))
+    const draft = draftRevisionDocument()
+    if (draft) {
+      const changedText = draft.captions.filter(c => savedMap.has(c.id) && savedMap.get(c.id)!.text !== c.text)
+      const addedInRange = draft.captions.filter(c => !savedMap.has(c.id))
+      const removedInRange = saved.captions.filter(c => !draft.captions.some(d => d.id === c.id))
+      if (changedText.length) lines.push(`未保存的字幕文本改动：${changedText.length} 句（${changedText.map(c => c.id).join('、')}）`)
+      if (addedInRange.length) lines.push(`未保存的新纳入字幕：${addedInRange.map(c => c.id).join('、')}`)
+      if (removedInRange.length) lines.push(`未保存的范围移出字幕：${removedInRange.map(c => c.id).join('、')}`)
+    }
+  } else {
+    const modifiedCount = editedIds.length - outsideCount
+    if (modifiedCount > 0) lines.push(`当前有 ${modifiedCount} 句范围内字幕与原文不同且尚未保存`)
+  }
+  const savedEditChanged = hasUnsavedEditChanges.value
+  if (savedEditChanged && !lines.length) lines.push('当前编辑器状态与已保存版本不同（首尾范围、样式或高亮设置），尚未保存')
+  if (hasUnsavedIntent()) lines.push('另有未提交的项目目标修改（不影响本对比，提交后需重新选段保存）')
+  return { dirty: lines.length > 0, lines }
+})
+
+function comparisonDraftInRange(id: string): boolean {
+  return draftRevisionDocument()?.captions.some(c => c.id === id) || false
+}
+
+function compareSideDocument(value: number): RevisionDocument | undefined {
+  return value === DRAFT_REVISION_ID ? draftRevisionDocument() || undefined : compareDocs.value[String(value)]
+}
+
 const comparison = computed(() => {
   if (!compareBase.value || !compareTarget.value) return null
-  const base = compareDocs.value[String(compareBase.value)]
-  const target = compareDocs.value[String(compareTarget.value)]
+  const base = compareSideDocument(compareBase.value)
+  const target = compareSideDocument(compareTarget.value)
   if (!base || !target) return null
   const metaChanges: string[] = []
   if (base.inMs !== target.inMs || base.outMs !== target.outMs) {
@@ -1192,7 +1560,7 @@ function unsavedEditSummary(): string {
   const project = localProject.value
   if (!project) return '当前未保存修改会被替换。'
   const parts: string[] = []
-  if (firstId.value && (savedEditVersion !== editVersion || selectedRange.value.outsideEdits > 0 || !project.hasCurrentRevision)) {
+  if (firstId.value && hasUnsavedEditChanges.value) {
     parts.push('当前未保存的字幕/选段修改')
   }
   if (hasUnsavedIntent()) parts.push('未提交的项目目标修改')
@@ -1597,6 +1965,7 @@ async function saveRevision() {
     if (!Number.isSafeInteger(result.revision) || result.revision <= 0) throw new Error('保存结果未知，请直接重试当前内容。')
     project.revision = result.revision
     project.hasCurrentRevision = true
+    if (editSnapshot === editVersion && result.edit) baselineFromEdit(project.id, result.revision, result.edit)
     void loadProjects()
     if (editSnapshot === editVersion) savedEditVersion = editVersion
     previewGeneration++
@@ -1690,6 +2059,8 @@ function sourceMetadata(event: Event) {
   selectedDuration.value = selectedFile.value && Number.isFinite(seconds) && seconds > 0 ? seconds : null
 }
 function sourcePlaybackError() {
+  candidateQueueActive.value = false
+  candidatePlayingKey.value = ''
   selectedDuration.value = null
   contextPlaybackGeneration++
   contextPlaybackEnd.value = null
@@ -2013,7 +2384,8 @@ async function requestExport() {
   if (!project || !project.hasCurrentRevision || !previewReady.value || !previewJob.value || exportBusy.value || exportCancelBusy.value) return
   if (pendingRetries.has(exportJob.value)) { exportState.value = '上次重试结果未知，请先重试原请求。'; return }
   if (pendingIntent?.projectId === project.id) { exportState.value = '目标更新结果未知，请先重试目标更新。'; return }
-  if (savedEditVersion !== editVersion) { exportState.value = '请先保存当前编辑并生成样片。'; return }
+  if (hasUnsavedEditChanges.value) { exportState.value = '请先保存当前编辑并生成样片。'; return }
+  if (exportPreviewBlocking.value) { exportState.value = exportPreviewBlocking.value; return }
   if (!window.confirm(exportConfirmation(project.revision, project.expiresAt))) return
   const body = JSON.stringify({ intentId: project.intentId, revision: project.revision, previewJobId: previewJob.value, confirmed: true })
   if (pendingExport && pendingExport.body !== body) { exportState.value = '上次导出请求结果未知，请先恢复原版本后重试。'; return }
@@ -2048,19 +2420,19 @@ async function requestExport() {
 }
 async function pollPreview(jobId: string, generation: number, revision: number) {
   window.clearTimeout(previewTimer)
-  if (savedEditVersion !== editVersion) { previewState.value = '请先保存当前编辑内容。'; return }
+  if (hasUnsavedEditChanges.value) { previewState.value = '请先保存当前编辑内容。'; return }
   try {
     const response = await apiFetch(`/api/local/jobs/${jobId}`)
     if (!response.ok) throw new Error('无法读取样片任务。')
     const job = await response.json()
-    if (generation !== previewGeneration || localProject.value?.revision !== revision || savedEditVersion !== editVersion) return
+    if (generation !== previewGeneration || localProject.value?.revision !== revision || hasUnsavedEditChanges.value) return
     previewJobStatus.value = job.state
     if (job.state === 'SUCCEEDED') {
       if (job.renderVersionCompatible === false) {
         previewReady.value = false; previewState.value = '样片由旧版渲染配置生成，请重新生成。'; return
       }
       const media = await apiFetch(`/api/local/jobs/${jobId}/media`, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
-      if (generation !== previewGeneration || localProject.value?.revision !== revision || savedEditVersion !== editVersion) return
+      if (generation !== previewGeneration || localProject.value?.revision !== revision || hasUnsavedEditChanges.value) return
       if (!media.ok) { previewState.value = '样片文件无法读取，请重新生成。'; return }
       previewReady.value = true; previewState.value = `第 ${revision} 版样片已就绪。`; return
     }
@@ -2082,7 +2454,7 @@ async function requestPreview() {
   if (!project || !project.hasCurrentRevision || previewBusy.value || previewCancelBusy.value) return
   if (pendingRetries.has(previewJob.value)) { previewState.value = '上次重试结果未知，请先重试原请求。'; return }
   if (pendingIntent?.projectId === project.id) { previewState.value = '目标更新结果未知，请先重试目标更新。'; return }
-  if (savedEditVersion !== editVersion) { previewState.value = '请先保存当前编辑内容。'; return }
+  if (hasUnsavedEditChanges.value) { previewState.value = '请先保存当前编辑内容。'; return }
   const body = JSON.stringify({ intentId: project.intentId, revision: project.revision })
   if (pendingPreview && pendingPreview.body !== body) { previewState.value = '上次请求结果未知，请先重试原版本。'; return }
   pendingPreview ??= { key: crypto.randomUUID(), body }
@@ -2144,13 +2516,14 @@ async function retryMediaJob(kind: 'preview' | 'export') {
   const state = kind === 'preview' ? previewState : exportState
   if (!project || !project.hasCurrentRevision || !jobId || busy.value || saving.value ||
       !['FAILED', 'CANCELLED'].includes(status.value)) return
-  if (savedEditVersion !== editVersion) { state.value = '请先保存当前编辑并生成样片。'; return }
+  if (hasUnsavedEditChanges.value) { state.value = '请先保存当前编辑并生成样片。'; return }
   if (pendingIntent?.projectId === project.id) { state.value = '目标更新结果未知，请先重试目标更新。'; return }
   if (kind === 'preview' && pendingPreview) { state.value = '样片请求结果未知，请先重试原请求。'; return }
   if (kind === 'export' && pendingExport) { state.value = '导出请求结果未知，请先重试原请求。'; return }
   if (kind === 'export' && (!previewReady.value || !previewJob.value || exportRevision.value !== project.revision)) {
     state.value = '请先生成并确认当前版本的样片。'; return
   }
+  if (kind === 'export' && exportPreviewBlocking.value) { state.value = exportPreviewBlocking.value; return }
   if (kind === 'export' && !window.confirm(exportConfirmation(project.revision, project.expiresAt, true))) return
   const body = kind === 'export' ? JSON.stringify({ confirmed: true, previewJobId: previewJob.value }) : '{}'
   busy.value = true
@@ -2160,7 +2533,7 @@ async function retryMediaJob(kind: 'preview' | 'export') {
   try {
     const newId = await submitRetry(jobId, body)
     if (localProject.value?.id !== project.id || localProject.value.intentId !== project.intentId ||
-        localProject.value.revision !== project.revision || savedEditVersion !== editVersion ||
+        localProject.value.revision !== project.revision || hasUnsavedEditChanges.value ||
         (kind === 'preview' ? generation !== previewGeneration : generation !== exportGeneration)) return
     if (kind === 'preview') {
       previewJob.value = newId; previewReady.value = false
@@ -2197,7 +2570,7 @@ async function cancelMediaJob(kind: 'preview' | 'export') {
       const latest = await latestResponse.json()
       if (!isCurrent()) return
       status.value = latest.state
-      if (kind === 'preview' && savedEditVersion !== editVersion) {
+      if (kind === 'preview' && hasUnsavedEditChanges.value) {
         state.value = '旧样片任务状态已变化；请保存当前编辑并重新生成样片。'
         return
       }
@@ -2411,6 +2784,8 @@ function evidenceLabel(candidate: Candidate, sentenceId: string): string {
 function seek(ms: number) {
   if (!video.value) return
   contextPlaybackGeneration++
+  candidateQueueActive.value = false
+  candidatePlayingKey.value = ''
   contextPlaybackEnd.value = null
   try {
     video.value.currentTime = ms / 1000
@@ -2424,6 +2799,8 @@ function playContext(candidate: Candidate) {
   const player = video.value
   const context = showContext(candidate)
   if (!player || !context.length) return
+  candidateQueueActive.value = false
+  candidatePlayingKey.value = ''
   const start = context[0]!.startMs / 1000
   const end = context[context.length - 1]!.endMs / 1000
   const generation = ++contextPlaybackGeneration
@@ -2445,12 +2822,16 @@ function stopContextAtEnd() {
   if (video.value && contextPlaybackEnd.value !== null && video.value.currentTime >= contextPlaybackEnd.value) {
     video.value.pause()
     contextPlaybackEnd.value = null
+    if (advanceCandidateQueue()) return
+    candidatePlayingKey.value = ''
     contextPlaybackMessage.value = '已播放完这段上下文。'
   }
 }
 function onSourceEnded() {
   if (contextPlaybackEnd.value !== null) {
     contextPlaybackEnd.value = null
+    if (advanceCandidateQueue()) return
+    candidatePlayingKey.value = ''
     contextPlaybackMessage.value = '原片已播放结束，请核对转写时间。'
   }
 }
@@ -2501,6 +2882,7 @@ async function submit() {
     firstId.value = ''
     submittedSentences.value = sentences
     candidates.value = result.candidates
+    clearCandidateCompare()
     diagnostics.value = result.diagnostics ?? null
     rankingMessage.value = rankingLabel(result.ranking)
     searchStatus.value = result.candidates.length ? `找到 ${result.candidates.length} 个候选片段。` : '暂未找到候选片段，可以调整条件或从原文手选。'
@@ -2608,7 +2990,21 @@ async function submit() {
     </section><section class="card result"><div class="section-head"><div><span class="step">02</span><h2>候选片段</h2></div><p>基于原文生成，建议回听上下文</p></div><p class="hint" role="status" aria-atomic="true">{{ searchStatus }}</p><p v-if="rankingMessage" class="hint" role="status">{{ rankingMessage }}</p>
       <div v-if="candidates === null" class="empty"><span class="empty-icon">✦</span><h3>片段会出现在这里</h3><p>填写主题和逐句转写后，剪序会给出可核对的原文位置。</p></div>
       <div v-else-if="!candidates.length" class="empty"><span class="empty-icon">⌕</span><h3>暂未找到合适片段</h3><p v-if="diagnostics?.code === 'KEYWORD_NOT_FOUND'">转写中没有准确找到必含原话，请回听并核对。手选时仍会按原文严格校验。</p><p v-else-if="diagnostics?.code === 'TOPIC_NOT_FOUND'">转写中没有找到足够的主题线索，请检查主题或原文后重试。</p><p v-else>没有找到符合条件的连续片段，可以调整条件或手选句子。</p><div v-if="diagnostics?.suggestions?.length" class="similar-cues"><p>以下是有一处字符差异的原文线索，仅供回听，不代表必含词已命中。</p><ul class="context"><li v-for="item in diagnostics.suggestions" :key="item.sentenceId"><button type="button" class="time-link" :aria-label="`定位原片 ${clock(item.startMs)}`" :disabled="!sourceUrl || !!sourceError" @click="seek(item.startMs)">{{ clock(item.startMs) }}</button><span>{{ item.text }}</span></li></ul><p v-if="!sourceUrl" class="hint">关联原片后可点击时间回听。</p></div><p v-if="diagnostics?.scanTruncated" class="hint">仅检查了部分转写，请继续人工核对。</p></div>
-      <div v-else class="candidate-list"><p v-if="sourceUrl" class="hint">回听在上下文结尾附近暂停，精确切点以保存的时间为准。</p><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :aria-label="`定位原片 ${clock(sentence.startMs)}`" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="evidenceLabel(item, sentence.id)">{{ evidenceLabel(item, sentence.id) }}</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><button type="button" class="secondary" :disabled="!sourceUrl || !!sourceError" @click="playContext(item)">回听前后文</button> <button type="button" class="secondary" @click="choose(item)">审阅这段</button></article></div>
+      <div v-else class="candidate-list"><p v-if="sourceUrl" class="hint">回听在上下文结尾附近暂停，精确切点以保存的时间为准。可点“加入对比”并排查看最多 3 个候选。</p><article v-for="(item, index) in candidates" :key="`${item.inMs}-${item.outMs}`" class="candidate" :data-compared="candidateIsCompared(item) ? 'true' : 'false'"><div class="candidate-top"><span>候选 {{ index + 1 }}</span><strong>{{ clock(item.inMs) }} — {{ clock(item.outMs) }}</strong></div><p>{{ item.reason }}</p><p class="evidence">原文与前后语境</p><ul class="context"><li v-for="sentence in showContext(item)" :key="sentence.id" :class="{ outside: sentence.startMs < item.inMs || sentence.endMs > item.outMs }"><button type="button" class="time-link" :aria-label="`定位原片 ${clock(sentence.startMs)}`" :disabled="!sourceUrl || !!sourceError" @click="seek(sentence.startMs)">{{ clock(sentence.startMs) }}</button><span>{{ sentence.text }}</span><small v-if="evidenceLabel(item, sentence.id)">{{ evidenceLabel(item, sentence.id) }}</small></li></ul><p v-if="!sourceUrl" class="hint">选择本地视频后，点击时间可定位原声。</p><p v-for="warning in item.warnings" :key="warning" class="warning">{{ warning }}</p><div class="candidate-actions"><button type="button" class="secondary" :disabled="!sourceUrl || !!sourceError" @click="playContext(item)">回听前后文</button> <button type="button" class="secondary" :class="{ 'compare-added': candidateIsCompared(item) }" :aria-pressed="candidateIsCompared(item)" @click="toggleCandidateCompare(item)">{{ candidateIsCompared(item) ? '移出对比' : '加入对比' }}</button> <button type="button" class="secondary" @click="choose(item)">审阅这段</button></div></article></div>
+      <div v-if="candidateCompare.length" class="candidate-compare" aria-labelledby="candidate-compare-title">
+        <div class="candidate-compare-head"><h3 id="candidate-compare-title">候选对比（{{ candidateCompare.length }}/3）</h3><button type="button" class="secondary" @click="clearCandidateCompare()">清空对比</button></div>
+        <p class="hint">对比只读取候选原文与切点，不改动当前选段。单播放器顺序连播按“切点内音频”依次播放，避免多路声音互相干扰。</p>
+        <p v-if="candidateCompareMessage" class="warning" role="status">{{ candidateCompareMessage }}</p>
+        <div class="candidate-compare-play"><button type="button" class="secondary" :disabled="!sourceUrl || !!sourceError || candidateCompare.length < 2" @click="candidateQueueActive ? stopCandidatePlayback('已停止对比连播。') : playCandidateQueue()">{{ candidateQueueActive ? '停止对比连播' : '按顺序连播对比' }}</button><button v-if="candidatePlayingKey" type="button" class="secondary" @click="stopCandidatePlayback('已停止回听。')">停止当前回听</button></div>
+        <p v-if="candidateCompare.length < 2" class="hint">再加入至少 1 个候选即可顺序连播；也可对每个候选单独点“单独回听此候选”。</p>
+        <p v-if="candidateQueueDone" class="success" role="status">已完成全部候选的顺序连播。</p>
+        <div class="candidate-compare-grid"><article v-for="(item, index) in candidateCompare" :key="'cmp-'+candidateKey(item)" class="candidate-compare-card" :data-playing="candidatePlayingKey === candidateKey(item) ? 'true' : 'false'">
+          <div class="candidate-top"><strong>{{ candidateLabel(item) }} · 对比第 {{ index + 1 }} 项</strong><span class="hint"># {{ item.firstSentenceId }}–{{ item.lastSentenceId }}</span></div>
+          <ul class="candidate-facts"><li>原片范围：{{ clock(item.inMs) }}—{{ clock(item.outMs) }}</li><li>时长：{{ secondsText(item.outMs - item.inMs) }} 秒（{{ candidateDurationDelta(item) }}）</li><li>必含词：<template v-if="candidateKeywordPreview(item).keyword">「{{ candidateKeywordPreview(item).keyword }}」{{ candidateKeywordPreview(item).matched ? '命中（原文预览）' : '未命中' }}<span class="hint">（保存时服务端复核）</span></template><template v-else>未设置必含词</template></li><li>主题线索：{{ item.topicEvidenceSentenceIds?.length ? item.topicEvidenceSentenceIds.length + ' 句' + (item.topicMatch === 'clues' ? '（部分主题线索）' : '（主题命中）') : (item.evidenceSentenceIds?.length ? item.evidenceSentenceIds.length + ' 句依据句' : '未标注') }}</li></ul>
+          <ol class="candidate-sentences"><li v-for="sentence in candidateRangeSentences(item)" :key="sentence.id" :class="{ keyword: Array.isArray(item.keywordEvidenceSentenceIds) && item.keywordEvidenceSentenceIds.includes(sentence.id) }"><span class="hint">{{ secondsText(sentence.startMs) }}–{{ secondsText(sentence.endMs) }}s</span><p>{{ sentence.text }}<small v-if="Array.isArray(item.keywordEvidenceSentenceIds) && item.keywordEvidenceSentenceIds.includes(sentence.id)"> · 必含原话</small></p></li></ol>
+          <div class="candidate-compare-actions"><button type="button" class="secondary" :disabled="!sourceUrl || !!sourceError" @click="playCandidateAlone(item)">{{ candidatePlayingKey === candidateKey(item) ? '暂停此候选' : '单独回听此候选' }}</button><button type="button" class="secondary" @click="toggleCandidateCompare(item)">移出</button></div>
+        </article></div>
+      </div>
       <button v-if="candidates !== null && submittedSentences.length" type="button" class="secondary" @click="chooseManually">从原文手选</button>
     </section></div>
     <section v-if="firstId" class="card editor"><div class="section-head"><div><span class="step">03</span><h2 ref="editorHeading" tabindex="-1" class="focus-heading">调整片段</h2></div><p>字幕修改不会改变原声</p></div><div class="row"><div><label for="first">开头句</label><select id="first" v-model="firstId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.startMs) }} {{ s.text }}</option></select></div><div><label for="last">结尾句</label><select id="last" v-model="lastId"><option v-for="s in submittedSentences" :key="s.id" :value="s.id">{{ clock(s.endMs) }} {{ s.text }}</option></select></div></div>
@@ -2620,21 +3016,42 @@ async function submit() {
         <div class="history-compare" aria-labelledby="history-compare-title">
           <h3 id="history-compare-title">版本对比预览</h3>
           <p class="hint">只读查看两个版本的字幕、时长与样式差异，不会修改当前编辑或项目版本。字幕时间显示为片内相对秒数（与实际 SRT 一致）。</p>
-          <div class="row compare-selectors"><div><label for="compare-base">基准版本</label><select id="compare-base" v-model.number="compareBase" :disabled="compareLoading"><option v-for="item in history" :key="'base-'+item.revision" :value="item.revision">{{ compareOptionLabel(item) }}</option></select></div><div><label for="compare-target">对比版本</label><select id="compare-target" v-model.number="compareTarget" :disabled="compareLoading"><option v-for="item in history" :key="'target-'+item.revision" :value="item.revision">{{ compareOptionLabel(item) }}</option></select></div></div>
+          <div class="row compare-selectors"><div><label for="compare-base">基准版本</label><select id="compare-base" v-model.number="compareBase" :disabled="compareLoading"><option :value="DRAFT_REVISION_ID">当前草稿（未保存）</option><option v-for="item in history" :key="'base-'+item.revision" :value="item.revision">{{ compareOptionLabel(item) }}</option></select></div><div><label for="compare-target">对比版本</label><select id="compare-target" v-model.number="compareTarget" :disabled="compareLoading"><option :value="DRAFT_REVISION_ID">当前草稿（未保存）</option><option v-for="item in history" :key="'target-'+item.revision" :value="item.revision">{{ compareOptionLabel(item) }}</option></select></div></div>
           <p v-if="compareLoading" class="hint" role="status">正在读取对比版本…</p>
           <p v-if="compareMessage" class="warning" role="status">{{ compareMessage }} <button type="button" class="secondary" :disabled="compareLoading" @click="loadComparisonDocuments">重新读取对比</button></p>
-          <div class="compare-downloads"><button type="button" class="secondary" :disabled="!!historySrtRevision || saving" @click="downloadHistorySrt(compareBase)">下载第 {{ compareBase }} 版字幕</button><button v-if="compareTarget !== compareBase" type="button" class="secondary" :disabled="!!historySrtRevision || saving" @click="downloadHistorySrt(compareTarget)">下载第 {{ compareTarget }} 版字幕</button></div>
+          <div class="compare-downloads"><template v-if="compareBase !== DRAFT_REVISION_ID"><button type="button" class="secondary" :disabled="!!historySrtRevision || saving" @click="downloadHistorySrt(compareBase)">下载第 {{ compareBase }} 版字幕</button></template><template v-if="compareTarget !== compareBase && compareTarget !== DRAFT_REVISION_ID"><button type="button" class="secondary" :disabled="!!historySrtRevision || saving" @click="downloadHistorySrt(compareTarget)">下载第 {{ compareTarget }} 版字幕</button></template></div>
+          <div v-if="compareBase === DRAFT_REVISION_ID || compareTarget === DRAFT_REVISION_ID" class="draft-notice" :class="{ warning: draftStatus.dirty }">
+            <strong>{{ draftStatus.dirty ? '当前草稿包含尚未保存的内容' : '当前草稿与已保存字幕/范围一致' }}</strong>
+            <ul v-if="draftStatus.lines.length"><li v-for="line in draftStatus.lines" :key="line">{{ line }}</li></ul>
+            <p class="hint">草稿来自当前页面编辑器，仅作对比预览，不会写入数据库或用于导出；草稿字幕时间同样按片内相对秒数显示。</p>
+          </div>
           <p v-if="historySrtMessage" class="hint" :class="{ error: historySrtError }" role="status">{{ historySrtMessage }}</p>
           <template v-if="comparison">
-            <div class="compare-meta"><strong>设置差异</strong><p v-if="comparison.base.restoredFromRevision || comparison.target.restoredFromRevision" class="hint">第 {{ comparison.base.revision }} 版{{ comparison.base.restoredFromRevision ? `（由第 ${comparison.base.restoredFromRevision} 版还原）` : '' }} → 第 {{ comparison.target.revision }} 版{{ comparison.target.restoredFromRevision ? `（由第 ${comparison.target.restoredFromRevision} 版还原）` : '' }}</p><p v-if="!comparison.metaChanges.length" class="hint">片段范围、构图、字幕样式和高亮设置一致。</p><ul v-else><li v-for="line in comparison.metaChanges" :key="line">{{ line }}</li></ul></div>
-            <p class="compare-summary" role="status">{{ comparison.summaryText }}<template v-if="!comparison.base.restorable || !comparison.target.restorable">（含旧目标版本，仅作查看）</template></p>
-            <ul class="compare-rows"><li v-for="row in comparison.rows" :key="row.key" class="compare-row" :data-diff="row.state"><div class="compare-row-head"><strong>{{ row.label }}</strong><span class="hint"># {{ row.after?.id || row.before?.id }}</span></div><div v-if="row.before" class="compare-side"><span class="compare-tag">基准 {{ comparison.base.revision }} · 片内 {{ secondsText(row.before.startMs / 1000) }}s–{{ secondsText(row.before.endMs / 1000) }}s</span><p>{{ row.before.text }}</p></div><div v-if="row.after" class="compare-side"><span class="compare-tag">对比 {{ comparison.target.revision }} · 片内 {{ secondsText(row.after.startMs / 1000) }}s–{{ secondsText(row.after.endMs / 1000) }}s</span><p>{{ row.after.text }}</p></div></li></ul>
+            <div class="compare-meta"><strong>设置差异</strong><p class="hint">{{ comparisonCardTitle(comparison.base) }} → {{ comparisonCardTitle(comparison.target) }}<template v-if="comparison.base.restoredFromRevision || comparison.target.restoredFromRevision">（含由历史版本还原的版本）</template></p><p v-if="!comparison.metaChanges.length" class="hint">片段范围、构图、字幕样式和高亮设置一致。</p><ul v-else><li v-for="line in comparison.metaChanges" :key="line">{{ line }}</li></ul></div>
+            <p class="compare-summary" role="status">{{ comparison.summaryText }}<template v-if="(comparison.base.revision !== DRAFT_REVISION_ID && !comparison.base.restorable) || (comparison.target.revision !== DRAFT_REVISION_ID && !comparison.target.restorable)">（含旧目标版本，仅作查看）</template></p>
+            <ul class="compare-rows"><li v-for="row in comparison.rows" :key="row.key" class="compare-row" :data-diff="row.state"><div class="compare-row-head"><strong>{{ row.label }}</strong><span class="hint"># {{ row.after?.id || row.before?.id }}</span></div><div v-if="row.before" class="compare-side"><span class="compare-tag">{{ revisionSideLabel(comparison.base, '基准') }} · 片内 {{ secondsText(row.before.startMs) }}s–{{ secondsText(row.before.endMs) }}s</span><p>{{ row.before.text }}</p></div><div v-if="row.after" class="compare-side"><span class="compare-tag">{{ revisionSideLabel(comparison.target, '对比') }} · 片内 {{ secondsText(row.after.startMs) }}s–{{ secondsText(row.after.endMs) }}s</span><p>{{ row.after.text }}</p></div></li></ul>
           </template>
         </div>
       </details>
     </section>
     <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>样片预览</h2><p class="hint">生成已保存版本的样片，编辑后需要重新保存并生成。</p><button type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="requestPreview">{{ previewBusy ? '提交中…' : '生成当前版本样片' }}</button><button type="button" class="secondary" :disabled="subtitleDownloadBusy || saving" @click="downloadSubtitles">{{ subtitleDownloadBusy ? '字幕下载中…' : '下载当前版本字幕 (SRT)' }}</button><p v-if="subtitleDownloadState" role="status" class="hint">{{ subtitleDownloadState }}</p><p v-if="previewState" role="status" class="hint">{{ previewState }}</p><button v-if="previewJob && !previewReady" type="button" class="secondary" :disabled="previewCancelBusy" @click="pollPreview(previewJob, previewGeneration, localProject.revision)">刷新样片状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewCancelBusy" @click="cancelMediaJob('preview')">{{ previewCancelBusy ? '取消中…' : '取消样片任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(previewJobStatus)" type="button" class="secondary" :disabled="previewBusy || previewCancelBusy || saving" @click="retryMediaJob('preview')">{{ previewBusy ? '提交中…' : '重试样片' }}</button><video v-if="previewReady" class="player" :src="`/api/local/jobs/${previewJob}/media`" controls playsinline preload="metadata" aria-label="样片播放器"></video></section>
-    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片。确认后生成 1080×1920 成片。</p><button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportBusy || exportCancelBusy || saving" @click="retryMediaJob('export')">{{ exportBusy ? '提交中…' : '重试导出' }}</button><template v-if="exportReady"><video class="player" :src="`/api/local/jobs/${exportJob}/media`" controls playsinline preload="metadata" :aria-label="`第 ${exportRevision} 版成片播放器`" @error="exportPlaybackError = true" @loadedmetadata="exportPlaybackError = false"></video><p v-if="exportPlaybackError" class="warning" role="status">成片无法播放，请刷新导出状态或在支持的浏览器中打开。</p><a class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></template></section>
+    <section v-if="localProject && localProject.hasCurrentRevision" class="card editor"><h2>高清导出</h2><p class="hint">请先检查当前版本的样片并核对下方字幕预览表。确认后生成 1080×1920 成片。</p>
+      <div class="export-subtitle-preview" aria-labelledby="export-subtitle-preview-title">
+        <h3 id="export-subtitle-preview-title">导出前字幕预览表（已保存第 {{ localProject.revision }} 版）</h3>
+        <p v-if="savedExportDocLoading" class="hint" role="status">正在读取已保存字幕…</p>
+        <p v-else-if="savedExportDocError" class="warning" role="status">{{ savedExportDocError }} <button type="button" class="secondary" @click="loadSavedExportDocument">重新读取字幕预览</button></p>
+        <template v-else-if="savedExportDoc">
+          <div class="export-preview-summary" :class="{ warning: exportPreviewSummary.warnings || exportPreviewSummary.invalid }" role="status">
+            <strong>共 {{ exportPreviewSummary.total }} 行硬字幕 · 片长 {{ secondsText(savedExportDoc.durationMs) }} 秒</strong>
+            <span> · {{ exportPreviewSummary.invalid ? `有 ${exportPreviewSummary.invalid} 行格式异常（须修改后重新保存）` : exportPreviewSummary.warnings ? `${exportPreviewSummary.warnings} 行有长字幕/时长预警，建议先核对样片` : '无长字幕或时长预警' }}</span>
+          </div>
+          <p class="hint">来源为服务端已保存的第 {{ localProject.revision }} 版字幕（与硬字幕渲染、SRT 同源），不含本地未保存修改。时间按片内相对秒数计；宽度与行数为近似估算（全角字按 2 单位，超 48 单位会缩字换行），以实际样片为准。</p>
+          <p v-if="hasUnsavedEditChanges" class="warning">当前页面有未保存修改，不会进入本次导出；请先保存并重新生成样片。</p>
+          <p v-else-if="!previewReady" class="hint">当前编辑与已保存版本一致；如刚修改过编辑器内容，请刷新项目或重新生成当前版本样片后再导出。</p>
+          <div class="subtitle-table-wrap"><table class="subtitle-preview-table"><thead><tr><th scope="col">#</th><th scope="col">片内时间 / 时长</th><th scope="col">字幕文本</th><th scope="col">检查提示</th></tr></thead><tbody><tr v-for="row in exportPreviewRows" :key="'exp-'+row.id+'-'+row.index" :data-warning="row.invalid ? 'invalid' : row.warnings.length ? 'warn' : 'ok'"><td>{{ row.index }}</td><td>{{ secondsText(row.startMs) }}–{{ secondsText(row.endMs) }}s<span class="hint block">（{{ secondsText(row.durationMs) }}s）</span></td><td>{{ row.text }}<span class="hint block">{{ row.chars }} 字</span></td><td><template v-if="row.warnings.length"><span v-for="w in row.warnings" :key="w" class="warning block">{{ w }}</span></template><span v-else class="success">正常</span></td></tr></tbody></table></div>
+        </template>
+      </div>
+      <button type="button" class="secondary" :disabled="!previewReady || exportBusy || exportCancelBusy || saving || hasUnsavedEditChanges || !!exportPreviewBlocking" @click="requestExport">{{ exportBusy ? '提交中…' : '确认并导出' }}</button><p v-if="exportState" class="hint" role="status">{{ exportState }}</p><button v-if="exportJob" type="button" class="secondary" :disabled="exportCancelBusy" @click="pollExport(exportJob, exportGeneration, exportRevision)">刷新导出状态</button> <button v-if="['QUEUED', 'RUNNING'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportCancelBusy" @click="cancelMediaJob('export')">{{ exportCancelBusy ? '取消中…' : '取消导出任务' }}</button><button v-if="['FAILED', 'CANCELLED'].includes(exportJobStatus)" type="button" class="secondary" :disabled="exportBusy || exportCancelBusy || saving" @click="retryMediaJob('export')">{{ exportBusy ? '提交中…' : '重试导出' }}</button><template v-if="exportReady"><video class="player" :src="`/api/local/jobs/${exportJob}/media`" controls playsinline preload="metadata" :aria-label="`第 ${exportRevision} 版成片播放器`" @error="exportPlaybackError = true" @loadedmetadata="exportPlaybackError = false"></video><p v-if="exportPlaybackError" class="warning" role="status">成片无法播放，请刷新导出状态或在支持的浏览器中打开。</p><a class="secondary download" :href="`/api/local/jobs/${exportJob}/media`" :download="`cutflow-v${exportRevision}.mp4`">下载第 {{ exportRevision }} 版成片</a></template></section>
     <footer>本地功能验证 · 请勿输入敏感或未经授权的内容</footer>
     </template>
   </main>
